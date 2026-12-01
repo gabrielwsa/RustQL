@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import TabStrip from "./components/TabStrip";
 import { api, ConnectionConfig, DriverInfo, PASSWORD_REQUIRED, qualifiedName, UNREACHABLE } from "./api";
 import Navigator from "./components/Navigator";
 import QuickOpen, { type Hit } from "./components/QuickOpen";
@@ -266,13 +267,18 @@ export default function App() {
     else if (id === "app.scripts") setPicker((v) => !v);
     else if (id === "app.newScript") openTab(newTab(selected ?? tab?.connId ?? null));
     else if (id === "app.closeTab") closeTab(active);
+    else if (id === "app.tabList") setListReq((n) => n + 1);
+    else if ((id === "app.nextTab" || id === "app.prevTab") && tabs.length > 1) {
+      const k = tabs.findIndex((x) => x.id === active);
+      setActive(tabs[(k + (id === "app.nextTab" ? 1 : -1) + tabs.length) % tabs.length].id);
+    }
   };
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const el = document.activeElement as HTMLElement | null;
       // diálogo aberto (menos a própria busca rápida): atalhos gerais não valem
       const dlg = el?.closest(".overlay");
-      const id = ["app.quickOpen", "app.scripts", "app.newScript", "app.closeTab"].find((x) => match(e, x));
+      const id = ["app.quickOpen", "app.scripts", "app.newScript", "app.closeTab", "app.tabList", "app.nextTab", "app.prevTab"].find((x) => match(e, x));
       // F3 de novo fecha a busca de scripts; Ctrl+K a de tabelas
       const own = dlg && ((id === "app.quickOpen" && dlg.classList.contains("qo-overlay") && !dlg.classList.contains("sp-overlay"))
         || (id === "app.scripts" && dlg.classList.contains("sp-overlay")));
@@ -377,6 +383,13 @@ export default function App() {
     if (!path || !c) return null;
     return { c, path, schema: splitPath(c, path).schema, name: path[path.length - 1] };
   };
+  // faixa de abas: itens da lista (nome com schema, conexão na dica)
+  const [listReq, setListReq] = useState(0);
+  const stripItems = tabs.map((x) => {
+    const o = tabObj(x);
+    const c = conns.find((k) => k.id === x.connId);
+    return { id: x.id, label: o?.schema ? `${o.schema}.${x.title}` : x.title, hint: [c?.name, x.data?.where ? `WHERE ${x.data.where}` : ""].filter(Boolean).join("\n") || undefined, dirty: isDirty(x) };
+  });
   const [tabMenu, setTabMenu] = useState<{ x: number; y: number; id: number } | null>(null);
   const tabMenuItems = (id: number): MenuEntry[] => {
     const x = tabs.find((k) => k.id === id);
@@ -431,7 +444,8 @@ export default function App() {
       </aside>
       <div className="splitter" title={t.resizeHint} onMouseDown={startResize} onDoubleClick={() => saveSideW(SIDE_DEFAULT)} />
       <main className="main">
-        <div className="tabs">
+        <TabStrip items={stripItems} active={active} onPick={setActive} onClose={closeTab} listReq={listReq}
+          after={<button className="icon" title={withKey(t.newScript, "app.newScript")} onClick={() => openTab(newTab(selected ?? tab?.connId ?? null))}>{"\uf067"}</button>}>
           {tabs.map((x) => (
             <div key={x.id} className={"tab" + (x.id === active ? " active" : "")} onClick={() => setActive(x.id)}
               onAuxClick={(e) => e.button === 1 && closeTab(x.id)}
@@ -448,8 +462,7 @@ export default function App() {
             </div>
           ))}
           {tabMenu && <CtxMenu x={tabMenu.x} y={tabMenu.y} items={tabMenuItems(tabMenu.id)} onClose={() => setTabMenu(null)} />}
-          <button className="icon" title={withKey(t.newScript, "app.newScript")} onClick={() => openTab(newTab(selected ?? tab?.connId ?? null))}>{"\uf067"}</button>
-        </div>
+        </TabStrip>
         <TabIdContext.Provider value={tab?.id ?? null}>
         {!tab ? (
           <div className="home">

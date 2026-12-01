@@ -1,0 +1,116 @@
+import { ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { t } from "../i18n";
+import { withKey } from "../keymap";
+
+// Faixa de abas: rola sem barra visível (roda do mouse vai para o lado), setas nas pontas
+// só quando não cabe, e um botão com a lista de todas as abas (com busca).
+
+export interface StripItem { id: number; label: string; hint?: string; dirty?: boolean }
+
+interface Props {
+  items: StripItem[];
+  active: number;
+  onPick(id: number): void;
+  onClose(id: number): void;
+  /** abre a lista por atalho (contador muda a cada pedido) */
+  listReq: number;
+  children: ReactNode; // as abas
+  after?: ReactNode;   // botão de nova aba
+}
+
+const norm = (s: string) => s.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+
+export default function TabStrip({ items, active, onPick, onClose, listReq, children, after }: Props) {
+  const box = useRef<HTMLDivElement>(null);
+  const [edge, setEdge] = useState({ left: false, right: false });
+  const [list, setList] = useState(false);
+
+  const measure = () => {
+    const el = box.current;
+    if (!el) return;
+    const left = el.scrollLeft > 1, right = el.scrollLeft + el.clientWidth < el.scrollWidth - 1;
+    setEdge((e) => (e.left === left && e.right === right ? e : { left, right }));
+  };
+  useLayoutEffect(measure);
+  useEffect(() => {
+    const el = box.current;
+    if (!el) return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    // roda do mouse vertical rola as abas para o lado
+    const wheel = (e: WheelEvent) => {
+      if (Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
+      e.preventDefault();
+      el.scrollLeft += e.deltaY;
+    };
+    el.addEventListener("wheel", wheel, { passive: false });
+    return () => { ro.disconnect(); el.removeEventListener("wheel", wheel); };
+  }, []);
+
+  // aba ativa sempre visível
+  useEffect(() => {
+    const el = box.current?.querySelector<HTMLElement>(".tab.active");
+    el?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [active, items.length]);
+
+  useEffect(() => { if (listReq) setList(true); }, [listReq]);
+
+  const page = (d: number) => box.current?.scrollBy({ left: d * box.current.clientWidth * 0.7, behavior: "smooth" });
+  const overflow = edge.left || edge.right;
+
+  return (
+    <div className="tabs">
+      {overflow && <button className="icon tabs-arrow" disabled={!edge.left} onClick={() => page(-1)}>{"\uf104"}</button>}
+      <div className="tabs-scroll" ref={box} onScroll={measure}>{children}</div>
+      {overflow && <button className="icon tabs-arrow" disabled={!edge.right} onClick={() => page(1)}>{"\uf105"}</button>}
+      {items.length > 0 && (
+        <button className={"icon tabs-list-btn" + (list ? " open" : "")} title={withKey(t.tabList, "app.tabList")} onClick={() => setList((v) => !v)}>
+          {"\uf0c9"}{overflow && <span className="tabs-count">{items.length}</span>}
+        </button>
+      )}
+      {after}
+      {list && <TabList items={items} active={active} onPick={(id) => { setList(false); onPick(id); }} onClose={onClose} onDone={() => setList(false)} />}
+    </div>
+  );
+}
+
+function TabList({ items, active, onPick, onClose, onDone }: { items: StripItem[]; active: number; onPick(id: number): void; onClose(id: number): void; onDone(): void }) {
+  const [q, setQ] = useState("");
+  const words = norm(q).split(/\s+/).filter(Boolean);
+  const shown = items.filter((x) => words.every((w) => norm(x.label + " " + (x.hint ?? "")).includes(w)));
+  const [hi, setHi] = useState(() => Math.max(0, items.findIndex((x) => x.id === active)));
+  const ul = useRef<HTMLDivElement>(null);
+  useEffect(() => { setHi(q ? 0 : Math.max(0, items.findIndex((x) => x.id === active))); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [q]);
+  useEffect(() => { ul.current?.querySelector(".tl-row.hi")?.scrollIntoView({ block: "nearest" }); }, [hi, q]);
+
+  return createPortal(
+    <div className="overlay tl-overlay" onMouseDown={onDone}>
+      <div className="tl-box" onMouseDown={(e) => e.stopPropagation()}
+        onKeyDown={(e) => {
+          if (e.key === "Escape") { e.preventDefault(); onDone(); }
+          else if (e.key === "ArrowDown") { e.preventDefault(); setHi((h) => Math.min(shown.length - 1, h + 1)); }
+          else if (e.key === "ArrowUp") { e.preventDefault(); setHi((h) => Math.max(0, h - 1)); }
+          else if (e.key === "Enter" && shown[hi]) { e.preventDefault(); onPick(shown[hi].id); }
+        }}>
+        <div className="tl-search">
+          <span className="tl-ic">{"\uf002"}</span>
+          <input autoFocus value={q} spellCheck={false} placeholder={t.tabListSearch} onChange={(e) => setQ(e.target.value)} />
+          <span className="muted small">{shown.length}/{items.length}</span>
+        </div>
+        <div className="tl-list" ref={ul}>
+          {shown.map((x, i) => (
+            <div key={x.id} className={"tl-row" + (i === hi ? " hi" : "") + (x.id === active ? " cur" : "")}
+              title={x.hint} onMouseEnter={() => setHi(i)} onClick={() => onPick(x.id)}>
+              <span className="tl-name">{x.label}{x.dirty && <span className="tab-dirty"> *</span>}</span>
+              {x.hint && <span className="tl-hint muted">{x.hint.split("\n")[0]}</span>}
+              <button className="icon" title={t.tabClose} onClick={(e) => { e.stopPropagation(); onClose(x.id); }}>{"\uf00d"}</button>
+            </div>
+          ))}
+          {shown.length === 0 && <div className="tl-empty muted">{t.tabListNone}</div>}
+        </div>
+      </div>
+    </div>,
+    document.body,
+  );
+}
