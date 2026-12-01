@@ -240,6 +240,12 @@ export default function SettingsDialog({ onClose, conns = [], onConnsChanged }: 
               <option value="entity">{t.setTableClickEntity}</option>
             </Select>
           </F>
+          <F>
+            <label className="check" title={t.setRestoreHint}>
+              <input type="checkbox" checked={s.restoreSession} onChange={(e) => set({ restoreSession: e.target.checked })} />
+              {t.setRestore}
+            </label>
+          </F>
               </div>
             )}
             {tab === "format" && (

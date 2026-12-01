@@ -29,6 +29,10 @@ export const scriptText = (s: EditStatement[]) => s.map((x) => x.sql + ";\n").jo
 export interface EditMeta {
   conn: ConnectionConfig;
   table: EditTable;
+  /** chave escolhida pelo usuário (ID virtual), não PK/UNIQUE da tabela */
+  virtual?: boolean;
+  /** com ID virtual: dados para trocar as colunas */
+  needKey?: NeedKey;
   systemNaming: boolean;
   /** nome da coluna da tabela para cada coluna do resultado; null = não editável */
   colNames: (string | null)[];
@@ -124,8 +128,29 @@ export function entityKey(e: Entity): string[] | null {
   return u ? u.columns : null;
 }
 
+// ID virtual: colunas escolhidas pelo usuário como chave de tabela sem PK/UNIQUE.
+// Guardado por conexão + tabela (localStorage), como no DBeaver.
+const VK = "virtualKeys";
+const vkId = (connId: string, schema: string | null, name: string) => `${connId}|${schema ?? ""}|${name}`;
+function vkAll(): Record<string, string[]> {
+  try { return JSON.parse(localStorage.getItem(VK) ?? "{}"); } catch { return {}; }
+}
+export function virtualKey(connId: string, schema: string | null, name: string): string[] | null {
+  const k = vkAll()[vkId(connId, schema, name)];
+  return Array.isArray(k) && k.length ? k : null;
+}
+export function setVirtualKey(connId: string, schema: string | null, name: string, cols: string[] | null) {
+  const all = vkAll();
+  const id = vkId(connId, schema, name);
+  if (cols && cols.length) all[id] = cols; else delete all[id];
+  localStorage.setItem(VK, JSON.stringify(all));
+}
+
+/** tabela sem chave: dá para escolher um ID virtual */
+export interface NeedKey { connId: string; schema: string | null; name: string; columns: { name: string; type: string; nullable: boolean; inResult: boolean }[] }
+
 /** EditMeta ou o motivo (texto curto) de ser somente leitura */
-export async function loadEditMeta(connId: string, sql: string, tableText: string, columns: string[]): Promise<EditMeta | { ro: string; fks?: ResultFk[] }> {
+export async function loadEditMeta(connId: string, sql: string, tableText: string, columns: string[]): Promise<EditMeta | { ro: string; fks?: ResultFk[]; needKey?: NeedKey }> {
   const conn = (await api.listConnections()).find((c) => c.id === connId);
   if (!conn) return { ro: t.geRoTable };
   if (conn.read_only) return { ro: t.geRoConn };
@@ -141,8 +166,17 @@ export async function loadEditMeta(connId: string, sql: string, tableText: strin
     return { ro: t.geRoTable };
   }
   const fks = resultFks(conn, e, columns);
-  const key = entityKey(e);
-  if (!key) return { ro: t.geRoNoKey, fks };
+  const schema0 = conn.driver === "sqlite" ? null : e.schema;
+  const real = entityKey(e);
+  const vk = real ? null : virtualKey(connId, schema0, e.name);
+  // ID virtual com coluna que não existe mais: ignora
+  const key = real ?? (vk && vk.every((k) => e.columns.some((c) => c.name === k)) ? vk : null);
+  const lower = columns.map((c) => c.toLowerCase());
+  const needKey: NeedKey = {
+    connId, schema: schema0, name: e.name,
+    columns: e.columns.map((c) => ({ name: c.name, type: c.data_type, nullable: c.nullable, inResult: lower.includes(c.name.toLowerCase()) })),
+  };
+  if (!key) return { ro: t.geRoNoKey, fks, needKey };
   const colNames = columns.map((n) => {
     const exact = e.columns.find((c) => c.name === n);
     if (exact) return exact.name;
@@ -152,10 +186,10 @@ export async function loadEditMeta(connId: string, sql: string, tableText: strin
   // coluna repetida no resultado: só a primeira é editável
   colNames.forEach((n, i) => { if (n && colNames.indexOf(n) !== i) colNames[i] = null; });
   const keyIdx = key.map((k) => colNames.indexOf(k));
-  if (keyIdx.some((i) => i < 0)) return { ro: t.geRoKeyCols, fks };
+  if (keyIdx.some((i) => i < 0)) return { ro: real ? t.geRoKeyCols : t.geRoVkCols, fks, needKey: real ? undefined : needKey };
   const schema = conn.driver === "sqlite" ? null : e.schema;
   const cols = colNames.map((n) => (n ? e.columns.find((c) => c.name === n) ?? null : null));
-  return { conn, table: { schema, name: e.name }, systemNaming: conn.driver === "db2i" && conn.properties.naming === "system", colNames, keyIdx, cols, fks };
+  return { conn, table: { schema, name: e.name }, virtual: !real, needKey: real ? undefined : needKey, systemNaming: conn.driver === "db2i" && conn.properties.naming === "system", colNames, keyIdx, cols, fks };
 }
 
 const INT_T = /int|serial|^bit$/i;

@@ -205,3 +205,33 @@ body.ctrl-held .grid td.fk:hover { color: var(--accent); text-decoration: underl
 .grid tbody tr.cross-row td:not(.rownum):not(.sel):not(.act) { background: color-mix(in srgb, var(--accent) 17%, transparent); }
 .grid tbody tr.cross-row td.rownum { background: color-mix(in srgb, var(--accent) 34%, var(--panel)); color: var(--fg); }
 .grid tbody td.act { outline: 2px solid var(--accent); outline-offset: -2px; }
+
+/* ID virtual */
+button.vk-btn { border: 1px dashed color-mix(in srgb, var(--accent) 60%, var(--line)); background: transparent; color: var(--accent); padding: 2px 10px; border-radius: var(--radius-sm); cursor: pointer; font: inherit; font-size: calc(var(--ui-font, 14px) - 1px); }
+button.vk-btn:hover { background: color-mix(in srgb, var(--accent) 14%, transparent); }
+button.vk-btn.on { border-style: solid; color: var(--fg); }
+.vk-dialog { width: min(560px, 92vw); }
+.vk-dialog h3 .muted { font-weight: 400; margin-left: 6px; }
+.vk-list { max-height: 46vh; overflow-y: auto; border: 1px solid var(--line); border-radius: var(--radius-sm); }
+.dialog label.vk-row { flex-direction: row; color: var(--fg); font-size: var(--ui-font, 14px); }
+.vk-row { display: flex; align-items: center; gap: 10px; height: 32px; padding: 0 12px; cursor: pointer; border-bottom: 1px solid color-mix(in srgb, var(--line) 50%, transparent); }
+.vk-row:last-child { border-bottom: none; }
+.vk-row:hover { background: color-mix(in srgb, var(--accent) 10%, transparent); }
+.vk-row.on { background: color-mix(in srgb, var(--accent) 20%, transparent); }
+.vk-row.on .vk-name { font-weight: 700; }
+.vk-row.out .vk-name { color: var(--muted); }
+.vk-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vk-type { flex: none; font-size: calc(var(--ui-font, 14px) - 2px); }
+.vk-sel { margin: 10px 0 0; }
+.vk-warn { margin: 6px 0 0; color: var(--test); }
+.vk-row.vk-all { border: 1px solid var(--line); border-radius: var(--radius-sm); margin-bottom: 6px; font-weight: 600; }
+
+/* erro do grid: faixa acima do rodapé, uma linha (expande ao pedir) */
+.grid-err { display: flex; align-items: center; gap: 8px; min-height: 28px; padding: 0 6px 0 10px; flex: none;
+  border-top: 1px solid color-mix(in srgb, var(--err) 60%, var(--line)); background: color-mix(in srgb, var(--err) 12%, var(--panel)); color: var(--err); font-size: calc(var(--ui-font, 14px) - 1px); }
+.grid-err .ge-ic { flex: none; }
+.grid-err .ge-msg { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: color-mix(in srgb, var(--err) 75%, var(--fg)); }
+.grid-err.open { align-items: flex-start; padding-top: 5px; padding-bottom: 5px; }
+.grid-err.open .ge-msg { white-space: pre-wrap; overflow: auto; max-height: 140px; user-select: text; }
+.grid-err button.icon { flex: none; color: var(--err); width: 24px; height: 22px; }
+.grid-err button.icon:hover { background: color-mix(in srgb, var(--err) 20%, transparent); }

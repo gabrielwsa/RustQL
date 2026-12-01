@@ -21,6 +21,7 @@ import { TabIdContext } from "./tabctx";
 import CtxMenu, { type MenuEntry } from "./grid/CtxMenu";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { splitPath } from "./objects/api";
+import { loadSession, saveSession } from "./session";
 
 interface ScriptTab { id: number; title: string; connId: string | null; text: string; savedText: string; path?: string; autorun: boolean; entity?: string[]; dataOf?: string; data?: { path: string[]; where: string; orderBy: string } }
 
@@ -76,8 +77,56 @@ export default function App() {
   useEffect(() => {
     api.listDrivers().then(setDrivers);
     // perfis antes das conexões: a primeira vez migra os tipos antigos e muda as conexões
-    initProfiles().catch((e) => setStatus(String(e))).finally(reload);
+    initProfiles().catch((e) => setStatus(String(e))).finally(() => reload().then(restore));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reload]);
+
+  // sessão: reabre abas e textos e reconecta em silêncio (sem pedir senha nem mostrar erro)
+  const restored = useRef(false);
+  const restore = async () => {
+    if (restored.current) return;
+    restored.current = true;
+    const s = loadSession();
+    if (!s) return;
+    const list = await api.listConnections();
+    const ids = new Set(list.map((c) => c.id));
+    const ts: ScriptTab[] = s.tabs
+      .filter((x) => !(x.data || x.entity) || (x.connId && ids.has(x.connId)))
+      .map((x) => ({ ...x, connId: x.connId && ids.has(x.connId) ? x.connId : null, autorun: false }));
+    for (const x of ts) { const n = /^Script-(\d+)$/.exec(x.title); if (n) tabSeq = Math.max(tabSeq, Number(n[1])); }
+    if (ts.length) {
+      setTabs(ts);
+      setActive(ts.some((x) => x.id === s.active) ? s.active : ts[ts.length - 1].id);
+    }
+    for (const id of s.connected) {
+      const c = list.find((k) => k.id === id);
+      if (!c) continue;
+      setConnecting((x) => new Set(x).add(c.id));
+      setStatus(`${t.connecting} ${c.name}...`);
+      try {
+        const r = await api.connect(c.id);
+        setConnected((m) => new Map(m).set(c.id, r.version));
+      } catch { /* sem senha guardada, fora da VPN...: fica desconectada */ }
+      finally { setConnecting((x) => { const n = new Set(x); n.delete(c.id); return n; }); }
+    }
+    setStatus("");
+  };
+
+  // grava a sessão a cada mudança (com atraso) e ao fechar a janela
+  const sessRef = useRef({ tabs, active, connected });
+  sessRef.current = { tabs, active, connected };
+  useEffect(() => {
+    if (!restored.current) return;
+    const h = setTimeout(() => saveSession(tabs, active, [...connected.keys()]), 600);
+    return () => clearTimeout(h);
+  }, [tabs, active, connected]);
+  useEffect(() => {
+    const h = () => { if (restored.current) { const s = sessRef.current; saveSession(s.tabs, s.active, [...s.connected.keys()]); } };
+    window.addEventListener("beforeunload", h);
+    window.addEventListener("blur", h);
+    const iv = setInterval(h, 5000); // cursor também (muda sem re-render)
+    return () => { window.removeEventListener("beforeunload", h); window.removeEventListener("blur", h); clearInterval(iv); };
+  }, []);
 
   const fail = (e: unknown) => {
     const msg = String(e);

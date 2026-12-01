@@ -18,6 +18,7 @@ export interface Settings {
   tintOn: boolean;     // pintar fundo pela cor do perfil da conexão
   tintStrength: number; // % da cor misturada no fundo
   keys: Record<string, string>; // atalhos alterados (keymap.ts); "" = sem atalho
+  restoreSession: boolean; // reabrir abas, textos e conexões de onde parou
 }
 
 export const DEFAULTS: Settings = {
@@ -34,6 +35,7 @@ export const DEFAULTS: Settings = {
   tintOn: true,
   tintStrength: 10,
   keys: {},
+  restoreSession: true,
 };
 
 /** cores sugeridas para perfis */

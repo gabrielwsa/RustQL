@@ -485,6 +485,7 @@ export default function SqlEditor(p: Props) {
         onChange={p.onText}
         handle={handle}
         onCtrlClick={openRef}
+        cursorKey={String(p.tabId)}
         onSelection={setHasSel}
       />
       {collapsed ? (

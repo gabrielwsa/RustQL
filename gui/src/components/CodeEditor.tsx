@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { cursors } from "../session";
 import { basicSetup } from "codemirror";
 import { Decoration, EditorView, keymap, type DecorationSet } from "@codemirror/view";
 import { Compartment, EditorState, Prec, StateEffect, StateField } from "@codemirror/state";
@@ -71,6 +72,8 @@ interface Props {
   onCtrlClick?(ref: { schema: string | null; name: string }): void;
   /** seleção vazia ou não (habilita "executar só o selecionado") */
   onSelection?(has: boolean): void;
+  /** chave para lembrar o cursor (aba): volta na mesma posição ao reabrir */
+  cursorKey?: string;
 }
 
 // ---- Ctrl+clique: nome sob o mouse vira link ----
@@ -154,6 +157,10 @@ export default function CodeEditor(p: Props) {
       parent: host.current!,
       state: EditorState.create({
         doc: p.value,
+        selection: (() => {
+          const c = p.cursorKey ? cursors.get(p.cursorKey) : undefined;
+          return c == null ? undefined : { anchor: Math.min(c, p.value.length) };
+        })(),
         extensions: [
           basicSetup,
           autocompletion({ icons: false, override: [source, keywords, templateSource(() => cb.current.dialect)] }),
@@ -188,12 +195,15 @@ export default function CodeEditor(p: Props) {
           EditorView.updateListener.of((u) => {
             if (u.docChanged) cb.current.onChange(u.state.doc.toString());
             if (u.selectionSet || u.docChanged) cb.current.onSelection?.(!u.state.selection.main.empty);
+            if ((u.selectionSet || u.docChanged) && cb.current.cursorKey) cursors.set(cb.current.cursorKey, u.state.selection.main.head);
           }),
         ],
       }),
     });
     p.handle.view = view;
     view.focus();
+    // cursor restaurado: rola até ele
+    if (p.cursorKey && cursors.has(p.cursorKey)) view.dispatch({ effects: EditorView.scrollIntoView(view.state.selection.main.head, { y: "center" }) });
     return () => { view.destroy(); p.handle.view = null; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);

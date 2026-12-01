@@ -1,4 +1,5 @@
 import type { ResultFk } from "../grid/edit";
+import VirtualKeyDialog from "../grid/VirtualKeyDialog";
 import { save, settings, subscribe } from "../settings";
 import { useContext, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { TabIdContext } from "../tabctx";
@@ -9,7 +10,7 @@ import {
   buildView, FilterOp, inRects, norm, parseTsv, readClipboard, Rect, selectionAxes, Sort, SortDir, ValueFilter, writeClipboard,
 } from "../grid/view";
 import {
-  CellValue, EditMeta, editApi, EditStatement, exprSql, isUuidType, loadEditMeta, newUuid, parseInput, RowChange, sameTyped,
+  CellValue, EditMeta, editApi, type NeedKey, EditStatement, exprSql, isUuidType, loadEditMeta, newUuid, parseInput, RowChange, sameTyped,
   scriptText, shown, temporalExpr,
 } from "../grid/edit";
 import { condition, filterLabel, likeable } from "../grid/sqlfilter";
@@ -187,6 +188,10 @@ export default function ResultGrid(props: Props) {
   const fkOf = (c: number) => fks.find((f) => f.cols.includes(c));
   const fkCols = useMemo(() => new Set(fks.flatMap((f) => f.cols)), [fks]);
   const [roHint, setRoHint] = useState<string | null>(null);
+  // tabela sem chave: pede o ID virtual ao tentar editar
+  const [needKey, setNeedKey] = useState<NeedKey | null>(null);
+  const [vkOpen, setVkOpen] = useState(false);
+  const [vkRev, setVkRev] = useState(0);
   const [edits, setEdits] = useState<Edits>({});
   const [deleted, setDeleted] = useState<Set<number>>(() => new Set());
   const [added, setAdded] = useState<NewRow[]>([]);
@@ -218,13 +223,23 @@ export default function ResultGrid(props: Props) {
     let dead = false;
     setMeta(null);
     setRoHint(null);
+    setNeedKey(null);
     setFks([]);
     if (!sql || !connId || !table || ncols === 0) return;
     loadEditMeta(connId, sql, table, colKey.split("\u0001"))
-      .then((m) => { if (!dead) { setFks(m.fks ?? []); if ("ro" in m) setRoHint(m.ro); else setMeta(m); } })
+      .then((m) => {
+        if (dead) return;
+        setFks(m.fks ?? []);
+        if ("ro" in m) { setRoHint(m.ro); setNeedKey(m.needKey ?? null); } else setMeta(m);
+      })
       .catch(() => { if (!dead) setRoHint(t.geRoTable); });
     return () => { dead = true; };
-  }, [connId, sql, table, colKey, ncols]);
+  }, [connId, sql, table, colKey, ncols, vkRev]);
+  /** sem meta: tabela sem chave abre a escolha do ID virtual; senão avisa o motivo */
+  const roBlock = (fallback?: string) => {
+    if (needKey) setVkOpen(true);
+    else if (roHint || fallback) flash(roHint ?? fallback!);
+  };
 
   useEffect(() => {
     const el = wrap.current;
@@ -275,7 +290,8 @@ export default function ResultGrid(props: Props) {
   // índices da seleção são da visão: visão nova, seleção nova
   useEffect(() => { setRects([]); setAnchor(null); setActive(null); setMenu(null); setEditing(null); }, [view]);
 
-  const flash = (text: string, err = false) => setNote({ text, err });
+  const flash = (text: string, err = false) => { setNote({ text, err }); setErrOpen(false); };
+  const [errOpen, setErrOpen] = useState(false);
 
   /** valor exibido: o editado, senão o original */
   const valueAt = (vr: number, c: number): CellValue | undefined => {
@@ -352,7 +368,7 @@ export default function ResultGrid(props: Props) {
 
   /** recortar: copia e deixa as células (que aceitam NULL) como NULL */
   const cut = async () => {
-    if (!meta) { await copy("tsv"); if (roHint) flash(roHint); return; }
+    if (!meta) { await copy("tsv"); roBlock(); return; }
     await copy("tsv");
     setNullSelected();
   };
@@ -409,7 +425,7 @@ export default function ResultGrid(props: Props) {
 
   /** `typed`: tecla digitada sobre a célula substitui o conteúdo (como no DBeaver) */
   const startEdit = (cell: Cell, typed?: string) => {
-    if (!meta) { if (roHint) flash(roHint); return; }
+    if (!meta) { roBlock(); return; }
     if (cell.r >= nRows || isDeleted(cell.r) || !editableCol(cell.c)) return;
     const v = valueAt(cell.r, cell.c);
     if (v?.t === "bytes") { flash(t.geBinNoEdit); return; }
@@ -510,7 +526,7 @@ export default function ResultGrid(props: Props) {
 
   /** Ctrl+V: TSV da área de transferência nas células; um valor só preenche toda a seleção */
   const paste = async () => {
-    if (!meta) { flash(roHint ?? t.geRoTable); return; }
+    if (!meta) { roBlock(t.geRoTable); return; }
     let text: string;
     try { text = await readClipboard(); } catch { flash(t.gmPasteFail, true); return; }
     const data = parseTsv(text ?? "");
@@ -1212,7 +1228,21 @@ export default function ResultGrid(props: Props) {
             <button className="icon" title={t.gmShowAll} onClick={() => setHidden(new Set())}>{"\uf06e"}</button>
           </span>
         )}
-        {roHint && <span className="muted ro-hint">{"\uf023"} {roHint}</span>}
+        {roHint && !needKey && <span className="muted ro-hint">{"\uf023"} {roHint}</span>}
+        {needKey && (
+          <button className="ro-hint vk-btn" title={t.vkHint} onClick={() => setVkOpen(true)}>
+            {"\uf084"} {roHint} - {t.vkDefine}
+          </button>
+        )}
+        {meta?.virtual && (
+          <button className="ro-hint vk-btn on" title={t.vkChange} onClick={() => setVkOpen(true)}>
+            {"\uf084"} {t.vkActive}: {meta.keyIdx.map((i) => meta.colNames[i]).join(", ")}
+          </button>
+        )}
+        {vkOpen && (needKey ?? meta?.needKey) && (
+          <VirtualKeyDialog need={(needKey ?? meta?.needKey)!}
+            onDone={(saved) => { setVkOpen(false); if (saved) setVkRev((n) => n + 1); }} />
+        )}
         <span className="spacer" />
         {meta && (
           <button title={withKey(t.geAddRow, "grid.addRow")} onClick={() => addRow()}>{"\uf067"}<span className="lbl"> {t.geAddRow}</span></button>
@@ -1292,6 +1322,19 @@ export default function ResultGrid(props: Props) {
             value={activeValue} />
         )}
       </div>
+      {/* erro: faixa própria acima do rodapé (o rodapé não muda de altura) */}
+      {(note?.err || count?.err) && (() => {
+        const msg = (note?.err ? note.text : count!.text);
+        return (
+          <div className={"grid-err" + (errOpen ? " open" : "")}>
+            <span className="ge-ic">{"\uf071"}</span>
+            <span className="ge-msg" title={errOpen ? undefined : msg}>{msg}</span>
+            <button className="icon" title={errOpen ? t.geErrLess : t.geErrMore} onClick={() => setErrOpen((v) => !v)}>{errOpen ? "\uf077" : "\uf078"}</button>
+            <button className="icon" title={t.geErrCopy} onClick={() => navigator.clipboard.writeText(msg).catch(() => {})}>{"\uf0c5"}</button>
+            <button className="icon" title={t.close} onClick={() => { if (note?.err) setNote(null); else setCount(null); setErrOpen(false); }}>{"\uf00d"}</button>
+          </div>
+        );
+      })()}
       {pending > 0 && (
         <div className="edit-bar">
           <span className="edit-count">{pending} {t.geChanges}</span>
@@ -1319,8 +1362,8 @@ export default function ResultGrid(props: Props) {
         )}
         {/* total que a consulta devolve: tudo carregado = linhas na tela; senão COUNT(*) automático */}
         {!r.has_more && !count && <span className="count">{t.gridTotal}: {r.rows.length.toLocaleString()} {t.rows}</span>}
-        {count && <span className={count.err ? "err" : "count"}>{count.text}</span>}
-        {note && <span className={note.err ? "err" : ""}>{note.text}</span>}
+        {count && !count.err && <span className="count">{count.text}</span>}
+        {note && !note.err && <span>{note.text}</span>}
         <PageSize />
       </div>
       {menu && (
