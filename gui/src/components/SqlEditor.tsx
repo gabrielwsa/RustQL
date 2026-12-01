@@ -1,3 +1,5 @@
+import { invoke } from "@tauri-apps/api/core";
+import { tablePath } from "../grid/edit";
 import { scriptsChanged } from "./ScriptsPanel";
 import { settings } from "../settings";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
@@ -49,7 +51,7 @@ interface Props {
 
 interface LogLine { at: string; sql: string; msg: string; ok: boolean }
 interface ResTab { id: number; title: string; r: QueryResult; sql: string; fetch: number | null; plan?: PlanResult }
-type Panel = number | "log" | "history";
+type Panel = number | "log" | "history" | "none";
 
 interface EdState {
   results: ResTab[];
@@ -61,6 +63,8 @@ interface EdState {
   seq: number;
   busy: boolean;
   histVersion: number;
+  /** aba Log fechada (volta sozinha quando aparece um erro) */
+  logClosed: boolean;
 }
 
 // estado por aba fora do React: a consulta continua e o resultado aparece mesmo
@@ -71,7 +75,7 @@ const stores = new Map<number | string, Store>();
 function getStore(key: number | string): Store {
   let st = stores.get(key);
   if (!st) {
-    st = { s: { results: [], log: [], panel: "log", path: null, seq: 1, busy: false, histVersion: 0 }, subs: new Set() };
+    st = { s: { results: [], log: [], panel: "log", path: null, seq: 1, busy: false, histVersion: 0, logClosed: false }, subs: new Set() };
     stores.set(key, st);
   }
   return st;
@@ -109,9 +113,11 @@ export default function SqlEditor(p: Props) {
   cur.current = p;
 
   const addLog = (sql: string, msg: string, ok: boolean) =>
-    set((x) => ({ log: [{ at: new Date().toLocaleTimeString(), sql, msg, ok }, ...x.log].slice(0, 500) }));
+    set((x) => ({ log: [{ at: new Date().toLocaleTimeString(), sql, msg, ok }, ...x.log].slice(0, 500), logClosed: ok ? x.logClosed : false }));
+  /** fecha a aba Log: mostra o último resultado, ou recolhe o painel */
+  const closeLog = () => set((x) => ({ logClosed: true, panel: x.panel === "log" ? (x.results[x.results.length - 1]?.id ?? "none") : x.panel }));
 
-  const fail = (msg: string) => { addLog("", msg, false); set(() => ({ panel: "log" })); };
+  const fail = (msg: string) => { addLog("", msg, false); set(() => ({ panel: "log", logClosed: false })); };
 
   /** Pede valores para ${var} e :param; null = cancelado. */
   const substitute = async (sqls: string[]): Promise<string[] | null> => {
@@ -158,7 +164,7 @@ export default function SqlEditor(p: Props) {
           } else place(tab, mode);
         } catch (e) {
           addLog(sql, String(e), false);
-          set(() => ({ panel: "log" }));
+          set(() => ({ panel: "log", logClosed: false }));
           failed = true;
           break;
         }
@@ -235,7 +241,7 @@ export default function SqlEditor(p: Props) {
       });
     } catch (e) {
       addLog(sql, String(e), false);
-      set(() => ({ panel: "log" }));
+      set(() => ({ panel: "log", logClosed: false }));
     } finally {
       set(() => ({ busy: false }));
     }
@@ -279,6 +285,24 @@ export default function SqlEditor(p: Props) {
     } catch (e) { fail(String(e)); }
   };
 
+  /** Ctrl+clique num nome: abre a tabela/view (dados ou definições, conforme Configurações) */
+  const openRef = async (ref: { schema: string | null; name: string }) => {
+    const conn = p.conn;
+    const label = ref.schema ? `${ref.schema}.${ref.name}` : ref.name;
+    if (!conn || !p.isConnected) { fail(t.edNotConnected); return; }
+    try {
+      const hits = await invoke<{ path: string[]; schema: string | null; kind: string }[]>("find_table", { id: conn.id, schema: ref.schema, name: ref.name });
+      if (!hits.length) { addLog("", `${t.edRefNotFound}: ${label}`, false); return; }
+      let hit = hits[0];
+      if (hits.length > 1 && !ref.schema) {
+        // sem schema: o padrão da conexão (search_path, banco atual, lista de bibliotecas)
+        const def = await tablePath(conn, ref.name).catch(() => null);
+        hit = hits.find((h) => def && h.schema?.toLowerCase() === def[0].toLowerCase()) ?? hit;
+      }
+      window.dispatchEvent(new CustomEvent("rustql:open-object", { detail: { connId: conn.id, path: hit.path } }));
+    } catch (e) { fail(String(e)); }
+  };
+
   const open = async () => {
     try {
       const f = await editorApi.scriptOpen();
@@ -312,7 +336,7 @@ export default function SqlEditor(p: Props) {
     v.focus();
   };
 
-  const toggleHistory = () => set((x) => ({ panel: x.panel === "history" ? (x.results[0]?.id ?? "log") : "history" }));
+  const toggleHistory = () => set((x) => ({ panel: x.panel === "history" ? (x.results[0]?.id ?? (x.logClosed ? "none" : "log")) : "history" }));
 
   // atalhos (Configurações > Atalhos). Na captura, antes do CodeMirror: no WebKitGTK o Ctrl+Enter inseria uma linha.
   const onKey = (e: React.KeyboardEvent) => {
@@ -348,7 +372,7 @@ export default function SqlEditor(p: Props) {
 
   const closeResult = (id: number) => set((x) => {
     const rest = x.results.filter((r) => r.id !== id);
-    return { results: rest, panel: x.panel === id ? (rest[rest.length - 1]?.id ?? "log") : x.panel };
+    return { results: rest, panel: x.panel === id ? (rest[rest.length - 1]?.id ?? (x.logClosed ? "none" : "log")) : x.panel };
   });
 
   const canRun = !!p.conn && p.isConnected && !s.busy;
@@ -356,6 +380,8 @@ export default function SqlEditor(p: Props) {
   useKeymap(); // dicas dos botões seguem os atalhos configurados
   const active = typeof s.panel === "number" ? s.results.find((r) => r.id === s.panel) : undefined;
   const panel = active ? active.id : s.panel === "history" ? "history" : typeof s.panel === "number" ? "log" : s.panel;
+  // sem resultados, Log fechado e fora do Histórico: o editor ocupa tudo
+  const collapsed = !active && s.logClosed && panel !== "history";
 
   // altura do painel de resultados/log (arrastável; vale para todas as abas)
   const box = useRef<HTMLDivElement>(null);
@@ -420,7 +446,15 @@ export default function SqlEditor(p: Props) {
         }}
         onChange={p.onText}
         handle={handle}
+        onCtrlClick={openRef}
       />
+      {collapsed ? (
+        // tudo fechado: só uma barra fina para reabrir o Log ou o Histórico
+        <div className="panel-tabs result-collapsed">
+          <button onClick={() => set(() => ({ logClosed: false, panel: "log" }))}>{"\uf0d8"} {t.log}</button>
+          <button onClick={() => set(() => ({ panel: "history" }))}>{t.edHistory}</button>
+        </div>
+      ) : <>
       <div className="hsplitter" title={t.resizeHint} onMouseDown={startResize}
         onDoubleClick={() => saveResH(null)} />
       <div className="result-panel" style={resH ? { flexBasis: resH } : undefined}>
@@ -432,7 +466,12 @@ export default function SqlEditor(p: Props) {
               <button className="icon close" title={t.edCloseResult} onClick={() => closeResult(r.id)}>{"\uf00d"}</button>
             </span>
           ))}
-          <button className={panel === "log" ? "on" : ""} onClick={() => set(() => ({ panel: "log" }))}>{t.log}</button>
+          {!s.logClosed && (
+            <span className={"res-tab" + (panel === "log" ? " on" : "")} onAuxClick={(e) => e.button === 1 && closeLog()}>
+              <button className={panel === "log" ? "on" : ""} onClick={() => set(() => ({ panel: "log" }))}>{t.log}</button>
+              <button className="icon close" title={t.edCloseLog} onClick={closeLog}>{"\uf00d"}</button>
+            </span>
+          )}
           <button className={panel === "history" ? "on" : ""} onClick={() => set(() => ({ panel: "history" }))}>{t.edHistory}</button>
         </div>
         {active?.plan ? (
@@ -463,6 +502,7 @@ export default function SqlEditor(p: Props) {
           </div>
         )}
       </div>
+      </>}
       {vars && <VarsDialog names={vars.names} params={vars.params} onDone={vars.resolve} />}
       {tplOpen && <TemplatesDialog onClose={() => { setTplOpen(false); handle.view?.focus(); }} />}
     </div>

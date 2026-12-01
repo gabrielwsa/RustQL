@@ -1,7 +1,7 @@
 import { useEffect, useRef } from "react";
 import { basicSetup } from "codemirror";
-import { EditorView, keymap } from "@codemirror/view";
-import { Compartment, EditorState, Prec } from "@codemirror/state";
+import { Decoration, EditorView, keymap, type DecorationSet } from "@codemirror/view";
+import { Compartment, EditorState, Prec, StateEffect, StateField } from "@codemirror/state";
 import { deleteLine, indentWithTab, toggleComment } from "@codemirror/commands";
 import { autocompletion, startCompletion, type CompletionSource } from "@codemirror/autocomplete";
 import { openSearchPanel } from "@codemirror/search";
@@ -35,14 +35,18 @@ const theme = EditorView.theme(
   { dark: true },
 );
 
+// cores do SQL: palavras-chave em azul forte (como no DBeaver), textos verdes, números laranja
 const colors = HighlightStyle.define([
-  { tag: tags.keyword, color: "#8fb4d8" },
-  { tag: [tags.string, tags.special(tags.string)], color: "#a8c79a" },
-  { tag: [tags.number, tags.bool, tags.null], color: "#d7a96b" },
-  { tag: tags.comment, color: "#6b717b", fontStyle: "italic" },
-  { tag: [tags.typeName, tags.standard(tags.name)], color: "#c09ad8" },
-  { tag: tags.operator, color: "#b0b4bb" },
-  { tag: tags.special(tags.name), color: "#d4d7dd" },
+  { tag: [tags.keyword, tags.operatorKeyword, tags.controlKeyword, tags.definitionKeyword, tags.modifier], color: "#4f9cf0", fontWeight: "700" },
+  { tag: [tags.string, tags.special(tags.string)], color: "#7fc77a" },
+  { tag: [tags.number, tags.integer, tags.float], color: "#e5a25a" },
+  { tag: [tags.bool, tags.null, tags.atom], color: "#d77ad6", fontWeight: "700" },
+  { tag: [tags.lineComment, tags.blockComment, tags.comment], color: "#6f7782", fontStyle: "italic" },
+  { tag: [tags.typeName, tags.standard(tags.name)], color: "#c79bf0" },
+  { tag: [tags.function(tags.variableName), tags.function(tags.name)], color: "#3fc7c0" },
+  { tag: [tags.operator, tags.punctuation, tags.paren, tags.separator], color: "#aab2bd" },
+  { tag: tags.special(tags.name), color: "#e8c46a" },
+  { tag: tags.labelName, color: "#e8c46a" },
 ]);
 
 export interface EditorHandle {
@@ -56,7 +60,41 @@ interface Props {
   completion: CompletionEnv;
   onChange(s: string): void;
   handle: EditorHandle;
+  /** Ctrl+clique num nome (tabela, schema.tabela, LIB/ARQ) */
+  onCtrlClick?(ref: { schema: string | null; name: string }): void;
 }
+
+// ---- Ctrl+clique: nome sob o mouse vira link ----
+const IDENT = /[\w$#@"`\[\]]/;
+/** trecho do identificador (com qualificador . ou /) em volta de pos */
+function identAt(doc: string, pos: number): { from: number; to: number } | null {
+  const ok = (c: string | undefined) => !!c && (IDENT.test(c) || c === "." || c === "/");
+  let a = pos, b = pos;
+  while (a > 0 && ok(doc[a - 1])) a--;
+  while (b < doc.length && ok(doc[b])) b++;
+  // pontas soltas (". " no fim de frase, "/" de divisão)
+  while (a < b && (doc[a] === "." || doc[a] === "/")) a++;
+  while (b > a && (doc[b - 1] === "." || doc[b - 1] === "/")) b--;
+  if (b <= a || !/[A-Za-z_$#@]/.test(doc.slice(a, b))) return null;
+  return { from: a, to: b };
+}
+/** "LIB.TAB", "LIB/TAB", "\"s\".\"t\"", "`s`.`t`", "[s].[t]" -> partes sem aspas */
+export function parseRef(s: string): { schema: string | null; name: string } | null {
+  const parts = s.split(/[./]/).map((p) => p.replace(/^["`\[]|["`\]]$/g, "")).filter(Boolean);
+  if (!parts.length || parts.length > 3) return null;
+  const name = parts[parts.length - 1];
+  return { schema: parts.length >= 2 ? parts[parts.length - 2] : null, name };
+}
+const setLink = StateEffect.define<{ from: number; to: number } | null>();
+const linkField = StateField.define<DecorationSet>({
+  create: () => Decoration.none,
+  update(v, tr) {
+    v = v.map(tr.changes);
+    for (const e of tr.effects) if (e.is(setLink)) v = e.value ? Decoration.set([Decoration.mark({ class: "cm-ctrl-link" }).range(e.value.from, e.value.to)]) : Decoration.none;
+    return v;
+  },
+  provide: (f) => EditorView.decorations.from(f),
+});
 
 // comandos do CodeMirror com atalho configurável (Configurações > Atalhos)
 const CM_CMDS: Record<string, Command> = {
@@ -115,6 +153,29 @@ export default function CodeEditor(p: Props) {
           lang.current.of(langFor(p.dialect)),
           theme,
           syntaxHighlighting(colors),
+          linkField,
+          EditorView.domEventHandlers({
+            mousemove: (e, v) => {
+              const pos = e.ctrlKey || e.metaKey ? v.posAtCoords({ x: e.clientX, y: e.clientY }) : null;
+              const r = pos == null || !cb.current.onCtrlClick ? null : identAt(v.state.doc.toString(), pos);
+              const cur = v.state.field(linkField).size ? v.state.field(linkField).iter() : null;
+              if ((r?.from ?? -1) !== (cur?.from ?? -1) || (r?.to ?? -1) !== (cur?.to ?? -1)) v.dispatch({ effects: setLink.of(r) });
+              return false;
+            },
+            mouseleave: (_e, v) => { if (v.state.field(linkField).size) v.dispatch({ effects: setLink.of(null) }); return false; },
+            keyup: (e, v) => { if (!e.ctrlKey && !e.metaKey && v.state.field(linkField).size) v.dispatch({ effects: setLink.of(null) }); return false; },
+            mousedown: (e, v) => {
+              if (!(e.ctrlKey || e.metaKey) || e.button !== 0 || e.shiftKey || e.altKey || !cb.current.onCtrlClick) return false;
+              const pos = v.posAtCoords({ x: e.clientX, y: e.clientY });
+              if (pos == null) return false;
+              const r = identAt(v.state.doc.toString(), pos);
+              const ref = r && parseRef(v.state.sliceDoc(r.from, r.to));
+              if (!ref) return false;
+              e.preventDefault();
+              cb.current.onCtrlClick(ref);
+              return true;
+            },
+          }),
           EditorView.updateListener.of((u) => {
             if (u.docChanged) cb.current.onChange(u.state.doc.toString());
           }),

@@ -91,7 +91,7 @@ async function scalar(connId: string, sql: string): Promise<string | null> {
 }
 
 /** caminho do navegador [schema, "tables", nome] (SQLite: ["tables", nome]) */
-async function tablePath(conn: ConnectionConfig, text: string): Promise<string[] | null> {
+export async function tablePath(conn: ConnectionConfig, text: string): Promise<string[] | null> {
   const d = conn.driver;
   const parts = tableParts(d, text);
   if (parts.length === 0 || parts.length > 2) return null;

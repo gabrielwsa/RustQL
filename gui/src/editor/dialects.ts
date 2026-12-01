@@ -25,9 +25,17 @@ const DB2_BUILTIN = `coalesce ifnull nullif value cast digits char varchar subst
 
 const join = (...s: string[]) => s.join(" ").split(/\s+/).filter(Boolean).join(" ");
 
+// palavras do SQL padrão do lang-sql (o `spec` dele vem vazio: a lista fica em dialect.words)
+const std = (() => {
+  const w = (StandardSQL as unknown as { dialect: { words: Record<string, number> } }).dialect.words;
+  const kw = w.select, ty = w.integer;
+  const of = (t: number) => Object.keys(w).filter((k) => w[k] === t).join(" ");
+  return { keywords: of(kw), types: of(ty) };
+})();
+
 export const Db2i = SQLDialect.define({
-  keywords: join(StandardSQL.spec.keywords ?? "", DB2_KEYWORDS),
-  types: join(StandardSQL.spec.types ?? "", DB2_TYPES),
+  keywords: join(std.keywords, DB2_KEYWORDS),
+  types: join(std.types, DB2_TYPES),
   builtin: DB2_BUILTIN,
   identifierQuotes: '"',
 });

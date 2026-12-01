@@ -154,6 +154,51 @@ pub async fn search_objects(state: tauri::State<'_, AppState>, query: String, li
     Ok(out)
 }
 
+/// Ctrl+clique no editor: tabela/view com este nome (e schema, se veio) na conexão do editor.
+/// Mais de um resultado sem schema: o front escolhe pelo schema padrão.
+#[tauri::command]
+pub async fn find_table(state: tauri::State<'_, AppState>, id: Uuid, schema: Option<String>, name: String) -> Result<Vec<Hit>> {
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (conn_name, driver) = {
+        let store = state.store.lock().await;
+        let c = store.get(id)?;
+        (c.name.clone(), c.driver)
+    };
+    let Some(sql) = catalog_sql(driver, &name, 200) else { return Ok(Vec::new()) };
+    let sess = state.session(id).await?;
+    let r = {
+        let mut s = sess.lock().await;
+        tokio::time::timeout(Duration::from_secs(15), s.execute(&sql, Some(200)))
+            .await
+            .map_err(|_| dbviwear_core::Error::Database("tempo esgotado procurando a tabela".into()))??
+    };
+    let eq = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
+    let mut hits = Vec::new();
+    for row in r.rows {
+        let sch = text(row.first());
+        let Some(obj) = text(row.get(1)) else { continue };
+        if !eq(&obj, &name) {
+            continue;
+        }
+        if let (Some(want), Some(got)) = (&schema, &sch) {
+            if !eq(want, got) {
+                continue;
+            }
+        }
+        let view = text(row.get(2)).as_deref() == Some("V");
+        let folder = if view { "views" } else { "tables" };
+        let path = match (&sch, driver) {
+            (_, DriverKind::Sqlite) | (None, _) => vec![folder.to_string(), obj.clone()],
+            (Some(s), _) => vec![s.clone(), folder.to_string(), obj.clone()],
+        };
+        hits.push(Hit { conn_id: id, conn_name: conn_name.clone(), path, kind: if view { "view" } else { "table" }, schema: sch, name: obj });
+    }
+    Ok(hits)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

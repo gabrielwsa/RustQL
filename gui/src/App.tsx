@@ -163,14 +163,23 @@ export default function App() {
   // FK no grid: abre a tabela referenciada já filtrada
   const viewDataRef = useRef(viewData);
   viewDataRef.current = viewData;
+  const openEntityRef = useRef<(c: ConnectionConfig, path: string[]) => void>(() => {});
   useEffect(() => {
     const h = (e: Event) => {
       const d = (e as CustomEvent<{ connId: string; path: string[]; where: string }>).detail;
       const c = conns.find((x) => x.id === d.connId);
       if (c) viewDataRef.current(c, d.path, d.where);
     };
+    // Ctrl+clique no editor: abre como o clique na tabela do navegador
+    const o = (e: Event) => {
+      const d = (e as CustomEvent<{ connId: string; path: string[] }>).detail;
+      const c = conns.find((x) => x.id === d.connId);
+      if (!c) return;
+      if (settings().tableClick === "entity") openEntityRef.current(c, d.path); else viewDataRef.current(c, d.path);
+    };
     window.addEventListener("rustql:open-data", h);
-    return () => window.removeEventListener("rustql:open-data", h);
+    window.addEventListener("rustql:open-object", o);
+    return () => { window.removeEventListener("rustql:open-data", h); window.removeEventListener("rustql:open-object", o); };
   }, [conns]);
 
   const showDdl = async (c: ConnectionConfig, path: string[]) => {
@@ -222,11 +231,13 @@ export default function App() {
   };
 
   // editor de entidade: uma aba por objeto
+  // (ref usado pelo Ctrl+clique do editor, registrado depois da definição)
   const openEntity = (c: ConnectionConfig, path: string[]) => {
     const same = tabs.find((x) => x.connId === c.id && x.entity?.join("\u0000") === path.join("\u0000"));
     if (same) return setActive(same.id);
     openTab({ ...newTab(c.id, `\uf0ce ${path[path.length - 1]}`), entity: path });
-  };
+  };  openEntityRef.current = openEntity;
+
 
   const importDbeaver = async () => {
     try {

@@ -57,7 +57,7 @@ impl AppState {
         profile::guard(policy, sql_text)
     }
 
-    async fn session(&self, id: Uuid) -> Result<Arc<Mutex<Box<dyn Session>>>> {
+    pub(crate) async fn session(&self, id: Uuid) -> Result<Arc<Mutex<Box<dyn Session>>>> {
         self.sessions
             .lock()
             .await
@@ -377,6 +377,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             profiles::profiles_init, profiles::save_profile, profiles::delete_profile,
             search::search_objects,
+            search::find_table,
             history::history_list, history::history_clear, completion::completion_names, completion::completion_columns,
             scripts::script_open, scripts::script_save, scripts::scripts_list, scripts::scripts_search, scripts::scripts_read, scripts::scripts_write,
             scripts::scripts_rename, scripts::scripts_delete, scripts::scripts_open_dir, scripts::sql_variables, scripts::sql_substitute,

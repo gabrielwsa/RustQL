@@ -459,3 +459,8 @@ body.resizing-v { cursor: row-resize; user-select: none; -webkit-user-select: no
 .qo mark { background: color-mix(in srgb, var(--accent) 35%, transparent); color: var(--fg); border-radius: 2px; }
 .scripts-list .node.script-row .name { flex: 1 1 auto; min-width: 0; max-width: none; }
 .scripts-list .node.script-row .scr-when { margin-left: auto; text-align: right; min-width: 3.2em; }
+/* Ctrl+clique no editor: nome vira link */
+.cm-ctrl-link { text-decoration: underline; text-underline-offset: 3px; color: var(--accent) !important; cursor: pointer; }
+.cm-ctrl-link * { color: var(--accent) !important; }
+/* painel de resultados recolhido: barra fina embaixo do editor */
+.panel-tabs.result-collapsed { border-top: 1px solid var(--line); flex: none; }
