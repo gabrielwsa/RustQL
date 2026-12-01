@@ -534,3 +534,12 @@ button.sel.open .sel-caret { color: var(--accent); }
 
 /* aba de tabela: schema antes do nome */
 .tabs .tab .tab-schema { color: var(--muted); }
+
+/* conexão selecionada: bem visível mesmo com a cor do perfil (Produção etc.) */
+.node.conn.sel { background: color-mix(in srgb, var(--accent) 30%, #21252b); box-shadow: inset 0 0 0 1px var(--accent); }
+.node.conn.sel .name { font-weight: 700; }
+.node.conn.sel .conn-drv { color: color-mix(in srgb, var(--fg) 75%, var(--muted)); }
+
+/* aba de dados com a conexão fechada */
+.df-closed { display: flex; align-items: center; gap: 12px; margin: 12px; padding: 10px 14px; border: 1px solid var(--line); border-radius: var(--radius-sm); color: var(--muted); }
+.df-closed span { flex: 1; }

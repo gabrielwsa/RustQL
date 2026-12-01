@@ -266,6 +266,8 @@ const pt = {
   // --- fim SSH ---
   prodConfirm: "Executar instruções que alteram dados?",
   notConnected: "Conexão fechada. Conecte antes de executar.",
+  edConnectAsk: "A conexão \"{0}\" está fechada. Conectar agora e executar?",
+  dataConnClosed: "A conexão \"{0}\" está fechada.",
   // editor
   edResult: "Resultado",
   edHistory: "Histórico",
@@ -836,6 +838,8 @@ const es: typeof pt = {
   // --- fin SSH ---
   prodConfirm: "¿Ejecutar sentencias que modifican datos?",
   notConnected: "Conexión cerrada. Conecte antes de ejecutar.",
+  edConnectAsk: "La conexión \"{0}\" está cerrada. ¿Conectar ahora y ejecutar?",
+  dataConnClosed: "La conexión \"{0}\" está cerrada.",
   // editor
   edResult: "Resultado",
   edHistory: "Historial",

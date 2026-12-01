@@ -181,6 +181,14 @@ export default function Navigator(p: Props) {
     if (n.has(id)) n.delete(id); else n.add(id);
     return n;
   }), []);
+  // conexão que acabou de conectar começa recolhida (abre com um clique)
+  const prevConnected = useRef<Set<string>>(new Set(p.connected.keys()));
+  useEffect(() => {
+    const now = new Set(p.connected.keys());
+    const fresh = [...now].filter((id) => !prevConnected.current.has(id));
+    prevConnected.current = now;
+    if (fresh.length) setCollapsed((s) => new Set([...s, ...fresh]));
+  }, [p.connected]);
   const collapseAll = () => setCollapsed(new Set(p.conns.filter((c) => p.connected.has(c.id)).map((c) => c.id)));
   // achados no catálogo: carrega os nós até cada um (schema > Tabelas), e o filtro abre o caminho na árvore
   useEffect(() => {

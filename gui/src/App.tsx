@@ -132,6 +132,17 @@ export default function App() {
     }
   };
 
+  // pedido de conexão vindo do editor/aba de dados (executar com a conexão fechada)
+  useEffect(() => {
+    const h = (e: Event) => {
+      const id = (e as CustomEvent<string>).detail;
+      const c = conns.find((x) => x.id === id);
+      if (c && !connected.has(c.id) && !connecting.has(c.id)) doConnect(c);
+    };
+    window.addEventListener("rustql:connect", h);
+    return () => window.removeEventListener("rustql:connect", h);
+  });
+
   const toggleConnect = async (c: ConnectionConfig) => {
     if (!connected.has(c.id)) return doConnect(c);
     try {

@@ -45,6 +45,8 @@ export default function DataTab({ conn, path, isConnected, where, orderBy, onFil
   const [r, setR] = useState<QueryResult | null>(null);
   const [sql, setSql] = useState("");
   const [busy, setBusy] = useState(false);
+  // conexão fechada: mostra o aviso com o botão de conectar (os dados carregam ao conectar)
+  const [closed, setClosed] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const fetchRef = useRef<number | null>(null);
   const whereInput = useRef<HTMLInputElement>(null);
@@ -60,7 +62,8 @@ export default function DataTab({ conn, path, isConnected, where, orderBy, onFil
   };
 
   const run = useCallback(async (wh: string, ob: string, fetch: number | null = settings().pageSize) => {
-    if (!isConnected) { setErr(t.notConnected); return; }
+    if (!isConnected) { setErr(null); setClosed(true); return; }
+    setClosed(false);
     const q = build(wh, ob);
     setBusy(true);
     setErr(null);
@@ -132,6 +135,12 @@ export default function DataTab({ conn, path, isConnected, where, orderBy, onFil
         <ProfileBadge conn={conn} />
       </div>
       {err && <div className="df-err">{err}</div>}
+      {closed && !isConnected && (
+        <div className="df-closed">
+          <span>{"\uf127"} {t.dataConnClosed.replace("{0}", conn.name)}</span>
+          <button className="primary" onClick={() => window.dispatchEvent(new CustomEvent("rustql:connect", { detail: conn.id }))}>{"\uf0c1"} {t.connect}</button>
+        </div>
+      )}
       <div className="data-grid">
         {busy && <RunOverlay solid={!r} onCancel={() => api.cancel(conn.id)} />}
         {r ? (

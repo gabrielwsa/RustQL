@@ -140,10 +140,27 @@ export default function SqlEditor(p: Props) {
     }));
   };
 
+  // conexão fechada: avisa, conecta e executa quando a conexão abrir
+  const pending = useRef<(() => void) | null>(null);
+  const connectThen = async (conn: ConnectionConfig, then: () => void) => {
+    if (!(await ask(t.edConnectAsk.replace("{0}", conn.name)))) return;
+    pending.current = then;
+    addLog("", `${t.connecting} ${conn.name}...`, true);
+    window.dispatchEvent(new CustomEvent("rustql:connect", { detail: conn.id }));
+  };
+  useEffect(() => {
+    if (!p.isConnected || !pending.current) return;
+    const f = pending.current;
+    pending.current = null;
+    f();
+  }, [p.isConnected]);
+  // trocou de conexão: o pedido antigo não vale mais
+  useEffect(() => { pending.current = null; }, [p.conn?.id]);
+
   const run = async (raw: string[], mode: Mode, fetch: number | null = page()) => {
     const conn = cur.current.conn;
     if (!conn || raw.length === 0 || store.s.busy) return;
-    if (!cur.current.isConnected) return fail(t.notConnected);
+    if (!cur.current.isConnected) return connectThen(conn, () => run(raw, mode, fetch));
     let sqls: string[] | null;
     try { sqls = await substitute(raw); } catch (e) { return fail(String(e)); }
     if (!sqls) return;
@@ -229,7 +246,7 @@ export default function SqlEditor(p: Props) {
     const conn = cur.current.conn;
     const v = handle.view;
     if (!conn || !v || store.s.busy) return;
-    if (!cur.current.isConnected) return fail(t.notConnected);
+    if (!cur.current.isConnected) return connectThen(conn, () => explain());
     const { from, to, head } = v.state.selection.main;
     const doc = v.state.doc.toString();
     let raw = doc.slice(from, to).trim();
@@ -304,9 +321,10 @@ export default function SqlEditor(p: Props) {
 
   /** Ctrl+clique num nome: abre a tabela/view (dados ou definições, conforme Configurações) */
   const openRef = async (ref: { schema: string | null; name: string }) => {
-    const conn = p.conn;
+    const conn = cur.current.conn;
     const label = ref.schema ? `${ref.schema}.${ref.name}` : ref.name;
-    if (!conn || !p.isConnected) { fail(t.edNotConnected); return; }
+    if (!conn) { fail(t.edNotConnected); return; }
+    if (!cur.current.isConnected) { connectThen(conn, () => openRef(ref)); return; }
     try {
       const hits = await invoke<{ path: string[]; schema: string | null; kind: string }[]>("find_table", { id: conn.id, schema: ref.schema, name: ref.name });
       if (!hits.length) { addLog("", `${t.edRefNotFound}: ${label}`, false); return; }
