@@ -18,6 +18,9 @@ import { initProfiles } from "./profiles";
 import { binding, match, useKeymap, withKey } from "./keymap";
 import { fmt, gridPendingTotal, pendingTabs, updateApi, UpdatePill, useUpdate } from "./Update";
 import { TabIdContext } from "./tabctx";
+import CtxMenu, { type MenuEntry } from "./grid/CtxMenu";
+import { writeText } from "@tauri-apps/plugin-clipboard-manager";
+import { splitPath } from "./objects/api";
 
 interface ScriptTab { id: number; title: string; connId: string | null; text: string; savedText: string; path?: string; autorun: boolean; entity?: string[]; dataOf?: string; data?: { path: string[]; where: string; orderBy: string } }
 
@@ -307,6 +310,35 @@ export default function App() {
   useKeymap();
   const tabConn = (tab && conns.find((c) => c.id === tab.connId)) ?? null;
 
+  // aba de tabela (dados ou definições): objeto, schema e menu do botão direito
+  const tabObj = (x: ScriptTab) => {
+    const path = x.data?.path ?? x.entity;
+    const c = path && conns.find((k) => k.id === x.connId);
+    if (!path || !c) return null;
+    return { c, path, schema: splitPath(c, path).schema, name: path[path.length - 1] };
+  };
+  const [tabMenu, setTabMenu] = useState<{ x: number; y: number; id: number } | null>(null);
+  const tabMenuItems = (id: number): MenuEntry[] => {
+    const x = tabs.find((k) => k.id === id);
+    if (!x) return [];
+    const o = tabObj(x);
+    const copy = (s: string) => writeText(s).catch(() => {});
+    const others = tabs.filter((k) => k.id !== id);
+    return [
+      o && { label: t.copyName, icon: "\uf0c5", onClick: () => copy(o.name) },
+      o && { label: t.tabCopyFull, icon: "\uf0c5", onClick: () => copy(qualifiedName(o.c.driver, o.path, o.c.properties)) },
+      o && { label: t.tabCopySelect, icon: "\uf1c0", onClick: () => copy(`SELECT * FROM ${qualifiedName(o.c.driver, o.path, o.c.properties)}`) },
+      o && "sep",
+      o && !x.data && { label: t.viewData, icon: "\uf0ce", onClick: () => viewData(o.c, o.path) },
+      o && !x.entity && { label: t.navOpen, icon: "\uf2d0", onClick: () => openEntity(o.c, o.path) },
+      o && { label: t.showDdl, icon: "\uf121", onClick: () => showDdl(o.c, o.path) },
+      o && { label: t.trMenu, icon: "\uf019", onClick: () => window.dispatchEvent(new CustomEvent("rustql:export", { detail: { connId: o.c.id, path: o.path } })) },
+      "sep",
+      { label: t.tabClose, icon: "\uf00d", onClick: () => closeTab(id) },
+      others.length > 0 && { label: t.tabCloseOthers, onClick: () => others.forEach((k) => closeTab(k.id)) },
+    ];
+  };
+
   return (
     <div className="app" style={{ gridTemplateColumns: `${sideW}px auto 1fr` }}>
       <aside className="sidebar">
@@ -342,12 +374,20 @@ export default function App() {
         <div className="tabs">
           {tabs.map((x) => (
             <div key={x.id} className={"tab" + (x.id === active ? " active" : "")} onClick={() => setActive(x.id)}
-              onAuxClick={(e) => e.button === 1 && closeTab(x.id)}>
-              <span title={x.data?.where ? `WHERE ${x.data.where}` : undefined}>{x.title}</span>
+              onAuxClick={(e) => e.button === 1 && closeTab(x.id)}
+              onContextMenu={(e) => { e.preventDefault(); setTabMenu({ x: e.clientX, y: e.clientY, id: x.id }); }}>
+              <span title={(() => {
+                const o = tabObj(x);
+                const head = o ? `${o.c.name} / ${o.schema ? o.schema + "." : ""}${o.name}` : "";
+                return [head, x.data?.where ? `WHERE ${x.data.where}` : ""].filter(Boolean).join("\n") || undefined;
+              })()}>
+                {(() => { const o = tabObj(x); return o?.schema ? <span className="tab-schema">{o.schema}.</span> : null; })()}{x.title}
+              </span>
               {isDirty(x) && <span className="tab-dirty" title={t.tabUnsaved}>*</span>}
               <button className="icon" onClick={(e) => { e.stopPropagation(); closeTab(x.id); }}>{"\uf00d"}</button>
             </div>
           ))}
+          {tabMenu && <CtxMenu x={tabMenu.x} y={tabMenu.y} items={tabMenuItems(tabMenu.id)} onClose={() => setTabMenu(null)} />}
           <button className="icon" title={withKey(t.newScript, "app.newScript")} onClick={() => openTab(newTab(selected ?? tab?.connId ?? null))}>{"\uf067"}</button>
         </div>
         <TabIdContext.Provider value={tab?.id ?? null}>

@@ -92,6 +92,16 @@ export default function Navigator(p: Props) {
   const [showSettings, setShowSettings] = useState(false);
   const [objDlg, setObjDlg] = useState<ObjTarget | null>(null);
   const [copySrc, setCopySrc] = useState<{ conn: ConnectionConfig; path: string[] } | null>(null);
+  // "Exportar..." vindo de fora da árvore (menu da aba)
+  useEffect(() => {
+    const h = (e: Event) => {
+      const d = (e as CustomEvent<{ connId: string; path: string[] }>).detail;
+      const c = p.conns.find((x) => x.id === d.connId);
+      if (c) setCopySrc({ conn: c, path: d.path });
+    };
+    window.addEventListener("rustql:export", h);
+    return () => window.removeEventListener("rustql:export", h);
+  }, [p.conns]);
   const filter = filterRaw.trim().toLowerCase();
   // busca no catálogo de todas as conexões abertas (todos os schemas/bibliotecas, não só o que foi carregado)
   const [dbHits, setDbHits] = useState<{ hits: Hit[]; skipped: string[]; busy: boolean } | null>(null);

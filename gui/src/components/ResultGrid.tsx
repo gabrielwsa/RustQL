@@ -1147,7 +1147,8 @@ export default function ResultGrid(props: Props) {
     const ri = isNew ? -1 : s.ri;
     const del = !isNew && deleted.has(ri);
     const rowEdits = isNew ? undefined : edits[ri];
-    const trCls = del ? "deleted" : isNew ? "added" : "";
+    // linha da célula ativa marcada
+    const trCls = (del ? "deleted" : isNew ? "added" : "") + (active && active.r === vr ? " cross-row" : "");
     return (
       <tr key={isNew ? `n${s.nr.id}` : `o${ri}`} data-r={vr} style={{ height: ROW_H }} className={trCls}>
         <td className="rownum">{isNew ? "+" : ri + 1}</td>
