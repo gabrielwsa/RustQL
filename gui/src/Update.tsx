@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { t } from "./i18n";
+import Spinner from "./components/Spinner";
 
 // --- atualizações (gui/src-tauri/src/update.rs) ---
 
@@ -77,16 +78,16 @@ export const gridPendingTotal = () => [...gridPending.values()].reduce((a, b) =>
 /** abas com alterações do grid não gravadas */
 export const pendingTabs = () => new Set([...gridPending.values()].flatMap((x) => (x.tab == null ? [] : [x.tab])));
 
-const SPIN = "\uf110", DOWN = "\uf019", RESTART = "\uf021";
+const DOWN = "\uf019", RESTART = "\uf021";
 
 /** Aviso na barra de status: nova versão -> baixando -> reiniciar e atualizar. */
 export function UpdatePill({ s, onRestart }: { s: UpdateStatus | null; onRestart: () => void }) {
   if (!s || !["available", "downloading", "ready", "installing"].includes(s.state)) return null;
   const v = s.version ?? "";
   if (s.state === "downloading")
-    return <span className="upd-pill busy"><span className="upd-ico spin">{SPIN}</span>{fmt(t.updDownloading, { p: s.percent })}</span>;
+    return <span className="upd-pill busy"><span className="upd-ico"><Spinner size={14} /></span>{fmt(t.updDownloading, { p: s.percent })}</span>;
   if (s.state === "installing")
-    return <span className="upd-pill busy"><span className="upd-ico spin">{SPIN}</span>{s.needsPassword ? t.updInstallingPw : t.updInstalling}</span>;
+    return <span className="upd-pill busy"><span className="upd-ico"><Spinner size={14} /></span>{s.needsPassword ? t.updInstallingPw : t.updInstalling}</span>;
   if (s.state === "ready") {
     // instalação cancelada ou que falhou fica aqui, com o motivo na dica
     const hint = s.needsPassword ? t.updHintReadyPw : t.updHintReady;
@@ -137,7 +138,7 @@ export function AboutPane() {
       <span className="f-label">{t.aboutUpdates}</span>
       <div className="f-field about-check">
         <button type="button" disabled={checking} onClick={check}>
-          <span className={"upd-ico" + (checking ? " spin" : "")}>{checking ? SPIN : RESTART}</span>
+          <span className="upd-ico">{checking ? <Spinner size={14} /> : RESTART}</span>
           {checking ? t.updChecking : t.updCheck}
         </button>
       </div>

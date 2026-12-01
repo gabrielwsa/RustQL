@@ -1,3 +1,4 @@
+import { RunInline, RunOverlay } from "./RunIndicator";
 import { invoke } from "@tauri-apps/api/core";
 import { tablePath } from "../grid/edit";
 import { scriptsChanged } from "./ScriptsPanel";
@@ -5,7 +6,7 @@ import { settings } from "../settings";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { api, byteOffset, ConnectionConfig, isReadOnlySql, QueryResult } from "../api";
 import CodeEditor, { EditorHandle } from "./CodeEditor";
-import ResultGrid from "./ResultGrid";
+import ResultGrid, { fmtMs } from "./ResultGrid";
 import { ask, policyCheck } from "./Confirm";
 import { t } from "../i18n";
 import { matchArea, useKeymap, withKey } from "../keymap";
@@ -17,7 +18,6 @@ import { refreshMeta } from "../editor/completion";
 import VarsDialog, { type VarsResult } from "../editor/VarsDialog";
 import PlanView from "../editor/PlanView";
 import TemplatesDialog from "../editor/TemplatesDialog";
-import Spinner from "./Spinner";
 import type { PlanResult } from "../editor/api";
 import HistoryPanel from "../editor/HistoryPanel";
 
@@ -157,8 +157,8 @@ export default function SqlEditor(p: Props) {
       for (const sql of sqls) {
         try {
           const r = await api.execute(conn.id, sql, fetch);
-          addLog(sql, r.affected != null ? `${r.affected} ${t.affected}, ${r.elapsed_ms} ms`
-            : `${r.rows.length}${r.has_more ? "+" : ""} ${t.rows}, ${r.elapsed_ms} ms`, true);
+          addLog(sql, r.affected != null ? `${r.affected} ${t.affected}, ${fmtMs(r.elapsed_ms)}`
+            : `${r.rows.length}${r.has_more ? "+" : ""} ${t.rows}, ${fmtMs(r.elapsed_ms)}`, true);
           const tab: ResTab = { id: 0, title: "", r, sql, fetch };
           if (mode === "script") {
             lastAny = tab;
@@ -246,7 +246,7 @@ export default function SqlEditor(p: Props) {
     set(() => ({ busy: true }));
     try {
       const plan = await editorApi.explainPlan(conn.id, sql, analyze, writes);
-      addLog(plan.sql, `${t.edPlan}, ${plan.elapsed_ms} ms`, true);
+      addLog(plan.sql, `${t.edPlan}, ${fmtMs(plan.elapsed_ms)}`, true);
       set((x) => {
         const old = x.results.find((r) => r.plan);
         const tab: ResTab = { id: old?.id ?? Date.now(), title: t.edPlan, r: EMPTY, sql, fetch: null, plan };
@@ -393,6 +393,7 @@ export default function SqlEditor(p: Props) {
   });
 
   const canRun = !!p.conn && p.isConnected && !s.busy;
+  const cancelRun = () => { if (p.conn) api.cancel(p.conn.id); };
   const tn = tint(p.conn, useProfiles());
   useKeymap(); // dicas dos botões seguem os atalhos configurados
   const active = typeof s.panel === "number" ? s.results.find((r) => r.id === s.panel) : undefined;
@@ -450,7 +451,7 @@ export default function SqlEditor(p: Props) {
           {p.conns.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
         </select>
         <ProfileBadge conn={p.conn} />
-        {s.busy && <span className="muted small busy-note"><Spinner /> {t.running}</span>}
+        {s.busy && <span className="busy-note"><RunInline /></span>}
         {s.path && <span className="muted small path" title={s.path}>{s.path}</span>}
       </div>
       <CodeEditor
@@ -470,6 +471,7 @@ export default function SqlEditor(p: Props) {
       {collapsed ? (
         // tudo fechado: só uma barra fina para reabrir o Log ou o Histórico
         <div className="panel-tabs result-collapsed">
+          {s.busy && <RunInline onCancel={cancelRun} />}
           <button onClick={() => set(() => ({ logClosed: false, panel: "log" }))}>{"\uf0d8"} {t.log}</button>
           <button onClick={() => set(() => ({ panel: "history" }))}>{t.edHistory}</button>
         </div>
@@ -477,6 +479,8 @@ export default function SqlEditor(p: Props) {
       <div className="hsplitter" title={t.resizeHint} onMouseDown={startResize}
         onDoubleClick={() => saveResH(null)} />
       <div className="result-panel" style={resH ? { flexBasis: resH } : undefined}>
+        {/* executando: barra correndo + tempo + cancelar por cima do resultado/log */}
+        {s.busy && <RunOverlay solid={!active} onCancel={cancelRun} />}
         <div className="panel-tabs">
           {s.results.map((r) => (
             <span key={r.id} className={"res-tab" + (panel === r.id ? " on" : "")}

@@ -20,6 +20,7 @@ import Spinner from "./Spinner";
 import { setGridPending } from "../Update";
 import RecordView from "./RecordView";
 import ValuePanel from "./ValuePanel";
+import ColumnJump from "./ColumnJump";
 import GridExport from "./GridExport";
 import "../grid/grid.css";
 
@@ -53,6 +54,13 @@ interface Props {
   onRefresh?(): void;
   /** editor SQL: mostra a instrução resumida no começo da barra */
   showSql?: boolean;
+}
+
+/** duração legível: 23 ms, 1,4 s, 50,9 s, 2 min 5 s */
+export function fmtMs(ms: number): string {
+  if (ms < 1000) return `${ms} ms`;
+  if (ms < 60000) return `${(ms / 1000).toLocaleString(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 1 })} s`;
+  return `${Math.floor(ms / 60000)} min ${Math.round((ms % 60000) / 1000)} s`;
 }
 
 /** instrução numa linha só, sem comentários, para o resumo da barra */
@@ -227,12 +235,12 @@ export default function ResultGrid(props: Props) {
   }, [record, ncols]);
 
   useEffect(() => {
-    if (!menu && !jump) return;
-    const close = () => { setMenu(null); setJump(null); };
+    if (!menu) return;
+    const close = () => setMenu(null);
     window.addEventListener("mousedown", close);
     window.addEventListener("blur", close);
     return () => { window.removeEventListener("mousedown", close); window.removeEventListener("blur", close); };
-  }, [menu, jump]);
+  }, [menu]);
 
   useEffect(() => {
     const up = () => { dragging.current = false; };
@@ -803,14 +811,19 @@ export default function ResultGrid(props: Props) {
     window.dispatchEvent(new CustomEvent("rustql:open-data", { detail: { connId, path: fk.refPath, where: conds.join(" AND ") } }));
   };
 
-  /** Ctrl+G: busca de coluna no canto do grid */
+  /** Ctrl+G: busca de coluna (no meio da tela) */
   const openJump = () => {
     const b = wrap.current?.getBoundingClientRect();
     setMenu(null);
     setJump({ x: (b?.left ?? 100) + 40, y: (b?.top ?? 100) + 26, q: "" });
-    setJumpSel(0);
+   
   };
-  const [jumpSel, setJumpSel] = useState(0);
+
+  // Ctrl+G: dados de cada coluna (texto da coluna vem do catálogo quando a tabela é conhecida)
+  const jumpCols = useMemo(() => !jump ? [] : r.columns.map((c, i) => {
+    return { name: c.name, type: c.type_name, comment: meta?.cols[i]?.comment ?? null, pk: !!meta?.keyIdx.includes(i), fk: fkCols.has(i) };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }), [jump != null, r.columns, meta, fkCols]);
 
   const goToColumn = (c: number) => {
     setJump(null);
@@ -929,7 +942,8 @@ export default function ResultGrid(props: Props) {
 
   const onKey = (e: React.KeyboardEvent) => {
     const tag = (e.target as HTMLElement).tagName;
-    if (tag === "TEXTAREA" || tag === "INPUT") return;
+    if (tag === "TEXTAREA" || tag === "INPUT" || tag === "SELECT") return;
+    if ((e.target as HTMLElement).closest(".value-panel")) return;
     const ctrl = e.ctrlKey || e.metaKey;
     const id = matchArea(e, "grid");
     // ação do grid: não sobe para a aba/editor
@@ -1001,7 +1015,7 @@ export default function ResultGrid(props: Props) {
   }, [base]);
 
   if (ncols === 0) {
-    return <p className="pad">{r.affected ?? 0} {t.affected} ({r.elapsed_ms} ms)</p>;
+    return <p className="pad">{r.affected ?? 0} {t.affected} ({fmtMs(r.elapsed_ms)})</p>;
   }
 
   const first = Math.max(0, Math.floor(top / ROW_H) - OVERSCAN);
@@ -1041,7 +1055,7 @@ export default function ResultGrid(props: Props) {
     { label: t.gmHideEmpty, onClick: hideEmpty },
     "sep",
     { label: t.gmFit, icon: "\uf07e", disabled: cols.length === 0, onClick: () => fitCols(cols) },
-    { label: t.gmGoCol, icon: "\uf002", keys: keyHint("grid.goToColumn"), onClick: () => { setJump({ x: menu?.x ?? 100, y: menu?.y ?? 100, q: "" }); setJumpSel(0); } },
+    { label: t.gmGoCol, icon: "\uf002", keys: keyHint("grid.goToColumn"), onClick: () => { setJump({ x: menu?.x ?? 100, y: menu?.y ?? 100, q: "" }); } },
   ];
 
   const viewItems: MenuEntry[] = [
@@ -1118,7 +1132,7 @@ export default function ResultGrid(props: Props) {
       { label: t.gmHideCols, icon: "\uf070", disabled: cols.length >= visCols.length, onClick: () => hideCols(cols) },
       hidden.size > 0 && { label: t.gmShowAll, icon: "\uf06e", onClick: () => setHidden(new Set()) },
       { label: t.gmFit, icon: "\uf07e", onClick: () => fitCols(cols) },
-      { label: t.gmGoCol, icon: "\uf002", keys: keyHint("grid.goToColumn"), onClick: () => { setJump({ x: menu?.x ?? 100, y: menu?.y ?? 100, q: "" }); setJumpSel(0); } },
+      { label: t.gmGoCol, icon: "\uf002", keys: keyHint("grid.goToColumn"), onClick: () => { setJump({ x: menu?.x ?? 100, y: menu?.y ?? 100, q: "" }); } },
       "sep",
       { label: t.gmCopyName, icon: "\uf0c5", onClick: () => copyText(cols.map((x) => r.columns[x].name).join(", ")) },
     ];
@@ -1165,7 +1179,6 @@ export default function ResultGrid(props: Props) {
     );
   };
 
-  const jumpList = jump ? r.columns.map((c, i) => ({ c, i })).filter((x) => x.c.name.toLowerCase().includes(jump.q.trim().toLowerCase())).slice(0, 14) : [];
 
   return (
     <div className="grid-box" ref={box}>
@@ -1201,18 +1214,18 @@ export default function ResultGrid(props: Props) {
         {roHint && <span className="muted ro-hint">{"\uf023"} {roHint}</span>}
         <span className="spacer" />
         {meta && (
-          <button title={withKey(t.geAddRow, "grid.addRow")} onClick={() => addRow()}>{"\uf067"} {t.geAddRow}</button>
+          <button title={withKey(t.geAddRow, "grid.addRow")} onClick={() => addRow()}>{"\uf067"}<span className="lbl"> {t.geAddRow}</span></button>
         )}
         <button className={record ? "on" : ""} title={t.gridRecord} onClick={() => setRecord((x) => !x)}>
-          {record ? "\uf0ce" : "\uf03a"} {t.gridRecord}
+          {record ? "\uf0ce" : "\uf03a"}<span className="lbl"> {t.gridRecord}</span>
         </button>
         <button className={showValue ? "on" : ""} title={t.gridValuePanel} onClick={() => setShowValue((x) => !x)}>
-          {"\uf0db"} {t.gridValuePanel}
+          {"\uf0db"}<span className="lbl"> {t.gridValuePanel}</span>
         </button>
         <button disabled={!queryOk || busy || !!count?.busy} title={queryOk ? t.gridCount : t.gridCountOnlyQuery} onClick={doCount}>
-          {"\uf1ec"} {t.gridCount}
+          {"\uf1ec"}<span className="lbl"> {t.gridCount}</span>
         </button>
-        <button onClick={() => setExporting(true)} title={t.gridExport}>{"\uf019"} {t.gridExport}</button>
+        <button onClick={() => setExporting(true)} title={t.gridExport}>{"\uf019"}<span className="lbl"> {t.gridExport}</span></button>
       </div>
       <div className="grid-body" onKeyDown={onKey}>
         {record ? (
@@ -1294,7 +1307,7 @@ export default function ResultGrid(props: Props) {
           <button className="gf-refresh" disabled={busy} title={withKey(t.kRefresh, "grid.refresh")} onClick={refresh}>{"\uf021"} {t.gridReload}</button>
         )}
         <span>
-          {filtered ? `${view.length} ${t.gridOf} ${r.rows.length}${r.has_more ? "+" : ""}` : `${r.rows.length}${r.has_more ? "+" : ""}`} {t.rows} - {r.elapsed_ms} ms
+          {filtered ? `${view.length} ${t.gridOf} ${r.rows.length}${r.has_more ? "+" : ""}` : `${r.rows.length}${r.has_more ? "+" : ""}`} {t.rows} - {fmtMs(r.elapsed_ms)}
         </span>
         {r.has_more && (
           <>
@@ -1314,26 +1327,8 @@ export default function ResultGrid(props: Props) {
           items={menu.kind === "cell" ? cellMenu(menu.cell) : headMenu(menu.col)} />
       )}
       {jump && (
-        <div className="gm-menu col-jump" style={{ left: Math.min(jump.x, window.innerWidth - 300), top: Math.min(jump.y, window.innerHeight - 380) }}
-          onMouseDown={(e) => e.stopPropagation()}>
-          <input autoFocus spellCheck={false} placeholder={t.gmGoColPh} value={jump.q}
-            onChange={(e) => { setJump({ ...jump, q: e.target.value }); setJumpSel(0); }}
-            onKeyDown={(e) => {
-              e.stopPropagation();
-              if (e.key === "Escape") { e.preventDefault(); setJump(null); wrap.current?.focus(); }
-              else if (e.key === "ArrowDown") { e.preventDefault(); setJumpSel((i) => Math.min(jumpList.length - 1, i + 1)); }
-              else if (e.key === "ArrowUp") { e.preventDefault(); setJumpSel((i) => Math.max(0, i - 1)); }
-              else if (e.key === "Enter" && jumpList.length) { e.preventDefault(); goToColumn(jumpList[Math.min(jumpSel, jumpList.length - 1)].i); }
-            }} />
-          {jumpList.map((x, k) => (
-            <button key={x.i} className={k === jumpSel ? "open" : ""} onMouseEnter={() => setJumpSel(k)} onClick={() => goToColumn(x.i)}>
-              <span className="gm-ic">{hidden.has(x.i) ? "\uf070" : ""}</span>
-              <span className="gm-lb">{x.c.name}</span>
-              <span className="gm-keys">{x.c.type_name}</span>
-              <span className="gm-arrow" />
-            </button>
-          ))}
-        </div>
+        <ColumnJump columns={jumpCols} hidden={hidden} onPick={goToColumn}
+          onClose={() => { setJump(null); wrap.current?.focus(); }} />
       )}
       {askTable != null && (
         <div className="overlay" onMouseDown={() => setAskTable(null)}>

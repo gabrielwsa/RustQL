@@ -6,6 +6,11 @@ import ResultGrid from "./ResultGrid";
 import { colIdent } from "../grid/sqlfilter";
 import type { SortDir } from "../grid/view";
 import Spinner from "./Spinner";
+import { RunOverlay } from "./RunIndicator";
+import SqlField, { type FieldCol } from "./SqlField";
+
+const WHERE_KW = ["AND", "OR", "NOT", "LIKE", "IN", "IS NULL", "IS NOT NULL", "BETWEEN", "EXISTS", "UPPER", "LOWER", "TRIM", "CURRENT_DATE", "CURRENT_TIMESTAMP"];
+const ORDER_KW = ["ASC", "DESC", "NULLS FIRST", "NULLS LAST"];
 import { tint, useProfiles } from "../profiles";
 import { ProfileBadge } from "./ProfileEditor";
 import { match } from "../keymap";
@@ -43,6 +48,9 @@ export default function DataTab({ conn, path, isConnected, where, orderBy, onFil
   const [err, setErr] = useState<string | null>(null);
   const fetchRef = useRef<number | null>(null);
   const whereInput = useRef<HTMLInputElement>(null);
+  // colunas para o autocompletar (ficam mesmo se a próxima consulta der erro)
+  const [cols, setCols] = useState<FieldCol[]>([]);
+  useEffect(() => { if (r?.columns.length) setCols(r.columns.map((c) => ({ name: c.name, type_name: c.type_name }))); }, [r]);
 
   const build = (wh: string, ob: string) => {
     let q = `SELECT * FROM ${name}`;
@@ -108,11 +116,11 @@ export default function DataTab({ conn, path, isConnected, where, orderBy, onFil
     <div className={"editor data-tab" + tn.cls} style={tn.style} onKeyDown={onTabKey}>
       <div className="data-filter">
         <span className="df-label">WHERE</span>
-        <input ref={whereInput} className="df-where" value={w} spellCheck={false}
-          placeholder={t.dfWherePh} onChange={(e) => setW(e.target.value)} onKeyDown={key} />
+        <SqlField ref={whereInput} className="df-where" value={w} placeholder={t.dfWherePh}
+          columns={cols} keywords={WHERE_KW} onChange={setW} onKeyDown={key} />
         <span className="df-label">ORDER BY</span>
-        <input className="df-order" value={o} spellCheck={false}
-          placeholder={t.dfOrderPh} onChange={(e) => setO(e.target.value)} onKeyDown={key} />
+        <SqlField className="df-order" value={o} placeholder={t.dfOrderPh}
+          columns={cols} keywords={ORDER_KW} onChange={setO} onKeyDown={key} />
         <button className={"df-apply" + (dirty ? " primary" : "")} disabled={busy} onClick={apply} title={t.dfApplyHint}>
           {busy ? <Spinner size={11} /> : "\uf0b0"} {t.dfApply}
         </button>
@@ -125,6 +133,7 @@ export default function DataTab({ conn, path, isConnected, where, orderBy, onFil
       </div>
       {err && <div className="df-err">{err}</div>}
       <div className="data-grid">
+        {busy && <RunOverlay solid={!r} onCancel={() => api.cancel(conn.id)} />}
         {r ? (
           <ResultGrid
             r={r}
@@ -140,8 +149,6 @@ export default function DataTab({ conn, path, isConnected, where, orderBy, onFil
             serverFiltered={!!(where.trim() || orderBy.trim())}
             onRefresh={() => run(where, orderBy)}
           />
-        ) : busy ? (
-          <div className="muted pad"><Spinner size={12} /> {t.running}</div>
         ) : null}
       </div>
     </div>
