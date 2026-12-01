@@ -1,0 +1,2 @@
+-> Index lookup on ex_ped using cli_id (cli_id=5)  (cost=0.35 rows=1) (actual time=0.265..0.265 rows=0 loops=1)
+

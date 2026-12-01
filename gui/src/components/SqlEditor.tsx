@@ -1,0 +1,456 @@
+import { settings } from "../settings";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { api, byteOffset, ConnectionConfig, isReadOnlySql, QueryResult } from "../api";
+import CodeEditor, { EditorHandle } from "./CodeEditor";
+import ResultGrid from "./ResultGrid";
+import { ask, policyCheck } from "./Confirm";
+import { t } from "../i18n";
+import { matchArea, useKeymap, withKey } from "../keymap";
+import { tint, useProfiles } from "../profiles";
+import { ProfileBadge } from "./ProfileEditor";
+import { editorApi } from "../editor/api";
+import { formatSql } from "../editor/format";
+import { refreshMeta } from "../editor/completion";
+import VarsDialog, { type VarsResult } from "../editor/VarsDialog";
+import PlanView from "../editor/PlanView";
+import TemplatesDialog from "../editor/TemplatesDialog";
+import Spinner from "./Spinner";
+import type { PlanResult } from "../editor/api";
+import HistoryPanel from "../editor/HistoryPanel";
+
+// linhas por busca: vem das configurações
+const page = () => settings().pageSize;
+// aba de plano não tem grade
+const EMPTY: QueryResult = { columns: [], rows: [], affected: null, has_more: false, elapsed_ms: 0 };
+
+interface Props {
+  text: string;
+  onText(s: string): void;
+  conn: ConnectionConfig | null;
+  conns: ConnectionConfig[];
+  onConn(id: string | null): void;
+  isConnected: boolean;
+  autorun: boolean;
+  onAutorunDone(): void;
+  /** id da aba do App: mantém resultados/log ao trocar de aba */
+  tabId?: number;
+  /** renomeia a aba (nome do arquivo salvo/aberto) */
+  onTitle?(title: string): void;
+  /** abre um script em nova aba; devolve o id da aba criada */
+  onOpenScript?(title: string, text: string): number | void;
+}
+
+interface LogLine { at: string; sql: string; msg: string; ok: boolean }
+interface ResTab { id: number; title: string; r: QueryResult; sql: string; fetch: number | null; plan?: PlanResult }
+type Panel = number | "log" | "history";
+
+interface EdState {
+  results: ResTab[];
+  log: LogLine[];
+  panel: Panel;
+  /** arquivo do script (escolhido no diálogo) */
+  path: string | null;
+  /** próximo número de "Resultado N" */
+  seq: number;
+  busy: boolean;
+  histVersion: number;
+}
+
+// estado por aba fora do React: a consulta continua e o resultado aparece mesmo
+// que o usuário troque de aba no meio da execução
+interface Store { s: EdState; subs: Set<() => void> }
+const stores = new Map<number | string, Store>();
+
+function getStore(key: number | string): Store {
+  let st = stores.get(key);
+  if (!st) {
+    st = { s: { results: [], log: [], panel: "log", path: null, seq: 1, busy: false, histVersion: 0 }, subs: new Set() };
+    stores.set(key, st);
+  }
+  return st;
+}
+
+/** Libera o estado de uma aba fechada. */
+export function dropEditorState(tabId: number) {
+  stores.delete(tabId);
+}
+
+/** Caminho do arquivo de uma aba recém-aberta. */
+function setTabPath(tabId: number, path: string) {
+  const st = getStore(tabId);
+  st.s = { ...st.s, path };
+}
+
+type Mode = "replace" | "new" | "script" | { tab: number };
+
+export default function SqlEditor(p: Props) {
+  const handle = useRef<EditorHandle>({ view: null }).current;
+  const localKey = useRef("local-" + Math.random()).current;
+  const store = getStore(p.tabId ?? localKey);
+  const s = useSyncExternalStore(
+    (cb) => { store.subs.add(cb); return () => store.subs.delete(cb); },
+    () => store.s,
+  );
+  const set = (f: (s: EdState) => Partial<EdState>) => {
+    store.s = { ...store.s, ...f(store.s) };
+    store.subs.forEach((cb) => cb());
+  };
+  const [vars, setVars] = useState<{ names: string[]; params: string[]; resolve(v: VarsResult | null): void } | null>(null);
+  const [analyze, setAnalyze] = useState(false);
+  const [tplOpen, setTplOpen] = useState(false);
+  const cur = useRef(p);
+  cur.current = p;
+
+  const addLog = (sql: string, msg: string, ok: boolean) =>
+    set((x) => ({ log: [{ at: new Date().toLocaleTimeString(), sql, msg, ok }, ...x.log].slice(0, 500) }));
+
+  const fail = (msg: string) => { addLog("", msg, false); set(() => ({ panel: "log" })); };
+
+  /** Pede valores para ${var} e :param; null = cancelado. */
+  const substitute = async (sqls: string[]): Promise<string[] | null> => {
+    const names: string[] = [];
+    const params: string[] = [];
+    for (const q of sqls) {
+      for (const n of await editorApi.sqlVariables(q)) if (!names.includes(n)) names.push(n);
+      for (const n of await editorApi.sqlParams(q)) if (!params.includes(n)) params.push(n);
+    }
+    if (names.length === 0 && params.length === 0) return sqls;
+    const values = await new Promise<VarsResult | null>((resolve) => setVars({ names, params, resolve }));
+    setVars(null);
+    if (!values) return null;
+    const driver = cur.current.conn?.driver ?? null;
+    return Promise.all(sqls.map(async (q) => {
+      const s = names.length ? await editorApi.sqlSubstitute(q, values.vars) : q;
+      return params.length ? editorApi.sqlBindParams(s, values.params, driver) : s;
+    }));
+  };
+
+  const run = async (raw: string[], mode: Mode, fetch: number | null = page()) => {
+    const conn = cur.current.conn;
+    if (!conn || raw.length === 0 || store.s.busy) return;
+    if (!cur.current.isConnected) return fail(t.notConnected);
+    let sqls: string[] | null;
+    try { sqls = await substitute(raw); } catch (e) { return fail(String(e)); }
+    if (!sqls) return;
+    if (!(await policyCheck(conn, t.prodConfirm, !sqls.every(isReadOnlySql)))) return;
+    if (store.s.busy) return;
+    set(() => ({ busy: true }));
+    try {
+      const fresh: ResTab[] = [];
+      let lastAny: ResTab | null = null;
+      let failed = false;
+      for (const sql of sqls) {
+        try {
+          const r = await api.execute(conn.id, sql, fetch);
+          addLog(sql, r.affected != null ? `${r.affected} ${t.affected}, ${r.elapsed_ms} ms`
+            : `${r.rows.length}${r.has_more ? "+" : ""} ${t.rows}, ${r.elapsed_ms} ms`, true);
+          const tab: ResTab = { id: 0, title: "", r, sql, fetch };
+          if (mode === "script") {
+            lastAny = tab;
+            if (r.columns.length > 0) fresh.push(tab);
+          } else place(tab, mode);
+        } catch (e) {
+          addLog(sql, String(e), false);
+          set(() => ({ panel: "log" }));
+          failed = true;
+          break;
+        }
+      }
+      if (mode === "script") {
+        // cada conjunto de resultados na sua aba; só DML: mostra o último
+        const list = fresh.length ? fresh : lastAny ? [lastAny] : [];
+        if (list.length) {
+          const tabs = list.map((x, i) => ({ ...x, id: Date.now() + i, title: `${t.edResult} ${i + 1}` }));
+          set((x) => ({ results: tabs, seq: tabs.length + 1, panel: failed ? x.panel : tabs[0].id }));
+        }
+      }
+    } catch (e) {
+      fail(String(e));
+    } finally {
+      set((x) => ({ busy: false, histVersion: x.histVersion + 1 }));
+    }
+  };
+
+  /** Coloca um resultado: substitui a aba atual, a aba indicada ou cria outra. */
+  const place = (tab: ResTab, mode: Mode) => {
+    set((x) => {
+      const target = typeof mode === "object" ? mode.tab
+        : mode === "replace" ? (typeof x.panel === "number" ? x.panel : x.results[x.results.length - 1]?.id) : undefined;
+      const old = x.results.find((r) => r.id === target);
+      if (old) {
+        return { results: x.results.map((r) => (r.id === old.id ? { ...tab, id: old.id, title: old.title } : r)), panel: old.id };
+      }
+      const id = Date.now() + Math.floor(Math.random() * 1000);
+      return { results: [...x.results, { ...tab, id, title: `${t.edResult} ${x.seq}` }], seq: x.seq + 1, panel: id };
+    });
+  };
+
+  // Ctrl+Enter: seleção, ou a instrução sob o cursor
+  const runStatement = async (mode: Mode = "replace") => {
+    const v = handle.view;
+    if (!v) return;
+    const { from, to, head } = v.state.selection.main;
+    const doc = v.state.doc.toString();
+    const sel = doc.slice(from, to).trim();
+    if (sel) return run([sel], mode);
+    const st = await api.statementAt(doc, byteOffset(doc, head));
+    if (st) run([st.text], mode);
+  };
+
+  /** Plano de execução da seleção ou da instrução sob o cursor (Ctrl+Shift+E). */
+  const explain = async () => {
+    const conn = cur.current.conn;
+    const v = handle.view;
+    if (!conn || !v || store.s.busy) return;
+    if (!cur.current.isConnected) return fail(t.notConnected);
+    const { from, to, head } = v.state.selection.main;
+    const doc = v.state.doc.toString();
+    let raw = doc.slice(from, to).trim();
+    if (!raw) raw = (await api.statementAt(doc, byteOffset(doc, head)))?.text ?? "";
+    if (!raw) return;
+    let sqls: string[] | null;
+    try { sqls = await substitute([raw]); } catch (e) { return fail(String(e)); }
+    if (!sqls) return;
+    const sql = sqls[0];
+    // ANALYZE executa de verdade: pede confirmação se altera dados
+    const writes = analyze && !(isReadOnlySql(sql) && !/\binto\b/i.test(sql));
+    if (writes && !(await ask(t.edAnalyzeConfirm, true))) return;
+    if (!(await policyCheck(conn, t.prodConfirm, writes))) return;
+    if (store.s.busy) return;
+    set(() => ({ busy: true }));
+    try {
+      const plan = await editorApi.explainPlan(conn.id, sql, analyze, writes);
+      addLog(plan.sql, `${t.edPlan}, ${plan.elapsed_ms} ms`, true);
+      set((x) => {
+        const old = x.results.find((r) => r.plan);
+        const tab: ResTab = { id: old?.id ?? Date.now(), title: t.edPlan, r: EMPTY, sql, fetch: null, plan };
+        return { results: old ? x.results.map((r) => (r.id === old.id ? tab : r)) : [...x.results, tab], panel: tab.id };
+      });
+    } catch (e) {
+      addLog(sql, String(e), false);
+      set(() => ({ panel: "log" }));
+    } finally {
+      set(() => ({ busy: false }));
+    }
+  };
+
+  const runScript = async () => {
+    const doc = handle.view?.state.doc.toString() ?? p.text;
+    run((await api.splitSql(doc)).map((x) => x.text), "script");
+  };
+
+  const format = () => {
+    const v = handle.view;
+    if (!v) return;
+    const { from, to } = v.state.selection.main;
+    const all = from === to;
+    const src = all ? v.state.doc.toString() : v.state.sliceDoc(from, to);
+    try {
+      const out = formatSql(src, p.conn?.driver ?? null, p.conn?.driver === "db2i" && p.conn.properties.naming === "system");
+      const range = all ? { from: 0, to: v.state.doc.length } : { from, to };
+      v.dispatch({ changes: { ...range, insert: out }, selection: all ? undefined : { anchor: from, head: from + out.length } });
+      v.focus();
+    } catch (e) {
+      fail(`${t.edFormatError}: ${String(e)}`);
+    }
+  };
+
+  const save = async (saveAs: boolean) => {
+    const text = handle.view?.state.doc.toString() ?? p.text;
+    try {
+      const f = await editorApi.scriptSave(text, saveAs ? null : store.s.path, store.s.path ? null : "script");
+      if (!f) return;
+      set(() => ({ path: f.path }));
+      p.onTitle?.(f.name);
+      addLog("", `${t.edSaved} ${f.path}`, true);
+    } catch (e) { fail(String(e)); }
+  };
+
+  const open = async () => {
+    try {
+      const f = await editorApi.scriptOpen();
+      if (!f) return;
+      const current = handle.view?.state.doc.toString() ?? p.text;
+      if (current.trim() && p.onOpenScript) {
+        const id = p.onOpenScript(f.name, f.text);
+        if (typeof id === "number") setTabPath(id, f.path);
+        return;
+      }
+      if (current.trim() && !(await ask(t.edOpenReplace))) return;
+      p.onText(f.text);
+      set(() => ({ path: f.path }));
+      p.onTitle?.(f.name);
+    } catch (e) { fail(String(e)); }
+  };
+
+  const refreshCompletion = async () => {
+    if (!p.conn || !p.isConnected) return;
+    try { await refreshMeta(p.conn.id); addLog("", t.edMetaRefreshed, true); } catch (e) { fail(String(e)); }
+  };
+
+  const insertText = (sql: string) => {
+    const v = handle.view;
+    if (!v) return;
+    const { from, to } = v.state.selection.main;
+    const before = from > 0 ? v.state.sliceDoc(from - 1, from) : "\n";
+    const text = (before === "\n" ? "" : "\n") + sql;
+    v.dispatch({ changes: { from, to, insert: text }, selection: { anchor: from + text.length } });
+    v.focus();
+  };
+
+  const toggleHistory = () => set((x) => ({ panel: x.panel === "history" ? (x.results[0]?.id ?? "log") : "history" }));
+
+  // atalhos (Configurações > Atalhos). Na captura, antes do CodeMirror: no WebKitGTK o Ctrl+Enter inseria uma linha.
+  const onKey = (e: React.KeyboardEvent) => {
+    const el = e.target as HTMLElement;
+    if (el.closest(".overlay")) return;
+    // no grid valem os atalhos do grid (Ctrl+S grava as mudanças, não o script)
+    if (el.closest(".grid-box") && matchArea(e, "grid")) return;
+    const id = matchArea(e, "editor");
+    const acts: Record<string, () => void> = {
+      "editor.run": () => runStatement("replace"),
+      "editor.runNewTab": () => runStatement("new"),
+      "editor.runScript": runScript,
+      "editor.cancel": () => { if (cur.current.conn && store.s.busy) api.cancel(cur.current.conn.id); },
+      "editor.explain": explain,
+      "editor.format": format,
+      "editor.history": toggleHistory,
+      "editor.open": open,
+      "editor.save": () => save(false),
+      "editor.saveAs": () => save(true),
+    };
+    const act = id ? acts[id] : undefined;
+    if (!act) return;
+    e.preventDefault();
+    e.stopPropagation();
+    act();
+  };
+
+  // aberto por "Ver dados": roda assim que a aba aparece
+  useEffect(() => {
+    if (p.autorun && p.isConnected) { p.onAutorunDone(); runScript(); }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [p.autorun, p.isConnected]);
+
+  const closeResult = (id: number) => set((x) => {
+    const rest = x.results.filter((r) => r.id !== id);
+    return { results: rest, panel: x.panel === id ? (rest[rest.length - 1]?.id ?? "log") : x.panel };
+  });
+
+  const canRun = !!p.conn && p.isConnected && !s.busy;
+  const tn = tint(p.conn, useProfiles());
+  useKeymap(); // dicas dos botões seguem os atalhos configurados
+  const active = typeof s.panel === "number" ? s.results.find((r) => r.id === s.panel) : undefined;
+  const panel = active ? active.id : s.panel === "history" ? "history" : typeof s.panel === "number" ? "log" : s.panel;
+
+  // altura do painel de resultados/log (arrastável; vale para todas as abas)
+  const box = useRef<HTMLDivElement>(null);
+  const [resH, setResH] = useState<number | null>(() => Number(localStorage.getItem("resultH")) || null);
+  const saveResH = (h: number | null) => {
+    if (h == null) { setResH(null); localStorage.removeItem("resultH"); return; }
+    const total = box.current?.clientHeight ?? window.innerHeight;
+    const v = Math.round(Math.min(Math.max(h, 80), total - 120));
+    setResH(v);
+    localStorage.setItem("resultH", String(v));
+  };
+  const startResize = (e: React.MouseEvent) => {
+    e.preventDefault();
+    const y0 = e.clientY;
+    const h0 = (e.currentTarget.nextElementSibling as HTMLElement).offsetHeight;
+    document.body.classList.add("resizing-v");
+    const move = (ev: MouseEvent) => saveResH(h0 - (ev.clientY - y0));
+    const up = () => {
+      document.body.classList.remove("resizing-v");
+      window.removeEventListener("mousemove", move);
+      window.removeEventListener("mouseup", up);
+    };
+    window.addEventListener("mousemove", move);
+    window.addEventListener("mouseup", up);
+  };
+
+  return (
+    <div className={"editor" + tn.cls} style={tn.style} ref={box} onKeyDownCapture={onKey}>
+      <div className="toolbar">
+        <button className="icon" disabled={!canRun} title={withKey(t.execStatement, "editor.run")} onClick={() => runStatement("replace")}>{"\uf04b"}</button>
+        <button className="icon" disabled={!canRun} title={withKey(t.edRunNewTab, "editor.runNewTab")} onClick={() => runStatement("new")}>{"\uf0fe"}</button>
+        <button className="icon" disabled={!canRun} title={withKey(t.execScript, "editor.runScript")} onClick={runScript}>{"\uf04e"}</button>
+        <button className="icon stop" disabled={!s.busy} title={withKey(t.stop, "editor.cancel")} onClick={() => p.conn && api.cancel(p.conn.id)}>{"\uf04d"}</button>
+        <span className="sep" />
+        <button className="icon" disabled={!canRun} title={withKey(t.edExplain, "editor.explain")} onClick={explain}>{"\uf0e8"}</button>
+        <button className={"toggle" + (analyze ? " on" : "")} title={t.edAnalyzeHint} onClick={() => setAnalyze(!analyze)}>{t.edAnalyze}</button>
+        <span className="sep" />
+        <button className="icon" title={withKey(t.edFormat, "editor.format")} onClick={format}>{"\uf036"}</button>
+        <button className="icon" title={withKey(t.edOpen, "editor.open")} onClick={open}>{"\uf07c"}</button>
+        <button className="icon" title={withKey(t.edSave, "editor.save")} onClick={() => save(false)}>{"\uf0c7"}</button>
+        <button className={"icon" + (panel === "history" ? " on" : "")} title={withKey(t.edHistory, "editor.history")}
+          onClick={toggleHistory}>{"\uf1da"}</button>
+        <button className="icon" disabled={!p.conn || !p.isConnected} title={t.edRefreshMeta} onClick={refreshCompletion}>{"\uf021"}</button>
+        <button className="icon" title={t.tplTitle} onClick={() => setTplOpen(true)}>{"\uf121"}</button>
+        <span className="sep" />
+        <select value={p.conn?.id ?? ""} onChange={(e) => p.onConn(e.target.value || null)}>
+          <option value="">[{t.noConnSelected}]</option>
+          {p.conns.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+        </select>
+        <ProfileBadge conn={p.conn} />
+        {s.busy && <span className="muted small busy-note"><Spinner /> {t.running}</span>}
+        {s.path && <span className="muted small path" title={s.path}>{s.path}</span>}
+      </div>
+      <CodeEditor
+        value={p.text}
+        dialect={p.conn?.driver ?? null}
+        completion={{
+          connId: p.conn?.id ?? null,
+          driver: p.conn?.driver ?? null,
+          connected: p.isConnected,
+          systemNaming: p.conn?.driver === "db2i" && p.conn.properties.naming === "system",
+        }}
+        onChange={p.onText}
+        handle={handle}
+      />
+      <div className="hsplitter" title={t.resizeHint} onMouseDown={startResize}
+        onDoubleClick={() => saveResH(null)} />
+      <div className="result-panel" style={resH ? { flexBasis: resH } : undefined}>
+        <div className="panel-tabs">
+          {s.results.map((r) => (
+            <span key={r.id} className={"res-tab" + (panel === r.id ? " on" : "")}
+              onAuxClick={(e) => e.button === 1 && closeResult(r.id)}>
+              <button className={panel === r.id ? "on" : ""} title={r.sql.slice(0, 500)} onClick={() => set(() => ({ panel: r.id }))}>{r.title}</button>
+              <button className="icon close" title={t.edCloseResult} onClick={() => closeResult(r.id)}>{"\uf00d"}</button>
+            </span>
+          ))}
+          <button className={panel === "log" ? "on" : ""} onClick={() => set(() => ({ panel: "log" }))}>{t.log}</button>
+          <button className={panel === "history" ? "on" : ""} onClick={() => set(() => ({ panel: "history" }))}>{t.edHistory}</button>
+        </div>
+        {active?.plan ? (
+          <PlanView key={active.id} plan={active.plan} />
+        ) : active ? (
+          <ResultGrid
+            key={active.id}
+            r={active.r}
+            busy={s.busy}
+            sql={active.sql}
+            connId={p.conn?.id ?? null}
+            dialect={p.conn?.driver ?? null}
+            onFetchMore={() => run([active.sql], { tab: active.id }, (active.fetch ?? page()) + page() * 5)}
+            onFetchAll={() => run([active.sql], { tab: active.id }, null)}
+            onRefresh={() => run([active.sql], { tab: active.id }, active.fetch)}
+          />
+        ) : panel === "history" ? (
+          <HistoryPanel version={s.histVersion} onInsert={insertText} onError={fail} />
+        ) : s.log.length === 0 && s.results.length === 0 ? (
+          <p className="muted pad">{t.emptyResult}</p>
+        ) : (
+          <div className="log">
+            {s.log.map((l, i) => (
+              <div key={i} className={l.ok ? "" : "err"}>
+                <span className="muted">{l.at}</span> <span className="log-msg">{l.msg}</span> <code>{l.sql.slice(0, 300)}</code>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+      {vars && <VarsDialog names={vars.names} params={vars.params} onDone={vars.resolve} />}
+      {tplOpen && <TemplatesDialog onClose={() => { setTplOpen(false); handle.view?.focus(); }} />}
+    </div>
+  );
+}

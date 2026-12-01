@@ -1,0 +1,265 @@
+import { useState } from "react";
+import { t } from "../i18n";
+import { ACCENTS, DEFAULTS, save, settings, type Settings } from "../settings";
+import type { ConnectionConfig, Profile } from "../api";
+import { deleteProfile, useProfiles } from "../profiles";
+import { policyLabel, ProfileForm } from "./ProfileEditor";
+import { ask } from "./Confirm";
+import { ACTIONS, binding, comboOf, conflicts, normalize, type KeyArea } from "../keymap";
+
+// linha do formulário (mesmo padrão do diálogo de conexão)
+function F({ label, children }: { label?: string; children: React.ReactNode }) {
+  return (
+    <>
+      <span className="f-label">{label}</span>
+      <div className="f-field">{children}</div>
+    </>
+  );
+}
+
+function Num({ value, min, max, step = 1, onChange }: { value: number; min: number; max: number; step?: number; onChange(v: number): void }) {
+  return (
+    <span className="stepper">
+      <button type="button" disabled={value <= min} onClick={() => onChange(Math.max(min, value - step))}>-</button>
+      <span className="stepper-val">{value}</span>
+      <button type="button" disabled={value >= max} onClick={() => onChange(Math.min(max, value + step))}>+</button>
+    </span>
+  );
+}
+
+/** Perfis de conexão: lista + edição inline (grava direto no backend). */
+function ProfilesPane({ conns, onConnsChanged }: { conns: ConnectionConfig[]; onConnsChanged?(): void }) {
+  const list = useProfiles();
+  const [edit, setEdit] = useState<Profile | "new" | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const used = (id: string) => conns.filter((c) => c.profile_id === id).length;
+  const remove = async (p: Profile) => {
+    const n = used(p.id);
+    const msg = `${t.profDelete} "${p.name}"?` + (n ? `\n\n${n} ${t.profInUse}` : "");
+    if (!(await ask(msg, true))) return;
+    try { await deleteProfile(p.id); setErr(null); if (n) onConnsChanged?.(); } catch (e) { setErr(String(e)); }
+  };
+  return (
+    <div className="prof-list">
+      {list.length === 0 && edit !== "new" && <div className="muted prof-empty">{t.profNone}</div>}
+      {list.map((p) => (edit !== "new" && edit?.id === p.id ? (
+        <div key={p.id} className="prof-edit"><ProfileForm initial={p} onDone={() => setEdit(null)} /></div>
+      ) : (
+        <div key={p.id} className="prof-row">
+          <span className="prof-sw" style={{ background: p.color || "transparent" }} />
+          <span className="prof-name">{p.name}</span>
+          <span className="muted prof-pol">{policyLabel(p.policy)}</span>
+          <span className="muted prof-used">{used(p.id)} {t.profConns}</span>
+          <button type="button" className="icon" title={t.edit} onClick={() => setEdit(p)}>{"\uf044"}</button>
+          <button type="button" className="icon danger" title={t.remove} onClick={() => remove(p)}>{"\uf1f8"}</button>
+        </div>
+      )))}
+      {edit === "new"
+        ? <div className="prof-edit"><ProfileForm initial={null} onDone={() => setEdit(null)} /></div>
+        : <div className="prof-add"><button type="button" onClick={() => setEdit("new")}>{"\uf067"} {t.profNew}</button></div>}
+      {err && <div className="err small">{err}</div>}
+    </div>
+  );
+}
+
+const AREAS: [KeyArea, () => string][] = [["general", () => t.kGeneral], ["editor", () => t.kEditor], ["grid", () => t.kGrid]];
+
+/** Atalhos: clique grava a próxima combinação; Esc cancela, Backspace limpa. */
+function KeysPane({ keys, onChange }: { keys: Record<string, string>; onChange(k: Record<string, string>): void }) {
+  const [rec, setRec] = useState<string | null>(null);
+  const setKey = (id: string, combo: string | null) => {
+    const n = { ...keys };
+    const def = normalize(ACTIONS.find((a) => a.id === id)?.def ?? "");
+    if (combo == null || combo === def) delete n[id]; else n[id] = combo;
+    onChange(n);
+  };
+  const onKey = (id: string, e: React.KeyboardEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const plain = !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey;
+    if (plain && e.key === "Escape") { setRec(null); return; }
+    if (plain && e.key === "Backspace") { setKey(id, ""); setRec(null); return; }
+    const c = comboOf(e);
+    if (!c) return;
+    setKey(id, c);
+    setRec(null);
+  };
+  return (
+    <div className="keys-pane">
+      {AREAS.map(([area, label]) => (
+        <div key={area} className="keys-group">
+          <div className="f-section">{label()}</div>
+          {ACTIONS.filter((a) => a.area === area).map((a) => {
+            const b = binding(a.id, keys);
+            const cf = conflicts(a.id, keys);
+            const custom = keys[a.id] !== undefined;
+            return (
+              <div key={a.id} className="key-row">
+                <span className="key-label">{a.label()}</span>
+                <button type="button" className={"key-rec" + (rec === a.id ? " on" : "") + (custom ? " custom" : "") + (cf.length ? " conflict" : "")}
+                  title={t.kRecordHint}
+                  onClick={() => setRec(rec === a.id ? null : a.id)}
+                  onBlur={() => setRec((r) => (r === a.id ? null : r))}
+                  onKeyDown={(e) => { if (rec === a.id) onKey(a.id, e); }}>
+                  {rec === a.id ? t.kPress : b || <span className="muted">{t.kNone}</span>}
+                </button>
+                <button type="button" className="icon" title={t.kResetOne} disabled={!custom}
+                  onClick={() => setKey(a.id, null)}>{"\uf0e2"}</button>
+                {cf.length > 0 && <span className="key-warn">{"\uf071"} {t.kConflict}: {cf.map((x) => x.label()).join(", ")}</span>}
+              </div>
+            );
+          })}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+interface DialogProps {
+  onClose(): void;
+  /** contagem de uso dos perfis */
+  conns?: ConnectionConfig[];
+  /** excluir perfil muda conexões no backend */
+  onConnsChanged?(): void;
+}
+
+export default function SettingsDialog({ onClose, conns = [], onConnsChanged }: DialogProps) {
+  const original = settings();
+  const [s, setS] = useState<Settings>(original);
+  const [tab, setTab] = useState("appearance");
+  // pré-visualiza na hora; Cancelar volta ao que era
+  const set = (p: Partial<Settings>) => {
+    const n = { ...s, ...p };
+    setS(n);
+    if (p.lang === undefined) save({ ...n, lang: original.lang });
+  };
+  const cancel = () => { save(original); onClose(); };
+  const ok = () => { save(s); onClose(); };
+
+  return (
+    <div className="overlay" onMouseDown={cancel}>
+      <form className="dialog wide settings" onMouseDown={(e) => e.stopPropagation()}
+        onSubmit={(e) => { e.preventDefault(); ok(); }}
+        onKeyDown={(e) => e.key === "Escape" && cancel()}>
+        <h3>{"\uf013"} {t.setTitle}</h3>
+        <div className="set-body">
+          <nav className="set-nav">
+            <button type="button" className={tab === "appearance" ? "on" : ""} onClick={() => setTab("appearance")}>
+              <span className="set-ico">{"\uf1fc"}</span>{t.setAppearance}
+            </button>
+            <button type="button" className={tab === "behavior" ? "on" : ""} onClick={() => setTab("behavior")}>
+              <span className="set-ico">{"\uf0ad"}</span>{t.setBehavior}
+            </button>
+            <button type="button" className={tab === "format" ? "on" : ""} onClick={() => setTab("format")}>
+              <span className="set-ico">{"\uf121"}</span>{t.setFormat}
+            </button>
+            <button type="button" className={tab === "profiles" ? "on" : ""} onClick={() => setTab("profiles")}>
+              <span className="set-ico">{"\uf043"}</span>{t.setProfiles}
+            </button>
+            <button type="button" className={tab === "keys" ? "on" : ""} onClick={() => setTab("keys")}>
+              <span className="set-ico">{"\uf11c"}</span>{t.setKeys}
+            </button>
+          </nav>
+          <div className="set-pane">
+            {tab === "appearance" && (
+              <div className="form labels-wide">
+                <div className="f-section">{t.setAppearance}</div>
+          <F label={t.setLang}>
+            <select className="lang" value={s.lang} onChange={(e) => set({ lang: e.target.value as Settings["lang"] })}>
+              <option value="auto">{t.setLangAuto}</option>
+              <option value="pt">Português</option>
+              <option value="es">Español</option>
+            </select>
+            {s.lang !== original.lang && <span className="muted small">{t.setLangReload}</span>}
+          </F>
+          <F label={t.setUiFont}><Num value={s.uiFont} min={11} max={18} onChange={(v) => set({ uiFont: v })} /></F>
+          <F label={t.setEditorFont}><Num value={s.editorFont} min={10} max={24} onChange={(v) => set({ editorFont: v })} /></F>
+          <F label={t.setGridFont}><Num value={s.gridFont} min={10} max={18} onChange={(v) => set({ gridFont: v })} /></F>
+          <F label={t.setRadius}>
+            <select className="type" value={s.radius} onChange={(e) => set({ radius: Number(e.target.value) })}>
+              <option value={0}>{t.setRadiusNone}</option>
+              <option value={4}>{t.setRadiusSmall}</option>
+              <option value={6}>{t.setRadiusMedium}</option>
+              <option value={10}>{t.setRadiusLarge}</option>
+            </select>
+          </F>
+          <F label={t.setAccent}>
+            <span className="swatches">
+              {ACCENTS.map((c) => (
+                <button key={c} type="button" className={"swatch" + (s.accent === c ? " on" : "")}
+                  style={{ background: c }} title={c} onClick={() => set({ accent: c })} />
+              ))}
+            </span>
+          </F>
+              </div>
+            )}
+            {tab === "profiles" && (
+              <div className="form labels-wide">
+                <div className="f-section">{t.setProfiles}</div>
+          <F>
+            <label className="check">
+              <input type="checkbox" checked={s.tintOn} onChange={(e) => set({ tintOn: e.target.checked })} />
+              {t.setTintOn}
+            </label>
+          </F>
+          <F label={t.setTintStrength}>
+            <select className="type" value={s.tintStrength} disabled={!s.tintOn} onChange={(e) => set({ tintStrength: Number(e.target.value) })}>
+              <option value={6}>{t.setWeak}</option>
+              <option value={10}>{t.setMedium}</option>
+              <option value={16}>{t.setStrong}</option>
+            </select>
+          </F>
+                <div className="f-section">{t.profList}</div>
+                <div className="prof-wrap"><ProfilesPane conns={conns} onConnsChanged={onConnsChanged} /></div>
+              </div>
+            )}
+            {tab === "behavior" && (
+              <div className="form labels-wide">
+                <div className="f-section">{t.setBehavior}</div>
+          <F label={t.setTableClick}>
+            <select className="grow" value={s.tableClick} onChange={(e) => set({ tableClick: e.target.value as Settings["tableClick"] })}>
+              <option value="data">{t.setTableClickData}</option>
+              <option value="entity">{t.setTableClickEntity}</option>
+            </select>
+          </F>
+              </div>
+            )}
+            {tab === "format" && (
+              <div className="form labels-wide">
+                <div className="f-section">{t.setFormat}</div>
+          <F label={t.setKeywords}>
+            <select className="type" value={s.keywordUpper ? "upper" : "lower"} onChange={(e) => set({ keywordUpper: e.target.value === "upper" })}>
+              <option value="upper">SELECT</option>
+              <option value="lower">select</option>
+            </select>
+          </F>
+          <F label={t.setIndent}>
+            <select className="type" value={s.indent} onChange={(e) => set({ indent: Number(e.target.value) })}>
+              {[2, 4].map((n) => <option key={n} value={n}>{n} {t.setSpaces}</option>)}
+            </select>
+          </F>
+              </div>
+            )}
+            {tab === "keys" && (
+              <div className="form labels-wide">
+                <div className="f-section keys-head">
+                  <span>{t.setKeys}</span>
+                  <button type="button" disabled={Object.keys(s.keys).length === 0} onClick={() => set({ keys: {} })}>{t.kResetAll}</button>
+                </div>
+                <div className="prof-wrap"><KeysPane keys={s.keys} onChange={(keys) => set({ keys })} /></div>
+              </div>
+            )}
+          </div>
+        </div>
+        <div className="buttons">
+          <button type="button" onClick={() => setS(() => { const n = { ...DEFAULTS, lang: s.lang }; save({ ...n, lang: original.lang }); return n; })}>
+            {t.setReset}
+          </button>
+          <span className="grow" />
+          <button type="button" onClick={cancel}>{t.cancel}</button>
+          <button type="submit" className="primary">{t.save}</button>
+        </div>
+      </form>
+    </div>
+  );
+}

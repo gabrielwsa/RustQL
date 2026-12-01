@@ -1,0 +1,103 @@
+// Preferências do usuário (localStorage). Mudanças visuais valem na hora;
+// o idioma recarrega a janela.
+
+export type Lang = "auto" | "pt" | "es";
+export type TableClick = "data" | "entity";
+
+export interface Settings {
+  lang: Lang;
+  uiFont: number;      // px da interface
+  editorFont: number;  // px do editor SQL
+  gridFont: number;    // px do grid de resultados
+  accent: string;      // cor de destaque
+  pageSize: number;    // linhas por busca
+  keywordUpper: boolean; // formatar: palavras-chave em maiúsculas
+  indent: number;      // formatar: espaços de recuo
+  tableClick: TableClick; // clique simples na tabela
+  radius: number;      // px dos cantos (0 = retos)
+  tintOn: boolean;     // pintar fundo pela cor do perfil da conexão
+  tintStrength: number; // % da cor misturada no fundo
+  keys: Record<string, string>; // atalhos alterados (keymap.ts); "" = sem atalho
+}
+
+export const DEFAULTS: Settings = {
+  lang: "auto",
+  uiFont: 14,
+  editorFont: 15,
+  gridFont: 14,
+  accent: "#8fb4d8",
+  pageSize: 200,
+  keywordUpper: true,
+  indent: 2,
+  tableClick: "data",
+  radius: 6,
+  tintOn: true,
+  tintStrength: 10,
+  keys: {},
+};
+
+/** cores sugeridas para perfis */
+export const TYPE_COLORS = ["#d05050", "#e08a3c", "#c8a040", "#6a9955", "#4a86c8", "#9a7ad0"];
+
+/** cores sóbrias para o destaque */
+export const ACCENTS = ["#8fb4d8", "#7fb8a4", "#c8a96a", "#b69ad6", "#d6929a", "#9aa4b2"];
+
+const KEY = "settings";
+
+/** Cores/política antigas (tipos Dev/Test/Prod), só para a migração para perfis. */
+export function legacySettings(): { test_color: string; prod_color: string; prod_policy: "confirm" | "block" | "allow" } {
+  let o: Record<string, unknown> = {};
+  try { o = JSON.parse(localStorage.getItem(KEY) ?? "{}"); } catch { /* padrão */ }
+  const str = (v: unknown, d: string) => (typeof v === "string" && /^#[0-9a-fA-F]{6}$/.test(v) ? v : d);
+  const pol = o.prodPolicy === "block" || o.prodPolicy === "allow" ? o.prodPolicy : "confirm";
+  return { test_color: str(o.colorTest, "#4a86c8"), prod_color: str(o.colorProd, "#d05050"), prod_policy: pol };
+}
+
+export function load(): Settings {
+  try {
+    const o = { ...DEFAULTS, ...JSON.parse(localStorage.getItem(KEY) ?? "{}") };
+    if (typeof o.keys !== "object" || !o.keys) o.keys = {};
+    return o;
+  } catch {
+    return { ...DEFAULTS };
+  }
+}
+
+let current = load();
+const subs = new Set<(s: Settings) => void>();
+
+export const settings = () => current;
+
+export function save(s: Settings) {
+  const langChanged = s.lang !== current.lang;
+  current = s;
+  localStorage.setItem(KEY, JSON.stringify(s));
+  apply(s);
+  subs.forEach((f) => f(s));
+  if (langChanged) location.reload();
+}
+
+export function subscribe(f: (s: Settings) => void) {
+  subs.add(f);
+  return () => { subs.delete(f); };
+}
+
+/** variáveis CSS usadas por styles.css */
+export function apply(s: Settings = current) {
+  const r = document.documentElement.style;
+  r.setProperty("--ui-font", `${s.uiFont}px`);
+  r.setProperty("--editor-font", `${s.editorFont}px`);
+  r.setProperty("--grid-font", `${s.gridFont}px`);
+  r.setProperty("--accent", s.accent);
+  r.setProperty("--radius", `${s.radius}px`);
+  r.setProperty("--radius-sm", `${Math.round(s.radius * 0.67)}px`);
+  // quanto da cor do perfil entra no fundo (.tinted em styles.css)
+  r.setProperty("--tint-pct", s.tintOn ? `${s.tintStrength}%` : "0%");
+}
+
+/** idioma efetivo (lido antes do i18n montar o dicionário) */
+export function langCode(): "pt" | "es" {
+  const l = current.lang;
+  if (l !== "auto") return l;
+  return navigator.language.toLowerCase().startsWith("es") ? "es" : "pt";
+}

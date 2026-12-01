@@ -1,0 +1,149 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { api, ConnectionConfig, QueryResult, qualifiedName } from "../api";
+import { t } from "../i18n";
+import { settings } from "../settings";
+import ResultGrid from "./ResultGrid";
+import { colIdent } from "../grid/sqlfilter";
+import type { SortDir } from "../grid/view";
+import Spinner from "./Spinner";
+import { tint, useProfiles } from "../profiles";
+import { ProfileBadge } from "./ProfileEditor";
+import { match } from "../keymap";
+
+interface Props {
+  conn: ConnectionConfig;
+  path: string[];
+  isConnected: boolean;
+  /** filtro salvo na aba (sobrevive a troca de aba) */
+  where: string;
+  orderBy: string;
+  onFilter(where: string, orderBy: string): void;
+  onOpenScript(title: string, text: string): void;
+}
+
+const clean = (s: string) => s.trim().replace(/;+\s*$/, "").replace(/^where\s+/i, "").replace(/^order\s+by\s+/i, "");
+
+/** ORDER BY de uma coluna só (indicador no cabeçalho do grid); senão null */
+function parseOrder(ob: string): { name: string; dir: SortDir } | null {
+  const m = clean(ob).match(/^("(?:[^"]|"")+"|`[^`]+`|\[[^\]]+\]|[\w#@$]+)\s*(asc|desc)?$/i);
+  if (!m) return null;
+  const id = m[1];
+  const name = /^["`[]/.test(id) ? id.slice(1, -1).replace(/""/g, '"') : id;
+  return { name, dir: (m[2]?.toLowerCase() ?? "asc") as SortDir };
+}
+
+/** Aba de dados de uma tabela: grid ocupando tudo + uma linha de WHERE / ORDER BY (como o DBeaver). */
+export default function DataTab({ conn, path, isConnected, where, orderBy, onFilter, onOpenScript }: Props) {
+  const name = qualifiedName(conn.driver, path, conn.properties);
+  const [w, setW] = useState(where);
+  const [o, setO] = useState(orderBy);
+  const [r, setR] = useState<QueryResult | null>(null);
+  const [sql, setSql] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const fetchRef = useRef<number | null>(null);
+  const whereInput = useRef<HTMLInputElement>(null);
+
+  const build = (wh: string, ob: string) => {
+    let q = `SELECT * FROM ${name}`;
+    if (clean(wh)) q += ` WHERE ${clean(wh)}`;
+    if (clean(ob)) q += ` ORDER BY ${clean(ob)}`;
+    return q;
+  };
+
+  const run = useCallback(async (wh: string, ob: string, fetch: number | null = settings().pageSize) => {
+    if (!isConnected) { setErr(t.notConnected); return; }
+    const q = build(wh, ob);
+    setBusy(true);
+    setErr(null);
+    fetchRef.current = fetch;
+    try {
+      const res = await api.execute(conn.id, q, fetch);
+      setR(res);
+      setSql(q);
+      onFilter(wh, ob);
+    } catch (e) {
+      setErr(String(e));
+    } finally {
+      setBusy(false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [conn.id, name, isConnected]);
+
+  // abre já carregado
+  useEffect(() => { run(where, orderBy); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [conn.id, name, isConnected]);
+
+  const apply = () => run(w, o);
+  const clear = () => { setW(""); setO(""); run("", ""); whereInput.current?.focus(); };
+  const key = (e: React.KeyboardEvent) => {
+    if (e.key === "Enter") { e.preventDefault(); apply(); }
+    else if (e.key === "Escape" && (w || o)) { e.preventDefault(); clear(); }
+  };
+  const dirty = w !== where || o !== orderBy;
+
+  // menu do grid: ordenação e filtro rodam no servidor
+  const serverSort = (col: string, dir: SortDir | null) => {
+    const ob = dir ? `${colIdent(conn.driver, col)} ${dir.toUpperCase()}` : "";
+    setO(ob);
+    run(w, ob);
+  };
+  const serverFilter = (cond: string | null) => {
+    if (cond == null) { setW(""); setO(""); run("", ""); return; }
+    const cur = clean(w);
+    // OR no filtro atual: parênteses antes de somar com AND
+    const nw = !cur ? cond : /\bor\b/i.test(cur) ? `(${cur}) AND ${cond}` : `${cur} AND ${cond}`;
+    setW(nw);
+    run(nw, o);
+  };
+
+  const tn = tint(conn, useProfiles());
+  // F5 fora do grid (filtro, botões): roda de novo; o grid trata o seu e pergunta se há mudanças
+  const onTabKey = (e: React.KeyboardEvent) => {
+    if (e.defaultPrevented || busy || !match(e, "grid.refresh") || (e.target as HTMLElement).closest(".grid-box")) return;
+    e.preventDefault();
+    run(where, orderBy);
+  };
+
+  return (
+    <div className={"editor data-tab" + tn.cls} style={tn.style} onKeyDown={onTabKey}>
+      <div className="data-filter">
+        <span className="df-label">WHERE</span>
+        <input ref={whereInput} className="df-where" value={w} spellCheck={false}
+          placeholder={t.dfWherePh} onChange={(e) => setW(e.target.value)} onKeyDown={key} />
+        <span className="df-label">ORDER BY</span>
+        <input className="df-order" value={o} spellCheck={false}
+          placeholder={t.dfOrderPh} onChange={(e) => setO(e.target.value)} onKeyDown={key} />
+        <button className={"df-apply" + (dirty ? " primary" : "")} disabled={busy} onClick={apply} title={t.dfApplyHint}>
+          {busy ? <Spinner size={11} /> : "\uf0b0"} {t.dfApply}
+        </button>
+        <button className="icon" disabled={busy || (!w && !o && !where && !orderBy)} onClick={clear} title={t.dfClear}>{"\uf00d"}</button>
+        {busy
+          ? <button className="icon" onClick={() => api.cancel(conn.id)} title={t.cancel}>{"\uf04d"}</button>
+          : <button className="icon" onClick={() => run(where, orderBy)} title={t.refresh}>{"\uf021"}</button>}
+        <button className="icon" onClick={() => onOpenScript(path[path.length - 1], build(w, o) + ";")} title={t.dfOpenSql}>{"\uf121"}</button>
+        <ProfileBadge conn={conn} />
+      </div>
+      {err && <div className="df-err">{err}</div>}
+      <div className="data-grid">
+        {r ? (
+          <ResultGrid
+            r={r}
+            busy={busy}
+            sql={sql}
+            connId={conn.id}
+            dialect={conn.driver}
+            onFetchMore={() => run(where, orderBy, (fetchRef.current ?? settings().pageSize) + settings().pageSize * 5)}
+            onFetchAll={() => run(where, orderBy, null)}
+            onServerSort={serverSort}
+            onServerFilter={serverFilter}
+            serverSort={parseOrder(orderBy)}
+            serverFiltered={!!(where.trim() || orderBy.trim())}
+            onRefresh={() => run(where, orderBy)}
+          />
+        ) : busy ? (
+          <div className="muted pad"><Spinner size={12} /> {t.running}</div>
+        ) : null}
+      </div>
+    </div>
+  );
+}

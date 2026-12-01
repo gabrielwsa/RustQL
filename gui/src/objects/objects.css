@@ -1,0 +1,44 @@
+/* diálogos de criar / renomear / excluir objetos */
+.obj-dialog { max-height: 92vh; overflow: auto; }
+.dialog.obj-wide { width: 900px; max-width: 95vw; }
+.obj-dialog .form .f-field .obj-type { width: 180px; flex: none; }
+.obj-dialog .form .f-field .obj-params { width: 80px; flex: none; }
+.obj-dialog .form .f-field .obj-sys { width: 140px; flex: none; }
+.obj-dialog .form .f-field input[readonly] { color: var(--muted); }
+
+.obj-script-head, .obj-cols-head {
+  margin-top: 4px; padding-bottom: 4px; border-bottom: 1px solid var(--line);
+  font-size: calc(var(--ui-font, 14px) - 1px); color: var(--accent); text-transform: uppercase; letter-spacing: 0.06em;
+}
+.obj-script {
+  margin: 0; padding: 8px 10px; min-height: 40px; max-height: 220px; overflow: auto;
+  background: var(--bg); border: 1px solid var(--line); font-size: var(--ui-font, 14px); line-height: 1.45;
+  white-space: pre; user-select: text; -webkit-user-select: text;
+}
+.obj-script.err { color: var(--err); white-space: pre-wrap; }
+.obj-warn { color: var(--test); }
+.obj-dialog .buttons button { display: inline-flex; align-items: center; gap: 6px; height: 28px; }
+
+/* colunas da tabela nova */
+.obj-cols { display: flex; flex-direction: column; gap: 6px; }
+.obj-rows { display: flex; flex-direction: column; gap: 4px; max-height: 260px; overflow: auto; }
+.obj-row {
+  display: grid; align-items: center; column-gap: 8px;
+  grid-template-columns: 30px minmax(120px, 1fr) 270px 36px 130px minmax(110px, 1fr) 76px;
+}
+.obj-row.lite { grid-template-columns: 30px minmax(140px, 1fr) 270px 36px 160px 76px; }
+.obj-row > input, .obj-row select, .obj-row .obj-tf input { height: 26px; box-sizing: border-box; min-width: 0; font-size: var(--ui-font, 14px); }
+.obj-head { font-size: calc(var(--ui-font, 14px) - 1px); color: var(--muted); padding-bottom: 2px; }
+.obj-head span:first-child, .obj-head span:nth-child(4) { text-align: center; }
+.obj-c { display: flex; justify-content: center; }
+.obj-tf { display: flex; gap: 6px; min-width: 0; }
+.obj-tf select { flex: 1; min-width: 0; }
+.obj-tf .obj-params { width: 64px; flex: none; }
+.obj-act { display: flex; gap: 2px; justify-content: flex-end; }
+.obj-cols > div:last-child button { display: inline-flex; align-items: center; gap: 6px; height: 26px; }
+
+/* colunas do índice, na ordem escolhida */
+.obj-pick { display: flex; flex-wrap: wrap; gap: 6px; padding: 2px 0; }
+.obj-dialog .form .f-field .obj-pick button { height: 26px; display: inline-flex; align-items: center; gap: 6px; }
+.obj-pick button.on { border-color: var(--accent); color: var(--fg); }
+.obj-ord { font-size: calc(var(--ui-font, 14px) - 1px); color: var(--accent); }

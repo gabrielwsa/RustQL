@@ -1,0 +1,9 @@
+[Desktop Entry]
+Categories={{categories}}
+Comment=Cliente SQL (Db2 for i, PostgreSQL, MySQL, SQL Server, SQLite)
+Exec={{exec}}
+StartupWMClass={{exec}}
+Icon={{icon}}
+Name=RustQL
+Terminal=false
+Type=Application

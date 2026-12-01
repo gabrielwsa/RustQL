@@ -1,0 +1,398 @@
+// esconde o console no Windows em release
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod entity_cmd;
+mod objects; // objects
+mod edit; // grid-edit
+mod export;
+mod vault;
+mod applog;
+mod search;
+// editor
+mod completion;
+mod history;
+mod scripts;
+mod explain;
+mod tunnel;
+mod profiles;
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+use dbviwear_core::dbeaver;
+use dbviwear_core::driver::{CancelHandle, DriverInfo, DriverRegistry, Session};
+use dbviwear_core::model::{ConnectionConfig, DbObject, ObjectPath, QueryResult};
+use dbviwear_core::profile::{self, ProfileStore};
+use dbviwear_core::sql::{self, Statement};
+use dbviwear_core::store::ConnectionStore;
+use dbviwear_core::{Error, Result};
+use serde::Serialize;
+use tokio::sync::Mutex;
+use uuid::Uuid;
+
+/// Sessão aberta: o lock é por conexão, para uma consulta lenta não travar as outras.
+struct Open {
+    session: Arc<Mutex<Box<dyn Session>>>,
+    cancel: Option<Arc<dyn CancelHandle>>,
+    version: String,
+    /// túnel SSH: vive enquanto a sessão viver
+    _tunnel: Option<tunnel::Tunnel>,
+}
+
+struct AppState {
+    store: Mutex<ConnectionStore>,
+    /// perfis (cor + política); lock sempre depois do `store`
+    profiles: Mutex<ProfileStore>,
+    registry: DriverRegistry,
+    sessions: Mutex<HashMap<Uuid, Open>>,
+}
+
+impl AppState {
+    /// Recusa instrução que altera dados quando o perfil da conexão está bloqueado.
+    pub(crate) async fn policy_guard(&self, id: Uuid, sql_text: &str) -> Result<()> {
+        let Ok(cfg) = self.store.lock().await.get(id).cloned() else { return Ok(()) };
+        let policy = self.profiles.lock().await.policy_of(&cfg);
+        profile::guard(policy, sql_text)
+    }
+
+    async fn session(&self, id: Uuid) -> Result<Arc<Mutex<Box<dyn Session>>>> {
+        self.sessions
+            .lock()
+            .await
+            .get(&id)
+            .map(|o| o.session.clone())
+            .ok_or_else(|| Error::NotConnected(id.to_string()))
+    }
+
+    /// Senha: a digitada agora, senão a do cofre; sem nenhuma, pede ao usuário.
+    async fn open_session(
+        &self,
+        cfg: &ConnectionConfig,
+        typed: Option<String>,
+        ssh: &tunnel::SshInput,
+    ) -> Result<(Box<dyn Session>, Option<tunnel::Tunnel>)> {
+        let password = match typed {
+            Some(p) => Some(p),
+            None if cfg.needs_password() => Some(vault::get(cfg.id)?.ok_or(Error::PasswordRequired)?),
+            None => None,
+        };
+        let driver = self.registry.get(cfg.driver)?;
+        let Some(ssh_cfg) = &cfg.ssh else {
+            return Ok((driver.connect(cfg, password.as_deref()).await?, None));
+        };
+        // túnel SSH: senha SSH digitada agora, senão a do cofre
+        let (secret, from_vault) = match &ssh.password {
+            Some(p) => (Some(p.clone()), false),
+            None => (tunnel::stored_secret(cfg.id).ok().flatten(), true),
+        };
+        let kh = tunnel::default_known_hosts()?;
+        let port = tunnel::remote_port(cfg)?;
+        let tun = tunnel::open(ssh_cfg, &cfg.host, port, secret.as_deref(), from_vault, ssh.trust.as_deref(), &kh).await?;
+        match driver.connect(&tunnel::local_cfg(cfg, &tun), password.as_deref()).await {
+            Ok(s) => Ok((s, Some(tun))),
+            // o servidor SSH não alcança o banco
+            Err(e) => Err(match tun.forward_error() {
+                Some(d) => Error::Unreachable { target: format!("{} (via SSH)", tun.remote), detail: d },
+                None => e,
+            }),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ConnectInfo {
+    version: String,
+}
+
+#[tauri::command]
+fn list_drivers(state: tauri::State<'_, AppState>) -> Vec<DriverInfo> {
+    state.registry.catalog()
+}
+
+#[tauri::command]
+async fn list_connections(state: tauri::State<'_, AppState>) -> Result<Vec<ConnectionConfig>> {
+    Ok(state.store.lock().await.list().to_vec())
+}
+
+#[derive(Serialize)]
+struct ParsedUrl {
+    cfg: ConnectionConfig,
+    password: Option<String>,
+}
+
+#[tauri::command]
+fn parse_url(url: String) -> Result<ParsedUrl> {
+    let (cfg, password) = ConnectionConfig::from_url(&url)?;
+    Ok(ParsedUrl { cfg, password })
+}
+
+/// `password`: `Some` grava no cofre, `None` mantém a atual.
+/// A senha sempre fica guardada (conexão automática).
+#[tauri::command]
+async fn save_connection(
+    state: tauri::State<'_, AppState>,
+    mut cfg: ConnectionConfig,
+    password: Option<String>,
+    ssh_password: Option<String>,
+) -> Result<()> {
+    cfg.save_password = true;
+    if let Some(p) = password.filter(|p| !p.is_empty()) {
+        vault::set(cfg.id, &p)?;
+    }
+    // senha SSH / passphrase da chave
+    if cfg.ssh.is_none() {
+        tunnel::delete_secret(cfg.id)?;
+    } else if let Some(p) = ssh_password.filter(|p| !p.is_empty()) {
+        tunnel::save_secret(cfg.id, &p)?;
+    }
+    state.store.lock().await.upsert(cfg)
+}
+
+/// Importa as conexões do DBeaver (sem usuários/senhas, que lá ficam cifrados).
+#[tauri::command]
+async fn import_dbeaver(state: tauri::State<'_, AppState>) -> Result<dbeaver::ImportReport> {
+    let files = dbeaver::default_files();
+    if files.is_empty() {
+        return Err(Error::Database("nenhum data-sources.json do DBeaver encontrado".into()));
+    }
+    let mut store = state.store.lock().await;
+    let profiles = state.profiles.lock().await.list().to_vec();
+    let mut total = dbeaver::ImportReport::default();
+    for f in files {
+        let (conns, rep) = dbeaver::import_file(&f, store.list(), &profiles)?;
+        for c in conns {
+            store.upsert(c)?;
+        }
+        total.added.extend(rep.added);
+        total.skipped.extend(rep.skipped);
+    }
+    Ok(total)
+}
+
+#[tauri::command]
+async fn delete_connection(state: tauri::State<'_, AppState>, id: Uuid) -> Result<()> {
+    disconnect(state.clone(), id).await?;
+    vault::delete(id)?;
+    tunnel::delete_secret(id)?;
+    state.store.lock().await.remove(id)
+}
+
+/// Conecta com a configuração do formulário, sem salvar nada.
+#[tauri::command]
+async fn test_connection(
+    state: tauri::State<'_, AppState>,
+    cfg: ConnectionConfig,
+    password: Option<String>,
+    ssh_password: Option<String>,
+    trust_host: Option<String>,
+) -> Result<ConnectInfo> {
+    let ssh = tunnel::SshInput { password: ssh_password, trust: trust_host };
+    let (mut s, _tunnel) = state.open_session(&cfg, password, &ssh).await?;
+    let version = s.server_version().await;
+    s.close().await.ok();
+    Ok(ConnectInfo { version: version? })
+}
+
+#[tauri::command]
+async fn connect(
+    state: tauri::State<'_, AppState>,
+    id: Uuid,
+    password: Option<String>,
+    remember: Option<bool>,
+    ssh_password: Option<String>,
+    trust_host: Option<String>,
+) -> Result<ConnectInfo> {
+    let mut cfg = state.store.lock().await.get(id)?.clone();
+    let ssh = tunnel::SshInput { password: ssh_password.clone(), trust: trust_host };
+    let t0 = Instant::now();
+    let target = match cfg.port.or(cfg.driver.default_port()) {
+        Some(p) => format!("{}:{p}", cfg.host),
+        None => cfg.host.clone(),
+    };
+    // nenhum driver pode deixar o "conectando" pendurado
+    let opened = match tokio::time::timeout(std::time::Duration::from_secs(30), state.open_session(&cfg, password.clone(), &ssh)).await {
+        Ok(r) => r.map_err(|e| unreachable(e, &target)),
+        Err(_) => Err(Error::Unreachable { target: target.clone(), detail: "sem resposta em 30 s".into() }),
+    };
+    if !matches!(opened, Err(Error::PasswordRequired)) {
+        applog::result(&format!("connect {:?} {}", cfg.driver, cfg.host), t0, &opened, |_| 1);
+    }
+    let (mut s, tun) = opened?;
+    let version = s.server_version().await.unwrap_or_default();
+    applog::line(&format!("connect versão: {version}"));
+    // senha digitada que funcionou fica guardada (só não guarda se pedirem explicitamente)
+    if remember != Some(false) && (password.is_some() || ssh_password.is_some()) {
+        if let Some(p) = &password {
+            vault::set(id, p)?;
+        }
+        if let Some(p) = &ssh_password {
+            tunnel::save_secret(id, p)?;
+        }
+        if !cfg.save_password {
+            cfg.save_password = true;
+            state.store.lock().await.upsert(cfg)?;
+        }
+    }
+    let open = Open { cancel: s.cancel_handle(), session: Arc::new(Mutex::new(s)), version: version.clone(), _tunnel: tun };
+    if let Some(old) = state.sessions.lock().await.insert(id, open) {
+        old.session.lock().await.close().await.ok();
+    }
+    Ok(ConnectInfo { version })
+}
+
+/// Erros de rede dos drivers (PG, MySQL, ...) viram `Unreachable`, para o
+/// aviso de "verifique a VPN/rede".
+fn unreachable(e: Error, target: &str) -> Error {
+    if matches!(e, Error::Unreachable { .. } | Error::PasswordRequired) {
+        return e;
+    }
+    let s = e.to_string().to_lowercase();
+    const NET: [&str; 13] = [
+        "timed out", "tempo esgotado", "no route to host", "network is unreachable", "connection refused",
+        "failed to lookup", "name or service not known", "temporary failure in name resolution",
+        "os error 110", "os error 111", "os error 113", "os error 101", "host is unreachable",
+    ];
+    if NET.iter().any(|n| s.contains(n)) {
+        Error::Unreachable { target: target.to_string(), detail: e.to_string() }
+    } else {
+        e
+    }
+}
+
+#[tauri::command]
+async fn disconnect(state: tauri::State<'_, AppState>, id: Uuid) -> Result<()> {
+    let Some(open) = state.sessions.lock().await.remove(&id) else { return Ok(()) };
+    // se houver consulta rodando, cancela antes de pegar o lock
+    if let Some(c) = &open.cancel {
+        c.cancel().await.ok();
+    }
+    open.session.lock().await.close().await
+}
+
+#[tauri::command]
+async fn connected(state: tauri::State<'_, AppState>) -> Result<HashMap<Uuid, String>> {
+    Ok(state.sessions.lock().await.iter().map(|(k, v)| (*k, v.version.clone())).collect())
+}
+
+#[tauri::command]
+async fn children(state: tauri::State<'_, AppState>, id: Uuid, path: ObjectPath) -> Result<Vec<DbObject>> {
+    // árvore não pode ficar em "..." para sempre: resposta travada vira erro visível
+    let work = async {
+        if path.is_empty() {
+            return entity_cmd::root(&state, id).await; // aplica o filtro de schemas
+        }
+        let s = state.session(id).await?;
+        let mut s = s.lock().await;
+        s.children(&path).await
+    };
+    let t0 = Instant::now();
+    let r = match tokio::time::timeout(std::time::Duration::from_secs(60), work).await {
+        Ok(r) => r,
+        Err(_) => {
+            // a resposta foi abandonada no meio: o protocolo da sessão ficou dessincronizado
+            if let Some(open) = state.sessions.lock().await.remove(&id) {
+                if let Some(c) = &open.cancel { c.cancel().await.ok(); }
+            }
+            Err(Error::Database("o servidor não respondeu em 60 s ao listar os objetos; a conexão foi fechada, conecte de novo".into()))
+        }
+    };
+    applog::result(&format!("children {path:?}"), t0, &r, |v| v.len());
+    r
+}
+
+#[tauri::command]
+async fn ddl(state: tauri::State<'_, AppState>, id: Uuid, path: ObjectPath) -> Result<String> {
+    let s = state.session(id).await?;
+    let mut s = s.lock().await;
+    s.ddl(&path).await
+}
+
+#[tauri::command]
+async fn execute(
+    state: tauri::State<'_, AppState>,
+    history: tauri::State<'_, history::History>,
+    id: Uuid,
+    sql: String,
+    fetch_size: Option<usize>,
+) -> Result<QueryResult> {
+    state.policy_guard(id, &sql).await?;
+    let s = state.session(id).await?;
+    let mut s = s.lock().await;
+    let t0 = Instant::now();
+    let res = s.execute(&sql, fetch_size).await;
+    let ms = t0.elapsed().as_millis() as u64;
+    // histórico de consultas (editor)
+    let name = state.store.lock().await.get(id).map(|c| c.name.clone()).unwrap_or_default();
+    history.record(id, name, &sql, ms, &res);
+    // só o tamanho do resultado; o SQL fica no histórico
+    applog::result("execute", t0, &res, |q| q.rows.len());
+    let mut r = res?;
+    r.elapsed_ms = ms;
+    Ok(r)
+}
+
+#[tauri::command]
+async fn cancel(state: tauri::State<'_, AppState>, id: Uuid) -> Result<()> {
+    let c = state.sessions.lock().await.get(&id).and_then(|o| o.cancel.clone());
+    match c {
+        Some(c) => c.cancel().await,
+        None => Ok(()),
+    }
+}
+
+#[tauri::command]
+fn split_sql(script: String) -> Vec<Statement> {
+    sql::split(&script)
+}
+
+#[tauri::command]
+fn statement_at(script: String, offset: usize) -> Option<Statement> {
+    sql::statement_at(&script, offset)
+}
+
+fn main() {
+    let store = ConnectionStore::open(ConnectionStore::default_path())
+        .expect("não foi possível ler as conexões salvas");
+    let profiles = ProfileStore::open(ProfileStore::default_path()).expect("não foi possível ler os perfis");
+
+    let mut registry = DriverRegistry::default();
+    dbviwear_drivers::register_all(&mut registry);
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
+        .manage(AppState { store: Mutex::new(store), profiles: Mutex::new(profiles), registry, sessions: Mutex::new(HashMap::new()) })
+        .manage(history::History::default())
+        .manage(completion::CompletionCache::default())
+        .manage(scripts::Scripts::default())
+        .invoke_handler(tauri::generate_handler![
+            profiles::profiles_init, profiles::save_profile, profiles::delete_profile,
+            search::search_objects,
+            history::history_list, history::history_clear, completion::completion_names, completion::completion_columns,
+            scripts::script_open, scripts::script_save, scripts::sql_variables, scripts::sql_substitute,
+            scripts::sql_params, scripts::sql_bind_params, scripts::templates_load, scripts::templates_save, explain::explain_plan,
+            list_drivers,
+            list_connections,
+            parse_url,
+            save_connection,
+            import_dbeaver,
+            delete_connection,
+            test_connection,
+            connect,
+            disconnect,
+            connected,
+            children,
+            entity_cmd::object_entity,
+            objects::ddl_types, objects::ddl_script,
+            ddl,
+            execute,
+            cancel,
+            split_sql,
+            statement_at,
+            export::export_result,
+            edit::edit_script, edit::apply_changes, edit::edit_lookup,
+        ])
+        .run(tauri::generate_context!())
+        .expect("erro ao iniciar o dbviwear");
+}

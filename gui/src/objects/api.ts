@@ -1,0 +1,63 @@
+import { invoke } from "@tauri-apps/api/core";
+import { ConnectionConfig, DriverKind } from "../api";
+
+// espelha core/src/ddlgen.rs
+export interface TypeInfo { name: string; params: string | null; default_params: string | null; suffix: string | null }
+
+export interface ColumnDef {
+  name: string;
+  data_type: string;
+  params: string;
+  nullable: boolean;
+  default: string | null;
+  pk: boolean;
+  comment: string | null;
+}
+
+type S = string | null;
+export type DdlOp =
+  | { op: "create_table"; schema: S; name: string; columns: ColumnDef[]; system_name: S; comment: S }
+  | { op: "add_column"; schema: S; table: string; column: ColumnDef }
+  | { op: "drop_column"; schema: S; table: string; column: string; cascade: boolean }
+  | { op: "rename_column"; schema: S; table: string; column: string; new_name: string }
+  | { op: "rename_table"; schema: S; table: string; new_name: string }
+  | { op: "drop_table"; schema: S; name: string; view: boolean; cascade: boolean }
+  | { op: "create_index"; schema: S; table: string; name: string; columns: string[]; unique: boolean }
+  | { op: "drop_index"; schema: S; table: string; name: string }
+  | { op: "create_schema"; name: string }
+  | { op: "truncate"; schema: S; table: string };
+
+export const objectsApi = {
+  types: (driver: DriverKind) => invoke<TypeInfo[]>("ddl_types", { driver }),
+  script: (connId: string, op: DdlOp) => invoke<string[]>("ddl_script", { connId, op }),
+};
+
+/** bancos com gerador de DDL (core::ddlgen) */
+export const ddlSupported = (d: DriverKind) => ["postgres", "mysql", "mariadb", "sqlite", "db2i"].includes(d);
+
+/** script para preview/editor: instruções terminadas em `;` */
+export const joinScript = (stmts: string[]) => stmts.map((s) => s + ";").join("\n\n");
+
+export type ObjAction =
+  | "createTable" | "createSchema" | "renameTable" | "dropTable" | "dropView" | "truncate"
+  | "addColumn" | "createIndex" | "renameColumn" | "dropColumn" | "dropIndex";
+
+/** Diálogo pedido pelo navegador: ação + alvo extraído do caminho. */
+export interface ObjTarget {
+  conn: ConnectionConfig;
+  action: ObjAction;
+  schema: string | null;
+  table?: string;
+  column?: string;
+  index?: string;
+  /** prefixo do caminho até o schema ([] no SQLite) */
+  base: string[];
+}
+
+/** Caminho do navegador -> schema + resto (SQLite não tem schema). */
+export function splitPath(conn: ConnectionConfig, path: string[]): { schema: string | null; base: string[]; rest: string[] } {
+  if (conn.driver === "sqlite") return { schema: null, base: [], rest: path };
+  return { schema: path[0] ?? null, base: path.slice(0, 1), rest: path.slice(1) };
+}
+
+export const DANGER: ObjAction[] = ["dropTable", "dropView", "truncate", "dropColumn", "dropIndex"];

@@ -1,0 +1,1190 @@
+import { save, settings, subscribe } from "../settings";
+import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import { api, DriverKind, QueryResult, Value } from "../api";
+import { t } from "../i18n";
+import { cellText, CopyFormat, countSql, formatRows, isQuerySql, plain, sourceTable } from "../grid/format";
+import {
+  buildView, FilterOp, inRects, norm, parseTsv, readClipboard, Rect, selectionAxes, Sort, SortDir, ValueFilter, writeClipboard,
+} from "../grid/view";
+import {
+  CellValue, EditMeta, editApi, EditStatement, exprSql, isUuidType, loadEditMeta, newUuid, parseInput, RowChange, sameTyped,
+  scriptText, shown, temporalExpr,
+} from "../grid/edit";
+import { condition, filterLabel, likeable } from "../grid/sqlfilter";
+import CtxMenu, { MenuEntry } from "../grid/CtxMenu";
+import { ask, policyCheck } from "./Confirm";
+import { keyHint, match, matchArea, useKeymap, withKey } from "../keymap";
+import Spinner from "./Spinner";
+import RecordView from "./RecordView";
+import ValuePanel from "./ValuePanel";
+import GridExport from "./GridExport";
+import "../grid/grid.css";
+
+// altura da linha acompanha a fonte do grid (configurações)
+function useRowHeight() {
+  const [h, setH] = useState(() => Math.round(settings().gridFont * 1.8));
+  useEffect(() => subscribe((x) => setH(Math.round(x.gridFont * 1.8))), []);
+  return h;
+}
+const OVERSCAN = 20;
+
+interface Props {
+  r: QueryResult;
+  busy: boolean;
+  onFetchMore(): void;
+  onFetchAll(): void;
+  /** instrução que gerou o resultado: Contar linhas, nome do INSERT, exportar tudo */
+  sql?: string;
+  /** conexão aberta onde a instrução rodou */
+  connId?: string | null;
+  dialect?: DriverKind | null;
+  /** aba de dados: ordenação no servidor (ORDER BY); sem isso ordena no cliente */
+  onServerSort?(column: string, dir: SortDir | null): void;
+  /** aba de dados: condição SQL somada ao WHERE; null = remove filtros e ordenação */
+  onServerFilter?(cond: string | null): void;
+  /** ORDER BY atual da aba de dados (indicador no cabeçalho) */
+  serverSort?: { name: string; dir: SortDir } | null;
+  /** aba de dados com WHERE ou ORDER BY */
+  serverFiltered?: boolean;
+  /** F5: roda de novo (aba de dados: com o filtro; editor: a mesma instrução) */
+  onRefresh?(): void;
+}
+
+type Cell = { r: number; c: number };
+type Menu = { x: number; y: number } & ({ kind: "cell"; cell: Cell } | { kind: "head"; col: number });
+const PLAIN = { shiftKey: false, ctrlKey: false, metaKey: false };
+const NULLV: Value = { t: "null" };
+
+/** valores novos por linha original: linha -> coluna -> valor */
+type Edits = Record<number, Record<number, CellValue>>;
+/** linha adicionada; undefined = valor padrão do banco (fica fora do INSERT).
+ *  after = linha original depois da qual aparece (-1 = topo, null = fim) */
+interface NewRow { id: number; after: number | null; vals: (CellValue | undefined)[] }
+/** posição na grade: linha original ou linha nova */
+type Slot = { ri: number } | { nr: NewRow; ni: number };
+let seq = 0;
+const newId = () => Date.now() * 1000 + (seq++ % 1000);
+
+const COPY_AS: { f: CopyFormat; label: string }[] = [
+  { f: "csv", label: "CSV" }, { f: "tsv", label: "TSV" }, { f: "sql", label: "SQL INSERT" },
+  { f: "json", label: "JSON" }, { f: "markdown", label: "Markdown" },
+];
+
+// só desenha as linhas visíveis: aguenta dezenas de milhares sem travar
+const PAGE_SIZES = [50, 100, 200, 500, 1000, 5000];
+
+/** linhas por busca: digitável (Enter/sair aplica), com sugestões */
+function PageSize() {
+  const [n, setN] = useState(() => settings().pageSize);
+  const [txt, setTxt] = useState(String(n));
+  useEffect(() => subscribe((x) => { setN(x.pageSize); setTxt(String(x.pageSize)); }), []);
+  const commit = () => {
+    const v = Math.round(Number(txt.replace(/\D/g, "")));
+    if (!v || v < 1) { setTxt(String(n)); return; }
+    const c = Math.min(v, 1_000_000);
+    setTxt(String(c));
+    if (c !== n) save({ ...settings(), pageSize: c });
+  };
+  return (
+    <label className="page-size" title={t.setPageSizeHint}>
+      {t.setPageSize}
+      <input value={txt} inputMode="numeric" list="dbv-page-sizes" spellCheck={false}
+        onChange={(e) => setTxt(e.target.value.replace(/[^\d]/g, ""))}
+        onFocus={(e) => e.currentTarget.select()}
+        onBlur={commit}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") { e.preventDefault(); commit(); e.currentTarget.blur(); }
+          else if (e.key === "Escape") { setTxt(String(n)); e.currentTarget.blur(); }
+          e.stopPropagation();
+        }} />
+      <datalist id="dbv-page-sizes">{PAGE_SIZES.map((v) => <option key={v} value={v} />)}</datalist>
+    </label>
+  );
+}
+
+/** canvas reaproveitado para medir texto */
+let canvas: HTMLCanvasElement | undefined;
+
+export default function ResultGrid(props: Props) {
+  const { r: base, busy, onFetchMore, onFetchAll, sql, connId, dialect, onServerSort, onServerFilter, serverSort, serverFiltered, onRefresh } = props;
+  useKeymap(); // dicas dos menus seguem os atalhos configurados
+  const ROW_H = useRowHeight();
+  const wrap = useRef<HTMLDivElement>(null);
+  const box = useRef<HTMLDivElement>(null);
+  const [top, setTop] = useState(0);
+  const [height, setHeight] = useState(400);
+  const [quick, setQuick] = useState("");
+  const deferredQuick = useDeferredValue(quick);
+  const [filters, setFilters] = useState<ValueFilter[]>([]);
+  const [sort, setSort] = useState<Sort | null>(null);
+  const [rects, setRects] = useState<Rect[]>([]);
+  const [anchor, setAnchor] = useState<Cell | null>(null);
+  const [active, setActive] = useState<Cell | null>(null);
+  const [record, setRecord] = useState(false);
+  const [showValue, setShowValue] = useState(false);
+  const [menu, setMenu] = useState<Menu | null>(null);
+  const [jump, setJump] = useState<{ x: number; y: number; q: string } | null>(null);
+  const [hidden, setHidden] = useState<Set<number>>(() => new Set());
+  const [widths, setWidths] = useState<Record<number, number>>({});
+  const [askTable, setAskTable] = useState<string | null>(null);
+  const [count, setCount] = useState<{ busy: boolean; text: string; err: boolean } | null>(null);
+  const [exporting, setExporting] = useState(false);
+  const [note, setNote] = useState<{ text: string; err: boolean } | null>(null);
+  const dragging = useRef(false);
+  // edição inline
+  const [over, setOver] = useState<QueryResult | null>(null); // resultado relido depois de salvar
+  const r = over ?? base;
+  const [meta, setMeta] = useState<EditMeta | null>(null);
+  const [roHint, setRoHint] = useState<string | null>(null);
+  const [edits, setEdits] = useState<Edits>({});
+  const [deleted, setDeleted] = useState<Set<number>>(() => new Set());
+  const [added, setAdded] = useState<NewRow[]>([]);
+  const [editing, setEditing] = useState<{ cell: Cell; text: string } | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [script, setScript] = useState<string | null>(null);
+  // estado atual da célula em edição (o blur pode chegar depois do Enter/Escape)
+  const editRef = useRef(editing);
+  editRef.current = editing;
+  // linha nova a selecionar quando aparecer na grade
+  const focusNew = useRef<number | null>(null);
+
+  const server = !!onServerSort;
+  const ncols = r.columns.length;
+  const colKey = r.columns.map((c) => c.name).join("\u0001");
+
+  // outras colunas: zera ordenação, filtros e colunas ocultas; o mesmo resultado ampliado (buscar mais) mantém
+  useEffect(() => { setSort(null); setFilters([]); setQuick(""); setHidden(new Set()); setWidths({}); }, [colKey]);
+  useEffect(() => { setCount(null); setNote(null); }, [sql, colKey]);
+  useEffect(() => { setOver(null); }, [base]);
+  // resultado novo: mudanças pendentes não valem mais
+  useEffect(() => { setEdits({}); setDeleted(new Set()); setAdded([]); setEditing(null); }, [r]);
+
+  const table = useMemo(() => (sql && sourceTable(sql)) || null, [sql]);
+  const queryOk = !!(sql && connId && isQuerySql(sql));
+
+  // pode editar? tabela única com chave (lida pelo editor de entidade)
+  useEffect(() => {
+    let dead = false;
+    setMeta(null);
+    setRoHint(null);
+    if (!sql || !connId || !table || ncols === 0) return;
+    loadEditMeta(connId, sql, table, colKey.split("\u0001"))
+      .then((m) => { if (!dead) { if ("ro" in m) setRoHint(m.ro); else setMeta(m); } })
+      .catch(() => { if (!dead) setRoHint(t.geRoTable); });
+    return () => { dead = true; };
+  }, [connId, sql, table, colKey, ncols]);
+
+  useEffect(() => {
+    const el = wrap.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => setHeight(el.clientHeight));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [record, ncols]);
+
+  useEffect(() => {
+    if (!menu && !jump) return;
+    const close = () => { setMenu(null); setJump(null); };
+    window.addEventListener("mousedown", close);
+    window.addEventListener("blur", close);
+    return () => { window.removeEventListener("mousedown", close); window.removeEventListener("blur", close); };
+  }, [menu, jump]);
+
+  useEffect(() => {
+    const up = () => { dragging.current = false; };
+    window.addEventListener("mouseup", up);
+    return () => window.removeEventListener("mouseup", up);
+  }, []);
+
+  // na aba de dados a ordem vem do ORDER BY (servidor)
+  const view = useMemo(() => buildView(r.rows, deferredQuick, filters, server ? null : sort), [r.rows, deferredQuick, filters, sort, server]);
+  const filtered = view.length !== r.rows.length;
+
+  // linhas originais da visão com as novas intercaladas
+  const layout = useMemo(() => {
+    const out: Slot[] = [];
+    const inView = new Set(view);
+    const byAfter = new Map<number, number[]>();
+    const head: number[] = [], tail: number[] = [];
+    added.forEach((a, i) => {
+      if (a.after === -1) head.push(i);
+      else if (a.after == null || !inView.has(a.after)) tail.push(i);
+      else byAfter.set(a.after, [...(byAfter.get(a.after) ?? []), i]);
+    });
+    const push = (i: number) => out.push({ nr: added[i], ni: i });
+    head.forEach(push);
+    for (const ri of view) { out.push({ ri }); byAfter.get(ri)?.forEach(push); }
+    tail.forEach(push);
+    return out;
+  }, [view, added]);
+  const nRows = layout.length;
+  const visCols = useMemo(() => r.columns.map((_, i) => i).filter((i) => !hidden.has(i)), [r.columns, hidden]);
+
+  // índices da seleção são da visão: visão nova, seleção nova
+  useEffect(() => { setRects([]); setAnchor(null); setActive(null); setMenu(null); setEditing(null); }, [view]);
+
+  const flash = (text: string, err = false) => setNote({ text, err });
+
+  /** valor exibido: o editado, senão o original */
+  const valueAt = (vr: number, c: number): CellValue | undefined => {
+    const s = layout[vr];
+    if (!s) return undefined;
+    if ("ri" in s) return edits[s.ri]?.[c] ?? r.rows[s.ri][c];
+    return s.nr.vals[c];
+  };
+  /** valor original do banco (linha nova: null) */
+  const origAt = (vr: number, c: number): Value | null => {
+    const s = layout[vr];
+    return s && "ri" in s ? r.rows[s.ri][c] : null;
+  };
+  const shownAt = (vr: number, c: number): Value => { const v = valueAt(vr, c); return v ? shown(v, dialect) : NULLV; };
+  const rowAt = (vr: number): Value[] => r.columns.map((_, c) => shownAt(vr, c));
+
+  const pending = Object.keys(edits).filter((k) => !deleted.has(Number(k))).length + deleted.size + added.length;
+
+  /** colunas visíveis tocadas pela seleção (ou a ativa) */
+  const selCols = (): number[] => {
+    const cols = rects.length ? selectionAxes(rects).cols : active ? [active.c] : [];
+    return cols.filter((c) => c < ncols && !hidden.has(c));
+  };
+  /** linhas tocadas pela seleção (ou a ativa) */
+  const selRows = (): number[] => {
+    const rows = rects.length ? selectionAxes(rects).rows : active ? [active.r] : [];
+    return rows.filter((vr) => vr < nRows);
+  };
+  /** células selecionadas (colunas visíveis) ou a ativa */
+  const targetCells = (): Cell[] => {
+    const out: Cell[] = [];
+    if (rects.length) {
+      const seen = new Set<string>();
+      for (const x of rects) {
+        for (let vr = x.r0; vr <= Math.min(x.r1, nRows - 1); vr++) {
+          for (let c = x.c0; c <= x.c1; c++) {
+            if (hidden.has(c) || seen.has(`${vr},${c}`)) continue;
+            seen.add(`${vr},${c}`);
+            out.push({ r: vr, c });
+          }
+        }
+      }
+    } else if (active && active.r < nRows) out.push(active);
+    return out;
+  };
+
+  const selected = (): { names: string[]; rows: Value[][] } | null => {
+    if (rects.length === 0) return null;
+    const cols = selCols();
+    return { names: cols.map((c) => r.columns[c].name), rows: selRows().map((vr) => cols.map((c) => shownAt(vr, c))) };
+  };
+
+  const copy = async (fmt: CopyFormat, header = false, tableName?: string) => {
+    const s = selected();
+    if (!s) return;
+    if (fmt === "sql" && !tableName) {
+      if (table) tableName = table;
+      else { setAskTable("tabela"); return; }
+    }
+    try {
+      await writeClipboard(formatRows(fmt, s.names, s.rows, { dialect, table: tableName, header }));
+      flash(`${t.gridCopied}: ${s.rows.length} ${t.rows}`);
+    } catch {
+      flash(t.gridCopyFail, true);
+    }
+  };
+
+  const copyText = async (text: string) => {
+    if (!text) return;
+    try { await writeClipboard(text); flash(t.gridCopied); } catch { flash(t.gridCopyFail, true); }
+  };
+  const copyColNames = () => copyText(selCols().map((c) => r.columns[c].name).join(", "));
+  const copyRowNums = () => copyText(selRows().flatMap((vr) => { const s = layout[vr]; return "ri" in s ? [String(s.ri + 1)] : []; }).join("\n"));
+
+  const selectAll = () => {
+    if (nRows === 0 || ncols === 0) return;
+    setRects([{ r0: 0, c0: 0, r1: nRows - 1, c1: ncols - 1 }]);
+    if (!active) { setActive({ r: 0, c: visCols[0] ?? 0 }); setAnchor({ r: 0, c: visCols[0] ?? 0 }); }
+  };
+
+  const pick = (cell: Cell, e: { shiftKey: boolean; ctrlKey: boolean; metaKey: boolean }, wholeRow = false) => {
+    const rect = (a: Cell, b: Cell) => (wholeRow ? { ...norm(a, b), c0: 0, c1: ncols - 1 } : norm(a, b));
+    if (e.shiftKey && anchor) {
+      setRects((rs) => [...rs.slice(0, -1), rect(anchor, cell)]);
+    } else if (e.ctrlKey || e.metaKey) {
+      setRects((rs) => [...rs, rect(cell, cell)]);
+      setAnchor(cell);
+    } else {
+      setRects([rect(cell, cell)]);
+      setAnchor(cell);
+    }
+    setActive(cell);
+  };
+
+  /** clique no cabeçalho: coluna inteira (Ctrl soma, Shift intervalo) */
+  const pickCol = (c: number, e: { shiftKey: boolean; ctrlKey: boolean; metaKey: boolean }) => {
+    if (nRows === 0) return;
+    const rect = (a: number, b: number): Rect => ({ r0: 0, r1: nRows - 1, c0: Math.min(a, b), c1: Math.max(a, b) });
+    if (e.shiftKey && anchor) setRects((rs) => [...rs.slice(0, -1), rect(anchor.c, c)]);
+    else if (e.ctrlKey || e.metaKey) { setRects((rs) => [...rs, rect(c, c)]); setAnchor({ r: 0, c }); }
+    else { setRects([rect(c, c)]); setAnchor({ r: 0, c }); }
+    setActive({ r: active ? Math.min(active.r, nRows - 1) : 0, c });
+  };
+  const colSelected = (c: number) => nRows > 0 && rects.some((x) => x.r0 === 0 && x.r1 >= nRows - 1 && c >= x.c0 && c <= x.c1);
+
+  const cellOf = (el: EventTarget): Cell | null => {
+    const td = (el as HTMLElement).closest?.("td[data-c]") as HTMLElement | null;
+    const tr = td?.parentElement as HTMLElement | null;
+    if (!td || !tr?.dataset.r) return null;
+    return { r: Number(tr.dataset.r), c: Number(td.dataset.c) };
+  };
+
+  // ---- edição ----
+
+  const isDeleted = (vr: number) => { const s = layout[vr]; return !!s && "ri" in s && deleted.has(s.ri); };
+  const editableCol = (c: number) => !!meta?.colNames[c];
+
+  /** `typed`: tecla digitada sobre a célula substitui o conteúdo (como no DBeaver) */
+  const startEdit = (cell: Cell, typed?: string) => {
+    if (!meta) { if (roHint) flash(roHint); return; }
+    if (cell.r >= nRows || isDeleted(cell.r) || !editableCol(cell.c)) return;
+    const v = valueAt(cell.r, cell.c);
+    if (v?.t === "bytes") { flash(t.geBinNoEdit); return; }
+    setEditing({ cell, text: typed ?? (v && v.t !== "default" && v.t !== "expr" ? plain(v) ?? "" : "") });
+  };
+
+  /** grava vários valores de uma vez; undefined = volta ao original (linha nova: padrão) */
+  const setMany = (list: { cell: Cell; v: CellValue | undefined }[]) => {
+    if (!meta) return;
+    const orig: [number, number, CellValue | undefined][] = [];
+    const news = new Map<number, [number, CellValue | undefined][]>();
+    for (const { cell, v } of list) {
+      if (!editableCol(cell.c) || isDeleted(cell.r)) continue;
+      const s = layout[cell.r];
+      if (!s) continue;
+      if ("ri" in s) orig.push([s.ri, cell.c, v]);
+      else news.set(s.nr.id, [...(news.get(s.nr.id) ?? []), [cell.c, v]]);
+    }
+    if (orig.length) {
+      setEdits((es) => {
+        const next = { ...es };
+        for (const [ri, c, v] of orig) {
+          const row = { ...(next[ri] ?? {}) };
+          if (v === undefined || sameTyped(r.rows[ri][c], v)) delete row[c];
+          else row[c] = v;
+          if (Object.keys(row).length) next[ri] = row;
+          else delete next[ri];
+        }
+        return next;
+      });
+    }
+    if (news.size) {
+      setAdded((as) => as.map((a) => {
+        const ch = news.get(a.id);
+        if (!ch) return a;
+        const vals = [...a.vals];
+        for (const [c, v] of ch) vals[c] = v;
+        return { ...a, vals };
+      }));
+    }
+  };
+
+  const commitEdit = (move?: [number, number]) => {
+    const ed = editRef.current;
+    if (!ed) return;
+    editRef.current = null;
+    const { cell, text } = ed;
+    setMany([{ cell, v: parseInput(text, r.columns[cell.c].type_name, origAt(cell.r, cell.c)) }]);
+    setEditing(null);
+    if (move) {
+      const next = { r: Math.min(nRows - 1, Math.max(0, cell.r + move[0])), c: stepCol(cell.c, move[1]) };
+      pick(next, PLAIN);
+      scrollTo(next.r, next.c);
+    }
+    requestAnimationFrame(() => wrap.current?.focus());
+  };
+
+  /** próxima coluna visível na direção d */
+  const stepCol = (c: number, d: number) => {
+    if (d === 0 || visCols.length === 0) return c;
+    let p = visCols.indexOf(c);
+    if (p < 0) p = Math.max(0, visCols.findIndex((x) => x > c) - (d > 0 ? 1 : 0));
+    return visCols[Math.min(visCols.length - 1, Math.max(0, p + d))];
+  };
+
+  const isNewRow = (vr: number) => { const s = layout[vr]; return !!s && "nr" in s; };
+  const nullable = (c: number) => meta?.cols[c]?.nullable !== false;
+
+  const setNullSelected = () => setMany(targetCells().filter((c) => nullable(c.c)).map((cell) => ({ cell, v: NULLV })));
+  // linha nova: padrão = fora do INSERT; linha existente: SET col = DEFAULT
+  const setDefaultSelected = () => setMany(targetCells().map((cell) => ({ cell, v: isNewRow(cell.r) ? undefined : { t: "default" } })));
+  const setNowSelected = () => setMany(targetCells().flatMap((cell) => {
+    const e = temporalExpr(r.columns[cell.c].type_name);
+    return e ? [{ cell, v: { t: "expr", v: e } as CellValue }] : [];
+  }));
+  const isUuidCol = (c: number) => isUuidType(r.columns[c].type_name, meta?.cols[c]?.data_type);
+  const setUuidSelected = () => setMany(targetCells().filter((c) => isUuidCol(c.c)).map((cell) => ({ cell, v: { t: "text", v: newUuid() } })));
+  const copyFromRow = (d: number) => {
+    const list = targetCells().flatMap((cell) => {
+      const src = cell.r + d;
+      if (src < 0 || src >= nRows) return [];
+      const v = valueAt(src, cell.c);
+      return v === undefined && !isNewRow(cell.r) ? [] : [{ cell, v }];
+    });
+    setMany(list);
+  };
+  const undoCells = () => setMany(targetCells().map((cell) => ({ cell, v: undefined })));
+  const cellDirty = (cell: Cell) => {
+    const s = layout[cell.r];
+    if (!s) return false;
+    return "ri" in s ? !!edits[s.ri] && cell.c in edits[s.ri] : s.nr.vals[cell.c] !== undefined;
+  };
+
+  /** Ctrl+V: TSV da área de transferência nas células; um valor só preenche toda a seleção */
+  const paste = async () => {
+    if (!meta) { flash(roHint ?? t.geRoTable); return; }
+    let text: string;
+    try { text = await readClipboard(); } catch { flash(t.gmPasteFail, true); return; }
+    const data = parseTsv(text ?? "");
+    if (data.length === 0) { flash(t.gmPasteEmpty); return; }
+    const conv = (s: string, c: number, vr: number): CellValue =>
+      s === "" && nullable(c) ? NULLV : parseInput(s, r.columns[c].type_name, vr >= 0 ? origAt(vr, c) : null);
+    // binário só aceita NULL
+    const okCol = (c: number, vr: number) => editableCol(c) && (vr < 0 || origAt(vr, c)?.t !== "bytes");
+    const list: { cell: Cell; v: CellValue }[] = [];
+    const targets = targetCells();
+    let extraN = 0;
+    if (data.length === 1 && data[0].length === 1 && targets.length > 1) {
+      for (const cell of targets) if (okCol(cell.c, cell.r)) list.push({ cell, v: conv(data[0][0], cell.c, cell.r) });
+    } else {
+      const start = rects.length
+        ? { r: Math.min(...rects.map((x) => x.r0)), c: Math.min(...rects.map((x) => x.c0)) }
+        : active ?? { r: 0, c: visCols[0] ?? 0 };
+      let p0 = visCols.indexOf(start.c);
+      if (p0 < 0) p0 = Math.max(0, visCols.findIndex((c) => c > start.c));
+      const extra: (CellValue | undefined)[][] = [];
+      data.forEach((line, i) => {
+        const vr = start.r + i;
+        if (vr < nRows) {
+          line.forEach((s, j) => { const c = visCols[p0 + j]; if (c != null && okCol(c, vr)) list.push({ cell: { r: vr, c }, v: conv(s, c, vr) }); });
+        } else {
+          // passou do fim: vira linha nova
+          const vals: (CellValue | undefined)[] = r.columns.map(() => undefined);
+          line.forEach((s, j) => { const c = visCols[p0 + j]; if (c != null && okCol(c, -1)) vals[c] = conv(s, c, -1); });
+          extra.push(vals);
+        }
+      });
+      if (extra.length) setAdded((as) => [...as, ...extra.map((vals) => ({ id: newId(), after: null, vals }))]);
+      extraN = extra.length;
+    }
+    setMany(list);
+    flash(`${list.length} ${t.gmPasted}${extraN ? `, +${extraN} ${t.rows}` : ""}`);
+  };
+
+  /** nova linha depois da ativa (before: antes dela) */
+  const addRow = (before = false) => {
+    if (!meta) return;
+    const s = active ? layout[active.r] : undefined;
+    let after: number | null = null;
+    let at: number | null = null; // posição no array de novas (null = fim)
+    if (s && "ri" in s) {
+      if (!before) after = s.ri;
+      else { const p = view.indexOf(s.ri); after = p > 0 ? view[p - 1] : -1; }
+    } else if (s) {
+      after = s.nr.after;
+      at = before ? s.ni : s.ni + 1;
+    }
+    const nr: NewRow = { id: newId(), after, vals: r.columns.map(() => undefined) };
+    focusNew.current = nr.id;
+    setAdded((as) => (at == null ? [...as, nr] : [...as.slice(0, at), nr, ...as.slice(at)]));
+  };
+
+  const duplicateRows = () => {
+    if (!meta) return;
+    const rows = selRows().map((vr) => {
+      const s = layout[vr];
+      return { after: "ri" in s ? s.ri : s.nr.after, vals: r.columns.map((_, c) => (editableCol(c) ? valueAt(vr, c) : undefined)) };
+    });
+    if (rows.length === 0) return;
+    const news = rows.map((x) => ({ id: newId(), ...x }));
+    focusNew.current = news[news.length - 1].id;
+    setAdded((as) => [...as, ...news]);
+  };
+
+  // linha nova apareceu: seleciona e rola até ela
+  useEffect(() => {
+    const id = focusNew.current;
+    if (id == null) return;
+    const vr = layout.findIndex((s) => "nr" in s && s.nr.id === id);
+    if (vr < 0) return;
+    focusNew.current = null;
+    pick({ r: vr, c: active?.c ?? visCols[0] ?? 0 }, PLAIN);
+    scrollTo(vr, active?.c ?? visCols[0]);
+    wrap.current?.focus();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [layout]);
+
+  const deleteRows = () => {
+    if (!meta) return;
+    const slots = selRows().map((vr) => layout[vr]);
+    const origs = slots.flatMap((s) => ("ri" in s ? [s.ri] : []));
+    const news = new Set(slots.flatMap((s) => ("nr" in s ? [s.nr.id] : [])));
+    if (origs.length) setDeleted((d) => { const n = new Set(d); origs.forEach((ri) => n.add(ri)); return n; });
+    if (news.size) { setAdded((as) => as.filter((a) => !news.has(a.id))); setRects([]); setActive(null); }
+  };
+
+  const undoRows = () => {
+    const slots = selRows().map((vr) => layout[vr]);
+    const origs = slots.flatMap((s) => ("ri" in s ? [s.ri] : []));
+    const news = new Set(slots.flatMap((s) => ("nr" in s ? [s.nr.id] : [])));
+    setDeleted((d) => { const n = new Set(d); origs.forEach((ri) => n.delete(ri)); return n; });
+    setEdits((es) => { const n = { ...es }; origs.forEach((ri) => delete n[ri]); return n; });
+    if (news.size) { setAdded((as) => as.filter((a) => !news.has(a.id))); setRects([]); setActive(null); }
+  };
+
+  const discard = () => { setEdits({}); setDeleted(new Set()); setAdded([]); setEditing(null); setNote(null); };
+
+  const changes = (m: EditMeta): RowChange[] => {
+    const key = (ri: number): [string, Value][] => m.keyIdx.map((c) => [m.colNames[c]!, r.rows[ri][c]]);
+    const out: RowChange[] = [];
+    for (const ri of deleted) out.push({ op: "delete", key: key(ri) });
+    for (const [k, row] of Object.entries(edits)) {
+      const ri = Number(k);
+      if (deleted.has(ri)) continue;
+      out.push({ op: "update", key: key(ri), set: Object.entries(row).map(([c, v]) => [m.colNames[Number(c)]!, v]) });
+    }
+    for (const a of added) {
+      out.push({ op: "insert", values: a.vals.flatMap((v, c) => (v && m.colNames[c] ? [[m.colNames[c]!, v] as [string, CellValue]] : [])) });
+    }
+    return out;
+  };
+
+  const statements = async (): Promise<EditStatement[] | null> => {
+    if (!meta) return null;
+    try {
+      return await editApi.script({ dialect: meta.conn.driver, table: meta.table, system_naming: meta.systemNaming, changes: changes(meta) });
+    } catch (e) {
+      flash(String(e), true);
+      return null;
+    }
+  };
+
+  const showScript = async () => {
+    const s = await statements();
+    if (s) setScript(scriptText(s));
+  };
+
+  const saveChanges = async () => {
+    if (editRef.current) {
+      // grava a célula aberta primeiro; salva no próximo ciclo, já com ela
+      commitEdit();
+      setTimeout(() => saveRef.current(), 0);
+      return;
+    }
+    if (!meta || !connId || !sql || pending === 0 || saving) return;
+    const s = await statements();
+    if (!s) return;
+    if (!(await policyCheck(meta.conn, `${t.geProdAsk} (${pending})`))) return;
+    setSaving(true);
+    try {
+      const rep = await editApi.apply(connId, s);
+      discard();
+      flash(`${rep.applied} ${t.geSaved}`);
+      // relê a consulta para mostrar o que ficou no banco
+      try {
+        setOver(await api.execute(connId, sql, r.has_more ? Math.max(r.rows.length, 200) : null));
+      } catch (e) {
+        flash(String(e), true);
+      }
+    } catch (e) {
+      flash(String(e), true);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  // Ctrl+S com o foco no grid (ou na aba de dados) grava as mudanças; antes do Ctrl+S do editor de SQL
+  const saveRef = useRef(saveChanges);
+  saveRef.current = saveChanges;
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!match(e, "grid.save")) return;
+      const scope = box.current?.closest(".data-tab") ?? box.current;
+      if (!scope?.contains(document.activeElement) || (document.activeElement as HTMLElement)?.closest(".overlay")) return;
+      e.preventDefault();
+      e.stopPropagation();
+      saveRef.current();
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, []);
+
+  // ---- ordenação, filtro e colunas ----
+
+  /** recarregar no servidor perde as mudanças pendentes: pergunta antes */
+  const guarded = (fn: () => void) => {
+    if (pending === 0) { fn(); return; }
+    ask(t.gmPendingAsk, true).then((ok) => { if (ok) fn(); });
+  };
+
+  const sortOf = (c: number): SortDir | null => {
+    if (server) return serverSort && serverSort.name.toLowerCase() === r.columns[c].name.toLowerCase() ? serverSort.dir : null;
+    return sort?.col === c ? sort.dir : null;
+  };
+  const setSortDir = (c: number, dir: SortDir | null) => {
+    if (server) guarded(() => onServerSort!(r.columns[c].name, dir));
+    else setSort(dir ? { col: c, dir } : null);
+  };
+  const cycleSort = (c: number) => { const d = sortOf(c); setSortDir(c, d == null ? "asc" : d === "asc" ? "desc" : null); };
+  const anySort = server ? !!serverSort : !!sort;
+
+  const applyFilter = (c: number, op: FilterOp, v: Value) => {
+    if (server) guarded(() => onServerFilter?.(condition(dialect, r.columns[c], op, v)));
+    else setFilters((fs) => [...fs.filter((f) => f.col !== c), { col: c, op, value: v }]);
+  };
+  const clearAll = () => {
+    setQuick("");
+    if (server) guarded(() => onServerFilter?.(null));
+    else { setFilters([]); setSort(null); }
+  };
+  const anyFilter = server ? !!serverFiltered || !!quick : filters.length > 0 || !!quick || !!sort;
+
+  const hideCols = (cols: number[]) => {
+    setHidden((h) => {
+      const n = new Set(h);
+      cols.forEach((c) => n.add(c));
+      // pelo menos uma coluna fica à vista
+      if (n.size >= ncols) return h;
+      return n;
+    });
+  };
+  const hideEmpty = () => {
+    const empty = r.columns.map((_, c) => c).filter((c) => !hidden.has(c) && nRows > 0
+      && view.every((ri) => r.rows[ri][c].t === "null") && added.every((a) => a.vals[c] === undefined));
+    if (empty.length === 0) { flash(t.gmNoEmpty); return; }
+    hideCols(empty);
+  };
+
+  /** largura pelo maior texto da coluna (até 5000 linhas) */
+  const fitCols = (cols: number[]) => {
+    const tbl = wrap.current?.querySelector("table");
+    if (!tbl) return;
+    const cs = getComputedStyle(tbl);
+    const ctx = (canvas ??= document.createElement("canvas")).getContext("2d");
+    if (!ctx) return;
+    ctx.font = `${cs.fontSize} ${cs.fontFamily}`;
+    const lim = Math.min(nRows, 5000);
+    setWidths((w) => {
+      const next = { ...w };
+      for (const c of cols) {
+        let max = ctx.measureText(r.columns[c].name).width + 22; // + botão de ordenar
+        let longest = "";
+        for (let vr = 0; vr < lim; vr++) {
+          const v = valueAt(vr, c);
+          const s = v === undefined ? t.geDefault : v.t === "default" ? t.geDefault : v.t === "expr" ? exprSql(dialect, v.v) : cellText(v);
+          if (s.length > longest.length) longest = s;
+        }
+        max = Math.max(max, ctx.measureText(longest).width);
+        next[c] = Math.min(1200, Math.ceil(max + 18));
+      }
+      return next;
+    });
+  };
+
+  const goToColumn = (c: number) => {
+    setJump(null);
+    setHidden((h) => { if (!h.has(c)) return h; const n = new Set(h); n.delete(c); return n; });
+    pickCol(c, PLAIN);
+    requestAnimationFrame(() => {
+      const el = wrap.current;
+      const th = el?.querySelector(`th[data-c="${c}"]`) as HTMLElement | null;
+      const rn = el?.querySelector("th.rownum") as HTMLElement | null;
+      if (!el || !th) return;
+      const left = th.offsetLeft - (rn?.offsetWidth ?? 0);
+      if (left < el.scrollLeft || th.offsetLeft + th.offsetWidth > el.scrollLeft + el.clientWidth) el.scrollLeft = Math.max(0, left - 20);
+      el.focus();
+    });
+  };
+
+  // ---- mouse e teclado ----
+
+  const onBodyDown = (e: React.MouseEvent) => {
+    if ((e.target as HTMLElement).tagName === "INPUT") return;
+    if (editing) commitEdit();
+    const rowTd = (e.target as HTMLElement).closest?.("td.rownum") as HTMLElement | null;
+    if (rowTd) {
+      const vr = Number((rowTd.parentElement as HTMLElement).dataset.r);
+      if (e.button === 0) { wrap.current?.focus(); pick({ r: vr, c: visCols[0] ?? 0 }, e, true); }
+      return;
+    }
+    const cell = cellOf(e.target);
+    if (!cell) return;
+    if (e.button === 2) {
+      if (!inRects(rects, cell.r, cell.c)) pick(cell, PLAIN);
+      else setActive(cell);
+      return;
+    }
+    if (e.button !== 0) return;
+    e.preventDefault();
+    wrap.current?.focus();
+    pick(cell, e);
+    dragging.current = !e.shiftKey;
+  };
+
+  // arrastar com o botão apertado estende a seleção
+  const onBodyOver = (e: React.MouseEvent) => {
+    if (!dragging.current || !anchor) return;
+    const cell = cellOf(e.target);
+    if (!cell) return;
+    setRects((rs) => [...rs.slice(0, -1), norm(anchor, cell)]);
+    setActive(cell);
+  };
+
+  const onDouble = (e: React.MouseEvent) => {
+    const cell = cellOf(e.target);
+    if (cell && (e.target as HTMLElement).tagName !== "INPUT") startEdit(cell);
+  };
+
+  const onContext = (e: React.MouseEvent) => {
+    const cell = cellOf(e.target);
+    if (!cell) return;
+    e.preventDefault();
+    setJump(null);
+    setMenu({ kind: "cell", x: e.clientX, y: e.clientY, cell });
+  };
+
+  const headCol = (e: React.MouseEvent) => {
+    const th = (e.target as HTMLElement).closest?.("th[data-c]") as HTMLElement | null;
+    return th ? Number(th.dataset.c) : null;
+  };
+  const onHeadDown = (e: React.MouseEvent) => {
+    const c = headCol(e);
+    if (c == null) return;
+    if (editing) commitEdit();
+    e.preventDefault();
+    wrap.current?.focus();
+    if (e.button === 0) pickCol(c, e);
+    else if (e.button === 2 && !colSelected(c)) pickCol(c, PLAIN);
+  };
+  const onHeadContext = (e: React.MouseEvent) => {
+    const c = headCol(e);
+    e.preventDefault();
+    if (c == null) return;
+    setJump(null);
+    setMenu({ kind: "head", x: e.clientX, y: e.clientY, col: c });
+  };
+
+  /** rola o mínimo para a célula (linha e coluna) ficar inteira à vista */
+  const scrollTo = (vr: number, col?: number) => {
+    const el = wrap.current;
+    if (!el) return;
+    const thead = el.querySelector("thead") as HTMLElement | null;
+    const head = thead?.offsetHeight ?? ROW_H; // cabeçalho fixo cobre o topo
+    const y = vr * ROW_H;
+    if (y < el.scrollTop) el.scrollTop = y;
+    else if (y + ROW_H > el.scrollTop + el.clientHeight - head) el.scrollTop = y + ROW_H - el.clientHeight + head;
+    if (col == null) return;
+    const th = el.querySelector(`th[data-c="${col}"]`) as HTMLElement | null;
+    if (!th) return;
+    const rn = el.querySelector("th.rownum") as HTMLElement | null;
+    // nº da linha só cobre a esquerda se for fixo
+    const fixed = rn && getComputedStyle(rn).position === "sticky" ? rn.offsetWidth : 0;
+    // posição dentro do conteúdo rolável (offsetLeft depende do offsetParent)
+    const wr = el.getBoundingClientRect(), tr = th.getBoundingClientRect();
+    const left = tr.left - wr.left - el.clientLeft + el.scrollLeft, right = left + tr.width;
+    // coluna maior que a área: mostra o começo dela
+    if (left - fixed < el.scrollLeft || right - left > el.clientWidth - fixed) el.scrollLeft = Math.max(0, left - fixed);
+    else if (right > el.scrollLeft + el.clientWidth) el.scrollLeft = right - el.clientWidth;
+  };
+
+  const refresh = () => { if (onRefresh && !busy) guarded(onRefresh); };
+
+  const onKey = (e: React.KeyboardEvent) => {
+    const tag = (e.target as HTMLElement).tagName;
+    if (tag === "TEXTAREA" || tag === "INPUT") return;
+    const ctrl = e.ctrlKey || e.metaKey;
+    const id = matchArea(e, "grid");
+    // ação do grid: não sobe para a aba/editor
+    const run = (f: () => void) => { e.preventDefault(); e.stopPropagation(); f(); };
+    if (id === "grid.selectAll") return run(selectAll);
+    if (id === "grid.copy") return run(() => copy("tsv"));
+    if (id === "grid.copyHeader") return run(() => copy("tsv", true));
+    if (id === "grid.paste" && !record) return run(paste);
+    if (id === "grid.record") return run(() => setRecord((x) => !x));
+    if (id === "grid.refresh" && onRefresh) return run(refresh);
+    if (e.key === "Escape") {
+      if (menu) { setMenu(null); return; }
+      // célula alterada selecionada: Esc desfaz a mudança dela (só dela)
+      const dirty = record ? [] : targetCells().filter(cellDirty);
+      if (dirty.length) run(() => setMany(dirty.map((cell) => ({ cell, v: undefined }))));
+      return;
+    }
+    if (record) return;
+    if (meta) {
+      if (id === "grid.edit" && active) return run(() => startEdit(active));
+      if (!ctrl && !e.altKey && !e.shiftKey && e.key === "Enter" && active) return run(() => startEdit(active));
+      if (id === "grid.setNull") return run(setNullSelected);
+      if (id === "grid.deleteRow") return run(deleteRows);
+      if (id === "grid.addRow") return run(addRow);
+      // tecla imprimível começa a editar trocando o conteúdo
+      if (active && !id && !ctrl && !e.altKey && e.key.length === 1 && !e.nativeEvent.isComposing) return run(() => startEdit(active, e.key));
+    }
+    const page = Math.max(1, Math.floor(height / ROW_H) - 1);
+    const moves: Record<string, [number, number]> = {
+      ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1], PageUp: [-page, 0], PageDown: [page, 0],
+    };
+    const m = moves[e.key];
+    if (!m || nRows === 0) return;
+    e.preventDefault();
+    const cur = active ?? { r: 0, c: visCols[0] ?? 0 };
+    const next = { r: Math.min(nRows - 1, Math.max(0, cur.r + m[0])), c: stepCol(cur.c, m[1]) };
+    if (e.shiftKey && anchor) { setRects((rs) => [...rs.slice(0, -1), norm(anchor, next)]); setActive(next); }
+    else pick(next, PLAIN);
+    scrollTo(next.r, next.c);
+  };
+
+  const onEditKey = (e: React.KeyboardEvent) => {
+    e.stopPropagation();
+    if (e.key === "Enter") { e.preventDefault(); commitEdit([1, 0]); }
+    else if (e.key === "Tab") { e.preventDefault(); commitEdit([0, e.shiftKey ? -1 : 1]); }
+    else if (e.key === "Escape") { e.preventDefault(); editRef.current = null; setEditing(null); requestAnimationFrame(() => wrap.current?.focus()); }
+  };
+
+  // COUNT(*) sobre a instrução original, na mesma conexão
+  const doCount = async () => {
+    if (!queryOk || !sql || !connId) return;
+    setCount({ busy: true, text: t.gridCounting, err: false });
+    try {
+      const res = await api.execute(connId, countSql(sql), null);
+      const v = res.rows[0]?.[0];
+      setCount({ busy: false, text: `${t.gridTotal}: ${v ? cellText(v) : "?"} ${t.rows}`, err: !v });
+    } catch (e) {
+      setCount({ busy: false, text: String(e), err: true });
+    }
+  };
+
+  if (ncols === 0) {
+    return <p className="pad">{r.affected ?? 0} {t.affected} ({r.elapsed_ms} ms)</p>;
+  }
+
+  const first = Math.max(0, Math.floor(top / ROW_H) - OVERSCAN);
+  const last = Math.min(nRows, Math.ceil((top + height) / ROW_H) + OVERSCAN);
+  const activeValue = active && active.r < nRows ? shownAt(active.r, active.c) : null;
+  const recordPos = Math.min(active?.r ?? 0, Math.max(0, nRows - 1));
+  const CHECK = "\uf00c";
+
+  // ---- menus ----
+
+  const sortItems = (c: number): MenuEntry[] => {
+    const d = sortOf(c);
+    return [
+      { label: t.gmAsc, icon: d === "asc" ? CHECK : "\uf0de", onClick: () => setSortDir(c, "asc") },
+      { label: t.gmDesc, icon: d === "desc" ? CHECK : "\uf0dd", onClick: () => setSortDir(c, "desc") },
+      { label: t.gmNoSort, icon: "\uf0dc", disabled: !anySort, onClick: () => (server ? guarded(() => onServerSort!(r.columns[c].name, null)) : setSort(null)) },
+    ];
+  };
+
+  const filterItems = (c: number, v: Value | null): MenuEntry[] => {
+    const col = r.columns[c];
+    const f = (op: FilterOp, val: Value = v ?? NULLV): MenuEntry => ({ label: `${col.name} ${filterLabel(op, val)}`, onClick: () => applyFilter(c, op, val) });
+    const cmp = v && v.t !== "null" && v.t !== "bytes";
+    return [
+      cmp && f("eq"), cmp && f("ne"), cmp && f("gt"), cmp && f("lt"),
+      cmp && likeable(col.type_name, v!) && f("like"),
+      cmp && "sep",
+      f("null", NULLV), f("notnull", NULLV),
+      "sep",
+      { label: t.gmClearAll, icon: "\uf00d", disabled: !anyFilter, onClick: clearAll },
+    ];
+  };
+
+  const columnItems = (cols: number[]): MenuEntry[] => [
+    { label: t.gmHideCols, icon: "\uf070", disabled: cols.length === 0 || cols.length >= visCols.length, onClick: () => hideCols(cols) },
+    { label: t.gmShowAll, icon: "\uf06e", disabled: hidden.size === 0, onClick: () => setHidden(new Set()) },
+    { label: t.gmHideEmpty, onClick: hideEmpty },
+    "sep",
+    { label: t.gmFit, icon: "\uf07e", disabled: cols.length === 0, onClick: () => fitCols(cols) },
+    { label: t.gmGoCol, icon: "\uf002", onClick: () => setJump({ x: menu?.x ?? 100, y: menu?.y ?? 100, q: "" }) },
+  ];
+
+  const viewItems: MenuEntry[] = [
+    { label: t.gridRecord, icon: record ? CHECK : "\uf03a", keys: keyHint("grid.record"), onClick: () => setRecord((x) => !x) },
+    { label: t.gridValuePanel, icon: showValue ? CHECK : "\uf0db", onClick: () => setShowValue((x) => !x) },
+  ];
+
+  const cellMenu = (cell: Cell): MenuEntry[] => {
+    const targets = meta ? targetCells() : [];
+    const editT = targets.filter((x) => editableCol(x.c) && !isDeleted(x.r));
+    const tcols = [...new Set(editT.map((x) => x.c))];
+    const sqliteOld = meta?.conn.driver === "sqlite" && editT.some((x) => !isNewRow(x.r));
+    const activeOk = editableCol(cell.c) && !isDeleted(cell.r) && valueAt(cell.r, cell.c)?.t !== "bytes";
+    const anyNullable = tcols.some(nullable);
+    const rowSel = selRows();
+    const rowsDirty = rowSel.some((vr) => { const s = layout[vr]; return "nr" in s || deleted.has(s.ri) || !!edits[s.ri]; });
+    const cols = selCols();
+    const ri = layout[cell.r] && "ri" in layout[cell.r] ? (layout[cell.r] as { ri: number }).ri : -1;
+    const filterVal = ri >= 0 ? r.rows[ri][cell.c] : shownAt(cell.r, cell.c);
+    return [
+      // Editar
+      meta && { label: t.geEditCell, icon: "\uf044", keys: keyHint("grid.edit"), disabled: !activeOk, onClick: () => startEdit(cell) },
+      meta && { label: t.geSetNull, keys: keyHint("grid.setNull"), icon: "\u2205", disabled: editT.length === 0 || !anyNullable, title: anyNullable ? undefined : t.gmNotNull, onClick: setNullSelected },
+      meta && !sqliteOld && { label: t.gmSetDefault, icon: "\uf0e2", disabled: editT.length === 0, onClick: setDefaultSelected },
+      meta && tcols.some((c) => temporalExpr(r.columns[c].type_name)) && { label: t.gmNow, icon: "\uf017", onClick: setNowSelected },
+      meta && tcols.some(isUuidCol) && { label: t.gmUuid, icon: "\uf084", onClick: setUuidSelected },
+      meta && { label: t.gmFromAbove, icon: "\uf062", disabled: !editT.some((x) => x.r > 0), onClick: () => copyFromRow(-1) },
+      meta && { label: t.gmFromBelow, icon: "\uf063", disabled: !editT.some((x) => x.r < nRows - 1), onClick: () => copyFromRow(1) },
+      meta && editT.some(cellDirty) && { label: t.gmUndoCell, icon: "\uf0e2", onClick: undoCells },
+      meta && { label: t.gmRow, icon: "\uf0ce", sub: [
+        { label: t.geAddRow, icon: "\uf067", keys: keyHint("grid.addRow"), onClick: () => addRow() },
+        { label: t.gmAddBefore, icon: "\uf067", onClick: () => addRow(true) },
+        { label: t.geDupRow, icon: "\uf0c5", disabled: rowSel.length === 0, onClick: duplicateRows },
+        rowsDirty && { label: t.geUndoRow, icon: "\uf0e2", onClick: undoRows },
+      ] },
+      "sep",
+      // Copiar
+      { label: t.gridCopy, icon: "\uf0c5", keys: keyHint("grid.copy"), onClick: () => copy("tsv") },
+      { label: t.gridCopyHeader, keys: keyHint("grid.copyHeader"), onClick: () => copy("tsv", true) },
+      { label: t.gridCopyAs, sub: COPY_AS.map((x) => ({ label: x.label, onClick: () => copy(x.f) })) },
+      { label: t.gmCopyCols, onClick: copyColNames },
+      { label: t.gmCopyRowNums, onClick: copyRowNums },
+      meta && { label: t.gmPaste, icon: "\uf0ea", keys: keyHint("grid.paste"), onClick: paste },
+      "sep",
+      { label: t.gmFilter, icon: "\uf0b0", sub: filterItems(cell.c, filterVal) },
+      { label: t.gmSort, icon: "\uf0dc", sub: sortItems(cell.c) },
+      { label: t.gmCols, icon: "\uf0db", sub: columnItems(cols) },
+      { label: t.gmView, icon: "\uf06e", sub: viewItems },
+      "sep",
+      { label: t.gridCount, icon: "\uf1ec", disabled: !queryOk || busy || !!count?.busy, onClick: doCount },
+      { label: `${t.gridExport}...`, icon: "\uf019", onClick: () => setExporting(true) },
+      { label: t.gridSelectAll, keys: keyHint("grid.selectAll"), onClick: selectAll },
+      meta && "sep",
+      meta && { label: t.gmDelRows, icon: "\uf1f8", keys: keyHint("grid.deleteRow"), danger: true, disabled: rowSel.length === 0, onClick: deleteRows },
+    ];
+  };
+
+  const headMenu = (c: number): MenuEntry[] => {
+    const cols = selCols().length ? selCols() : [c];
+    return [
+      { label: t.gmSelectCol, icon: "\uf0db", onClick: () => pickCol(c, PLAIN) },
+      "sep",
+      ...sortItems(c),
+      "sep",
+      { label: `${r.columns[c].name} IS NULL`, icon: "\uf0b0", onClick: () => applyFilter(c, "null", NULLV) },
+      { label: `${r.columns[c].name} IS NOT NULL`, icon: "\uf0b0", onClick: () => applyFilter(c, "notnull", NULLV) },
+      anyFilter && { label: t.gmClearAll, icon: "\uf00d", onClick: clearAll },
+      "sep",
+      { label: t.gmHideCols, icon: "\uf070", disabled: cols.length >= visCols.length, onClick: () => hideCols(cols) },
+      hidden.size > 0 && { label: t.gmShowAll, icon: "\uf06e", onClick: () => setHidden(new Set()) },
+      { label: t.gmFit, icon: "\uf07e", onClick: () => fitCols(cols) },
+      { label: t.gmGoCol, icon: "\uf002", onClick: () => setJump({ x: menu?.x ?? 100, y: menu?.y ?? 100, q: "" }) },
+      "sep",
+      { label: t.gmCopyName, icon: "\uf0c5", onClick: () => copyText(cols.map((x) => r.columns[x].name).join(", ")) },
+    ];
+  };
+
+  const wstyle = (c: number) => { const w = widths[c]; return w ? { width: w, minWidth: w, maxWidth: w } : undefined; };
+
+  const renderRow = (vr: number) => {
+    const s = layout[vr];
+    const isNew = "nr" in s;
+    const ri = isNew ? -1 : s.ri;
+    const del = !isNew && deleted.has(ri);
+    const rowEdits = isNew ? undefined : edits[ri];
+    const trCls = del ? "deleted" : isNew ? "added" : "";
+    return (
+      <tr key={isNew ? `n${s.nr.id}` : `o${ri}`} data-r={vr} style={{ height: ROW_H }} className={trCls}>
+        <td className="rownum">{isNew ? "+" : ri + 1}</td>
+        {visCols.map((j) => {
+          const v = valueAt(vr, j);
+          const special = v?.t === "default" || v?.t === "expr";
+          let cls: string = !v || special ? "def" : v.t;
+          if (rects.length && inRects(rects, vr, j)) cls += " sel";
+          if (active && active.r === vr && active.c === j) cls += " act";
+          if ((rowEdits && j in rowEdits) || (isNew && v !== undefined)) cls += " dirty";
+          if (editing && editing.cell.r === vr && editing.cell.c === j) {
+            return (
+              <td key={j} data-c={j} className="editing" style={wstyle(j)}>
+                <input className="cell-edit" autoFocus spellCheck={false} value={editing.text}
+                  onFocus={(e) => { const n = e.currentTarget.value.length; e.currentTarget.setSelectionRange(n, n); }}
+                  onChange={(e) => setEditing({ ...editing, text: e.target.value })}
+                  onKeyDown={onEditKey} onBlur={() => commitEdit()} />
+              </td>
+            );
+          }
+          const text = !v || v.t === "default" ? t.geDefault : v.t === "expr" ? exprSql(dialect, v.v) : cellText(v);
+          return (
+            <td key={j} data-c={j} className={cls} style={wstyle(j)}
+              title={v?.t === "text" && v.v.length > 60 ? v.v.slice(0, 2000) : undefined}>{text}</td>
+          );
+        })}
+      </tr>
+    );
+  };
+
+  const jumpList = jump ? r.columns.map((c, i) => ({ c, i })).filter((x) => x.c.name.toLowerCase().includes(jump.q.trim().toLowerCase())).slice(0, 14) : [];
+
+  return (
+    <div className="grid-box" ref={box}>
+      <div className="grid-tools">
+        <span className="glyph muted">{"\uf0b0"}</span>
+        <input className="grid-filter" placeholder={t.gridFilter} value={quick} spellCheck={false}
+          onChange={(e) => setQuick(e.target.value)} onKeyDown={(e) => { if (e.key === "Escape") setQuick(""); }} />
+        {filters.map((f) => (
+          <span key={f.col} className="chip">
+            {r.columns[f.col]?.name} {filterLabel(f.op, f.value)}
+            <button className="icon" title={t.gridClearFilters}
+              onClick={() => setFilters((fs) => fs.filter((x) => x.col !== f.col))}>{"\uf00d"}</button>
+          </span>
+        ))}
+        {hidden.size > 0 && (
+          <span className="chip">
+            {"\uf070"} {hidden.size} {t.gmHidden}
+            <button className="icon" title={t.gmShowAll} onClick={() => setHidden(new Set())}>{"\uf06e"}</button>
+          </span>
+        )}
+        {roHint && <span className="muted ro-hint">{"\uf023"} {roHint}</span>}
+        <span className="spacer" />
+        {meta && (
+          <button title={withKey(t.geAddRow, "grid.addRow")} onClick={() => addRow()}>{"\uf067"} {t.geAddRow}</button>
+        )}
+        <button className={record ? "on" : ""} title={t.gridRecord} onClick={() => setRecord((x) => !x)}>
+          {record ? "\uf0ce" : "\uf03a"} {t.gridRecord}
+        </button>
+        <button className={showValue ? "on" : ""} title={t.gridValuePanel} onClick={() => setShowValue((x) => !x)}>
+          {"\uf0db"} {t.gridValuePanel}
+        </button>
+        <button disabled={!queryOk || busy || !!count?.busy} title={queryOk ? t.gridCount : t.gridCountOnlyQuery} onClick={doCount}>
+          {"\uf1ec"} {t.gridCount}
+        </button>
+        <button onClick={() => setExporting(true)} title={t.gridExport}>{"\uf019"} {t.gridExport}</button>
+      </div>
+      <div className="grid-body" onKeyDown={onKey}>
+        {record ? (
+          <RecordView columns={r.columns} row={nRows ? rowAt(recordPos) : null} pos={recordPos} total={nRows}
+            activeCol={active?.c ?? 0}
+            onMove={(d) => pick({ r: Math.min(nRows - 1, Math.max(0, recordPos + d)), c: active?.c ?? 0 }, PLAIN)}
+            onCol={(c) => pick({ r: recordPos, c }, PLAIN)} />
+        ) : (
+          <div className="grid-wrap" ref={wrap} tabIndex={0} onScroll={(e) => setTop(e.currentTarget.scrollTop)}>
+            <table className="grid">
+              <thead onMouseDown={onHeadDown} onContextMenu={onHeadContext}>
+                <tr>
+                  <th className="rownum" title={t.gridSelectAll} onClick={selectAll}>#</th>
+                  {visCols.map((i) => {
+                    const c = r.columns[i];
+                    const d = sortOf(i);
+                    return (
+                      <th key={i} data-c={i} title={`${c.type_name}\n${t.gmColHint}`} style={wstyle(i)}
+                        className={(colSelected(i) ? "sel" : "") + (d ? " sorted" : "")}>
+                        <span className="th-in">
+                          <span className="th-name">{c.name}</span>
+                          <span className={"sort-btn" + (d ? " on" : "")} title={t.gmSortBtn}
+                            onMouseDown={(e) => e.stopPropagation()}
+                            onClick={(e) => { e.stopPropagation(); cycleSort(i); }}>
+                            {d === "asc" ? "\uf0de" : d === "desc" ? "\uf0dd" : "\uf0dc"}
+                          </span>
+                        </span>
+                      </th>
+                    );
+                  })}
+                </tr>
+              </thead>
+              <tbody onMouseDown={onBodyDown} onMouseOver={onBodyOver} onContextMenu={onContext} onDoubleClick={onDouble}>
+                {first > 0 && <tr style={{ height: first * ROW_H }} />}
+                {Array.from({ length: Math.max(0, last - first) }, (_, i) => renderRow(first + i))}
+                {last < nRows && <tr style={{ height: (nRows - last) * ROW_H }} />}
+              </tbody>
+            </table>
+          </div>
+        )}
+        {showValue && (
+          <ValuePanel name={active ? r.columns[active.c].name : null} type={active ? r.columns[active.c].type_name : null}
+            value={activeValue} />
+        )}
+      </div>
+      {pending > 0 && (
+        <div className="edit-bar">
+          <span className="edit-count">{pending} {t.geChanges}</span>
+          <button disabled={saving} onClick={showScript}>{"\uf121"} {t.geScript}</button>
+          <span className="spacer" />
+          <button disabled={saving} onClick={discard}>{"\uf0e2"} {t.geDiscard}</button>
+          <button className="primary" disabled={saving} title={withKey(t.geSave, "grid.save")} onClick={saveChanges}>
+            {saving ? <><Spinner /> {t.geSaving}</> : <>{"\uf0c7"} {t.geSave}</>}
+          </button>
+        </div>
+      )}
+      <div className="grid-foot muted">
+        <span>
+          {filtered ? `${view.length} ${t.gridOf} ${r.rows.length}${r.has_more ? "+" : ""}` : `${r.rows.length}${r.has_more ? "+" : ""}`} {t.rows} - {r.elapsed_ms} ms
+        </span>
+        {r.has_more && (
+          <>
+            {/* buscar mais relê a consulta: com mudanças pendentes elas se perderiam */}
+            <button disabled={busy || pending > 0} onClick={onFetchMore}>{t.fetchMore}</button>
+            <button disabled={busy || pending > 0} onClick={onFetchAll}>{t.fetchAll}</button>
+          </>
+        )}
+        {count && <span className={count.err ? "err" : "count"}>{count.text}</span>}
+        {note && <span className={note.err ? "err" : ""}>{note.text}</span>}
+        <PageSize />
+      </div>
+      {menu && (
+        <CtxMenu x={menu.x} y={menu.y} onClose={() => setMenu(null)}
+          items={menu.kind === "cell" ? cellMenu(menu.cell) : headMenu(menu.col)} />
+      )}
+      {jump && (
+        <div className="gm-menu col-jump" style={{ left: Math.min(jump.x, window.innerWidth - 300), top: Math.min(jump.y, window.innerHeight - 380) }}
+          onMouseDown={(e) => e.stopPropagation()}>
+          <input autoFocus spellCheck={false} placeholder={t.gmGoColPh} value={jump.q}
+            onChange={(e) => setJump({ ...jump, q: e.target.value })}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") { e.preventDefault(); setJump(null); wrap.current?.focus(); }
+              else if (e.key === "Enter" && jumpList.length) { e.preventDefault(); goToColumn(jumpList[0].i); }
+            }} />
+          {jumpList.map((x) => (
+            <button key={x.i} onClick={() => goToColumn(x.i)}>
+              <span className="gm-ic">{hidden.has(x.i) ? "\uf070" : ""}</span>
+              <span className="gm-lb">{x.c.name}</span>
+              <span className="gm-keys">{x.c.type_name}</span>
+              <span className="gm-arrow" />
+            </button>
+          ))}
+        </div>
+      )}
+      {askTable != null && (
+        <div className="overlay" onMouseDown={() => setAskTable(null)}>
+          <form className="dialog narrow" onMouseDown={(e) => e.stopPropagation()}
+            onSubmit={(e) => { e.preventDefault(); const n = askTable.trim() || "tabela"; setAskTable(null); copy("sql", false, n); }}
+            onKeyDown={(e) => { if (e.key === "Escape") setAskTable(null); }}>
+            <label>{t.gridTable}
+              <input autoFocus value={askTable} spellCheck={false} onChange={(e) => setAskTable(e.target.value)}
+                onFocus={(e) => e.currentTarget.select()} />
+            </label>
+            <div className="buttons">
+              <button type="button" onClick={() => setAskTable(null)}>{t.cancel}</button>
+              <button type="submit" className="primary">{t.gridCopy}</button>
+            </div>
+          </form>
+        </div>
+      )}
+      {script != null && (
+        <div className="overlay" onMouseDown={() => setScript(null)}>
+          <div className="dialog edit-script" onMouseDown={(e) => e.stopPropagation()}
+            onKeyDown={(e) => { if (e.key === "Escape") setScript(null); }}>
+            <h3>{t.geScriptTitle}</h3>
+            <textarea readOnly spellCheck={false} value={script} />
+            <div className="buttons">
+              <button onClick={async () => {
+                try { await writeClipboard(script); flash(t.gridCopied); } catch { flash(t.gridCopyFail, true); }
+                setScript(null);
+              }}>{"\uf0c5"} {t.gridCopy}</button>
+              <button className="primary" autoFocus onClick={() => setScript(null)}>{t.geClose}</button>
+            </div>
+          </div>
+        </div>
+      )}
+      {exporting && (
+        <GridExport columns={r.columns} rows={view.map((i) => r.rows[i])} table={table ?? "tabela"} dialect={dialect ?? null}
+          rerun={queryOk && sql && connId ? { id: connId, sql } : null}
+          onClose={() => setExporting(false)} onDone={(m) => { setExporting(false); flash(m); }} />
+      )}
+    </div>
+  );
+}

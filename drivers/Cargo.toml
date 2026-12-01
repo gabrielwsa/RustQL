@@ -1,0 +1,39 @@
+[package]
+name = "dbviwear-drivers"
+version.workspace = true
+edition.workspace = true
+
+# cada banco é uma feature: dá para compilar só o que precisar
+[features]
+default = ["postgres", "mysql", "sqlite", "db2i", "mssql"]
+postgres = ["dep:tokio-postgres"]
+mysql = ["dep:mysql_async"]
+sqlite = ["dep:rusqlite"]
+# Db2 for IBM i: protocolo dos host servers (o mesmo do jt400), Rust puro
+db2i = ["dep:des", "dep:sha1", "dep:sha2", "dep:hmac", "dep:pbkdf2", "dep:rand", "tokio/net", "tokio/io-util", "tokio/time"]
+# SQL Server: TDS puro em Rust, TLS por rustls (sem OpenSSL do sistema)
+mssql = ["dep:tiberius", "dep:tokio-util", "tokio/net", "tokio/time"]
+
+[dependencies]
+dbviwear-core = { path = "../core" }
+async-trait = "0.1"
+tokio = { version = "1", features = ["rt", "sync", "macros"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+tokio-postgres = { version = "0.7.18", optional = true, features = ["with-chrono-0_4", "with-uuid-1", "with-serde_json-1"] }
+mysql_async = { version = "0.37", optional = true, default-features = false, features = ["minimal-rust"] }
+rusqlite = { version = "0.43", optional = true, features = ["bundled", "column_decltype"] }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+uuid = "1"
+serde_json = "1"
+des = { version = "0.9", optional = true }
+sha1 = { version = "0.11", optional = true }
+sha2 = { version = "0.11", optional = true }
+hmac = { version = "0.13", optional = true }
+pbkdf2 = { version = "0.13", optional = true }
+rand = { version = "0.10", optional = true }
+tiberius = { version = "0.13", optional = true, default-features = false, features = ["tds73", "chrono", "rustls"] }
+tokio-util = { version = "0.7", optional = true, features = ["compat"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+uuid = { version = "1", features = ["v4"] }

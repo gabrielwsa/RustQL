@@ -1,0 +1,27 @@
+[package]
+name = "dbviwear-gui"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "dbviwear"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+dbviwear-core = { path = "../../core" }
+dbviwear-drivers = { path = "../../drivers" }
+dirs = "6"
+keyring = "4"
+rust_xlsxwriter = "0.105.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }
+tauri-plugin-clipboard-manager = "2"
+tauri-plugin-dialog = "2"
+tokio = { version = "1", features = ["sync", "time", "net", "io-util", "rt", "macros"] }
+russh = "0.65"
+uuid = { version = "1", features = ["v4"] }
+futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }

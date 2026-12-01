@@ -1,0 +1,335 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { api, ConnectionConfig, DriverInfo, PASSWORD_REQUIRED, qualifiedName, UNREACHABLE } from "./api";
+import Navigator from "./components/Navigator";
+import QuickOpen, { type Hit } from "./components/QuickOpen";
+import DataTab from "./components/DataTab";
+import { Logo } from "./components/Logo";
+import { settings } from "./settings";
+import EntityEditor from "./components/EntityEditor";
+import ConnectionDialog from "./components/ConnectionDialog";
+import PasswordPrompt from "./components/PasswordPrompt";
+import SshPrompt, { isHostKey, SSH_PASSWORD_REQUIRED, trustHostKey } from "./components/SshPrompt";
+import SqlEditor, { dropEditorState } from "./components/SqlEditor";
+import { ask, ConfirmHost, inform } from "./components/Confirm";
+import { t } from "./i18n";
+import { initProfiles } from "./profiles";
+import { binding, match, useKeymap, withKey } from "./keymap";
+
+interface ScriptTab { id: number; title: string; connId: string | null; text: string; autorun: boolean; entity?: string[]; dataOf?: string; data?: { path: string[]; where: string; orderBy: string } }
+
+// id único mesmo após hot-reload (o contador do módulo reinicia, o timestamp não)
+let tabSeq = 0;
+const newTab = (connId: string | null, title?: string, text = "", autorun = false): ScriptTab => {
+  tabSeq++;
+  return { id: Date.now() * 1000 + tabSeq, title: title ?? `Script-${tabSeq}`, connId, text, autorun };
+};
+
+const SIDE_DEFAULT = 300;
+
+// erros de login de cada banco (PG 28P01, MySQL 1045, SQL Server 18456, IBM i SQL30082/CPF22E2)
+const isAuthError = (m: string) =>
+  /28P01|password authentication|access denied|\b1045\b|login failed|18456|SQL30082|CPF22E[2-9]|senha|password (is )?(incorrect|invalid|not correct)|invalid password|not authorized/i.test(m);
+
+export default function App() {
+  const [drivers, setDrivers] = useState<DriverInfo[]>([]);
+  const [conns, setConns] = useState<ConnectionConfig[]>([]);
+  const [connected, setConnected] = useState<Map<string, string>>(new Map());
+  const [connecting, setConnecting] = useState<Set<string>>(new Set());
+  const [selected, setSelected] = useState<string | null>(null);
+  const [editing, setEditing] = useState<ConnectionConfig | "new" | null>(null);
+  const [asking, setAsking] = useState<{ conn: ConnectionConfig; error: string | null } | null>(null);
+  // senha do túnel SSH (guarda a senha do banco já digitada)
+  const [askingSsh, setAskingSsh] = useState<{ conn: ConnectionConfig; error: string | null; password?: string } | null>(null);
+  const [tabs, setTabs] = useState<ScriptTab[]>([]); // começa na tela inicial
+  const [active, setActive] = useState<number>(-1);
+  const [status, setStatus] = useState("");
+  const [sideW, setSideW] = useState(() => Number(localStorage.getItem("sideW")) || SIDE_DEFAULT);
+  const saveSideW = (w: number) => {
+    const v = Math.round(Math.min(Math.max(w, 200), window.innerWidth * 0.6));
+    setSideW(v);
+    localStorage.setItem("sideW", String(v));
+  };
+  // arrasta a divisória entre o navegador e o editor
+  const startResize = (e: React.MouseEvent) => {
+    e.preventDefault();
+    const x0 = e.clientX, w0 = sideW;
+    document.body.classList.add("resizing");
+    const move = (ev: MouseEvent) => saveSideW(w0 + ev.clientX - x0);
+    const up = () => {
+      document.body.classList.remove("resizing");
+      window.removeEventListener("mousemove", move);
+      window.removeEventListener("mouseup", up);
+    };
+    window.addEventListener("mousemove", move);
+    window.addEventListener("mouseup", up);
+  };
+
+  const reload = useCallback(async () => setConns(await api.listConnections()), []);
+
+  useEffect(() => {
+    api.listDrivers().then(setDrivers);
+    // perfis antes das conexões: a primeira vez migra os tipos antigos e muda as conexões
+    initProfiles().catch((e) => setStatus(String(e))).finally(reload);
+  }, [reload]);
+
+  const fail = (e: unknown) => {
+    const msg = String(e);
+    if (msg.startsWith(UNREACHABLE)) return showUnreachable(msg, null);
+    setStatus(msg);
+  };
+
+  // servidor fora de alcance: aviso no centro, não só na barra de status
+  const showUnreachable = (msg: string, c: ConnectionConfig | null) => {
+    const [, target] = msg.split("|");
+    const name = c?.name ?? target;
+    setStatus(`${t.connectFailed}: ${name}`);
+    inform(`${t.connectFailed}: ${name}`);
+  };
+
+  const doConnect = async (c: ConnectionConfig, password?: string, remember?: boolean, ssh?: { password?: string; trust?: string }) => {
+    setConnecting((s) => new Set(s).add(c.id));
+    setStatus(`${t.connecting} ${c.name}...`);
+    try {
+      const r = await api.connect(c.id, password, remember, ssh?.password, ssh?.trust);
+      setAskingSsh(null);
+      setConnected((m) => new Map(m).set(c.id, r.version));
+      setAsking(null);
+      setStatus("");
+      // abas sem conexão passam a usar esta
+      setTabs((ts) => ts.map((x) => (x.connId ? x : { ...x, connId: c.id })));
+      if (remember) reload();
+    } catch (e) {
+      const msg = String(e);
+      // túnel SSH: servidor novo, senha SSH, erro com a senha digitada
+      if (isHostKey(msg)) {
+        setAsking(null); setAskingSsh(null);
+        const fp = await trustHostKey(msg);
+        if (fp) await doConnect(c, password, remember, { ...ssh, trust: fp });
+        return;
+      }
+      if (msg === SSH_PASSWORD_REQUIRED) { setStatus(""); setAsking(null); setAskingSsh({ conn: c, error: null, password }); return; }
+      if (msg.startsWith("SSH")) {
+        if (ssh?.password !== undefined) return setAskingSsh({ conn: c, error: msg, password });
+        setAsking(null); setStatus(msg); inform(`${t.connectFailed}: ${c.name}\n\n${msg}`);
+        return;
+      }
+      setAskingSsh(null);
+      if (msg === PASSWORD_REQUIRED) { setStatus(""); setAsking({ conn: c, error: null }); }
+      else if (msg.startsWith(UNREACHABLE)) { setAsking(null); showUnreachable(msg, c); }
+      else if (password !== undefined) setAsking({ conn: c, error: msg });
+      // senha guardada não serve mais (trocaram a senha): pede de novo
+      else if (isAuthError(msg)) { setStatus(""); setAsking({ conn: c, error: msg }); }
+      else { setStatus(msg); inform(`${t.connectFailed}: ${c.name}\n\n${msg}`); }
+    } finally {
+      setConnecting((s) => { const n = new Set(s); n.delete(c.id); return n; });
+    }
+  };
+
+  const toggleConnect = async (c: ConnectionConfig) => {
+    if (!connected.has(c.id)) return doConnect(c);
+    try {
+      await api.disconnect(c.id);
+      setConnected((m) => { const n = new Map(m); n.delete(c.id); return n; });
+    } catch (e) { fail(e); }
+  };
+
+  const remove = async (c: ConnectionConfig) => {
+    if (!(await ask(`${t.confirmRemove} "${c.name}"?`, true))) return;
+    try {
+      await api.deleteConnection(c.id);
+      setConnected((m) => { const n = new Map(m); n.delete(c.id); return n; });
+      await reload();
+    } catch (e) { fail(e); }
+  };
+
+  const openTab = (tab: ScriptTab) => {
+    setTabs((ts) => [...ts, tab]);
+    setActive(tab.id);
+  };
+
+  const viewData = (c: ConnectionConfig, path: string[]) => {
+    const name = qualifiedName(c.driver, path, c.properties);
+    // uma aba de dados por tabela: clicar de novo só ativa a aba
+    const key = `${c.id}\u0000${path.join("\u0000")}`;
+    const same = tabs.find((x) => x.dataOf === key);
+    if (same) return setActive(same.id);
+    openTab({ ...newTab(c.id, path[path.length - 1], `SELECT * FROM ${name}`), dataOf: key, data: { path, where: "", orderBy: "" } });
+  };
+
+  const showDdl = async (c: ConnectionConfig, path: string[]) => {
+    try {
+      openTab(newTab(c.id, `${path[path.length - 1]} [DDL]`, await api.ddl(c.id, path)));
+    } catch (e) { fail(e); }
+  };
+
+  // atalhos gerais (Configurações > Atalhos); Ctrl+K: busca de tabelas em todas as conexões abertas
+  const [quick, setQuick] = useState(false);
+  const globalRef = useRef<(id: string) => void>(() => {});
+  globalRef.current = (id: string) => {
+    if (id === "app.quickOpen") setQuick((v) => !v);
+    else if (id === "app.newScript") openTab(newTab(selected ?? tab?.connId ?? null));
+    else if (id === "app.closeTab") closeTab(active);
+  };
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const el = document.activeElement as HTMLElement | null;
+      // diálogo aberto (menos a própria busca rápida): atalhos gerais não valem
+      const dlg = el?.closest(".overlay");
+      const id = ["app.quickOpen", "app.newScript", "app.closeTab"].find((x) => match(e, x));
+      if (!id || (dlg && !(id === "app.quickOpen" && dlg.classList.contains("qo-overlay")))) return;
+      e.preventDefault();
+      e.stopPropagation();
+      globalRef.current(id);
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, []);
+  // Enter = ação do clique na tabela (configurações); Alt/Shift+Enter = a outra
+  const openHit = (h: Hit, alt: boolean) => {
+    const c = conns.find((x) => x.id === h.conn_id);
+    if (!c) return;
+    setQuick(false);
+    const entity = (settings().tableClick === "entity") !== alt;
+    if (entity) openEntity(c, h.path); else viewData(c, h.path);
+  };
+
+  // editor de entidade: uma aba por objeto
+  const openEntity = (c: ConnectionConfig, path: string[]) => {
+    const same = tabs.find((x) => x.connId === c.id && x.entity?.join("\u0000") === path.join("\u0000"));
+    if (same) return setActive(same.id);
+    openTab({ ...newTab(c.id, `\uf0ce ${path[path.length - 1]}`), entity: path });
+  };
+
+  const importDbeaver = async () => {
+    try {
+      const r = await api.importDbeaver();
+      await reload();
+      setStatus("");
+      await inform(`${t.importDone}: ${r.added.length}` +
+        (r.added.length ? `\n\n${r.added.join("\n")}` : "") +
+        (r.skipped.length ? `\n\n${t.importSkipped}:\n${r.skipped.map(([n, why]) => `${n} (${why})`).join("\n")}` : "") +
+        (r.added.length ? `\n\n${t.importNoPasswords}` : ""));
+    } catch (e) { fail(e); }
+  };
+
+  const closeTab = (id: number) => {
+    dropEditorState(id);
+    setTabs((ts) => {
+      const rest = ts.filter((x) => x.id !== id);
+      // sem abas: mostra a tela inicial com o logo
+      if (id === active && rest.length) setActive(rest[rest.length - 1].id);
+      return rest;
+    });
+  };
+
+  const patchTab = (id: number, p: Partial<ScriptTab>) =>
+    setTabs((ts) => ts.map((x) => (x.id === id ? { ...x, ...p } : x)));
+
+  const tab: ScriptTab | undefined = tabs.find((x) => x.id === active) ?? tabs[0];
+  useKeymap();
+  const tabConn = (tab && conns.find((c) => c.id === tab.connId)) ?? null;
+
+  return (
+    <div className="app" style={{ gridTemplateColumns: `${sideW}px auto 1fr` }}>
+      <aside className="sidebar">
+        <Navigator
+          conns={conns}
+          drivers={drivers}
+          connected={connected}
+          connecting={connecting}
+          selected={selected}
+          onSelect={setSelected}
+          onNew={() => setEditing("new")}
+          onImport={importDbeaver}
+          onEdit={setEditing}
+          onRemove={remove}
+          onToggleConnect={toggleConnect}
+          onViewData={viewData}
+          onDdl={showDdl}
+          onOpenEntity={openEntity}
+          onOpenScript={(c, title, sql) => openTab(newTab(c.id, title, sql))}
+          onConnChanged={reload}
+          onError={fail}
+        />
+      </aside>
+      <div className="splitter" title={t.resizeHint} onMouseDown={startResize} onDoubleClick={() => saveSideW(SIDE_DEFAULT)} />
+      <main className="main">
+        <div className="tabs">
+          {tabs.map((x) => (
+            <div key={x.id} className={"tab" + (x.id === active ? " active" : "")} onClick={() => setActive(x.id)}
+              onAuxClick={(e) => e.button === 1 && closeTab(x.id)}>
+              <span>{x.title}</span>
+              <button className="icon" onClick={(e) => { e.stopPropagation(); closeTab(x.id); }}>{"\uf00d"}</button>
+            </div>
+          ))}
+          <button className="icon" title={withKey(t.newScript, "app.newScript")} onClick={() => openTab(newTab(selected ?? tab?.connId ?? null))}>{"\uf067"}</button>
+        </div>
+        {!tab ? (
+          <div className="home">
+            <Logo size={96} />
+            <div className="home-name">RustQL</div>
+            <div className="home-keys muted">
+              <button className="link" onClick={() => openTab(newTab(selected))}>{t.newScript}</button><kbd>{binding("app.newScript")}</kbd>
+              <button className="link" onClick={() => setQuick(true)}>{t.homeSearch}</button><kbd>{binding("app.quickOpen")}</kbd>
+            </div>
+          </div>
+        ) : tab.data ? tabConn && (
+          <DataTab key={tab.id} conn={tabConn} path={tab.data.path} isConnected={connected.has(tabConn.id)}
+            where={tab.data.where} orderBy={tab.data.orderBy}
+            onFilter={(where, orderBy) => patchTab(tab.id, { data: { ...tab.data!, where, orderBy } })}
+            onOpenScript={(title, text) => openTab(newTab(tab.connId, title, text))} />
+        ) : tab.entity ? tabConn && (
+          <EntityEditor key={tab.id} conn={tabConn} path={tab.entity}
+            isConnected={connected.has(tabConn.id)} onViewData={viewData} />
+        ) : <SqlEditor
+          key={tab.id}
+          text={tab.text}
+          onText={(text) => patchTab(tab.id, { text })}
+          conn={tabConn}
+          conns={conns}
+          onConn={(connId) => patchTab(tab.id, { connId })}
+          isConnected={tab.connId ? connected.has(tab.connId) : false}
+          autorun={tab.autorun}
+          onAutorunDone={() => patchTab(tab.id, { autorun: false })}
+          tabId={tab.id}
+          onTitle={(title) => patchTab(tab.id, { title })}
+          onOpenScript={(title, text) => { const nt = newTab(tab.connId, title, text); openTab(nt); return nt.id; }}
+        />}
+        <footer className="status">
+          <span className={connecting.size ? "connecting" : "err"}>{status}</span>
+          <span className="muted">{tabConn && connected.get(tabConn.id)?.split(" on ")[0]}</span>
+        </footer>
+      </main>
+      {editing && (
+        <ConnectionDialog
+          initial={editing === "new" ? null : editing}
+          drivers={drivers}
+          onClose={() => setEditing(null)}
+          onSave={async (cfg, password, sshPassword) => {
+            try { await api.saveConnection(cfg, password, sshPassword); await reload(); setEditing(null); } catch (e) { fail(e); }
+          }}
+        />
+      )}
+      {askingSsh && (
+        <SshPrompt
+          conn={askingSsh.conn}
+          error={askingSsh.error}
+          busy={connecting.has(askingSsh.conn.id)}
+          onClose={() => setAskingSsh(null)}
+          onSubmit={(pw, remember) => doConnect(askingSsh.conn, askingSsh.password, remember, { password: pw })}
+        />
+      )}
+      {quick && <QuickOpen connectedCount={connected.size} conns={conns} onOpen={openHit} onClose={() => setQuick(false)} />}
+      <ConfirmHost />
+      {asking && (
+        <PasswordPrompt
+          conn={asking.conn}
+          error={asking.error}
+          busy={connecting.has(asking.conn.id)}
+          onClose={() => setAsking(null)}
+          onSubmit={(pw, remember) => doConnect(asking.conn, pw, remember)}
+        />
+      )}
+    </div>
+  );
+}
