@@ -13,5 +13,6 @@ pub mod paths;
 pub mod profile;
 pub mod sql;
 pub mod store;
+pub mod transfer;
 
 pub use error::{Error, Result};

@@ -16,6 +16,7 @@ mod explain;
 mod tunnel;
 mod profiles;
 mod update;
+mod transfer;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -371,6 +372,7 @@ fn main() {
         .manage(completion::CompletionCache::default())
         .manage(scripts::Scripts::default())
         .manage(update::Updater::new())
+        .manage(transfer::Transfers::default())
         .setup(|app| {
             update::start(app.handle().clone());
             Ok(())
@@ -379,6 +381,10 @@ fn main() {
             profiles::profiles_init, profiles::save_profile, profiles::delete_profile,
             search::search_objects,
             search::find_table,
+            transfer::transfer_plan,
+            transfer::transfer_script,
+            transfer::transfer_run,
+            transfer::transfer_cancel,
             history::history_list, history::history_clear, completion::completion_names, completion::completion_columns,
             scripts::script_open, scripts::script_save, scripts::scripts_list, scripts::scripts_search, scripts::scripts_read, scripts::scripts_write,
             scripts::scripts_rename, scripts::scripts_delete, scripts::scripts_open_dir, scripts::sql_variables, scripts::sql_substitute,

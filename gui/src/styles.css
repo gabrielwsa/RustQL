@@ -492,3 +492,13 @@ body.resizing-v { cursor: row-resize; user-select: none; -webkit-user-select: no
 .sfp-ic.kw { color: #4f9cf0; }
 .sfp-name { font-weight: 600; flex: 1; overflow: hidden; text-overflow: ellipsis; }
 .sfp-type { color: var(--muted); font-size: calc(var(--ui-font, 14px) - 1px); }
+
+/* busca do navegador: lupa dentro do campo, com espaço */
+.nav-filter { gap: 6px; padding: 6px 8px; }
+.nav-filter .nf-box { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; height: 28px; padding: 0 6px 0 10px; background: var(--field); border: 1px solid var(--field-line); border-radius: var(--radius-sm); cursor: text; }
+.nav-filter .nf-box:focus-within { border-color: var(--accent); }
+.nav-filter .nf-ic { color: var(--muted); flex: none; }
+.nav-filter .nf-box:focus-within .nf-ic { color: var(--accent); }
+.nav-filter .nf-box input, .nav-filter .nf-box input:focus, .nav-filter .nf-box input:hover { flex: 1; min-width: 0; height: 100%; padding: 0; border: none !important; background: transparent !important; box-shadow: none !important; outline: none; }
+.nav-filter .nf-clear { flex: none; padding: 0 4px; color: var(--muted); }
+.nav-filter .qo-hint { height: 28px; }

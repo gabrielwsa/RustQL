@@ -1,3 +1,4 @@
+import { invoke } from "@tauri-apps/api/core";
 import { binding } from "../keymap";
 import SettingsDialog from "./SettingsDialog";
 import { settings } from "../settings";
@@ -9,6 +10,8 @@ import { t } from "../i18n";
 import { isEntityPath, SCHEMA_FILTER } from "../entity/api";
 import "../entity/entity.css";
 import ObjectDialog from "../objects/ObjectDialog";
+import TransferDialog from "../objects/TransferDialog";
+import type { Hit } from "./QuickOpen";
 import { ddlSupported, ObjAction, ObjTarget, splitPath } from "../objects/api";
 import { tint, useProfiles } from "../profiles";
 import { ProfileDot } from "./ProfileEditor";
@@ -66,6 +69,8 @@ interface Tree {
   actions: TreeActions;
   /** abre o diálogo de criar/renomear/excluir objeto */
   openObj(o: ObjTarget): void;
+  /** abre o diálogo de copiar tabela para outra conexão */
+  copyTable(c: ConnectionConfig, path: string[]): void;
 }
 
 const TreeCtx = createContext<Tree | null>(null);
@@ -86,7 +91,23 @@ export default function Navigator(p: Props) {
   const [editFilter, setEditFilter] = useState<ConnectionConfig | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [objDlg, setObjDlg] = useState<ObjTarget | null>(null);
+  const [copySrc, setCopySrc] = useState<{ conn: ConnectionConfig; path: string[] } | null>(null);
   const filter = filterRaw.trim().toLowerCase();
+  // busca no catálogo de todas as conexões abertas (todos os schemas/bibliotecas, não só o que foi carregado)
+  const [dbHits, setDbHits] = useState<{ hits: Hit[]; skipped: string[]; busy: boolean } | null>(null);
+  const connectedKey = [...p.connected.keys()].sort().join(",");
+  useEffect(() => {
+    if (filter.length < 2 || !connectedKey) { setDbHits(null); return; }
+    let alive = true;
+    setDbHits((d) => ({ hits: d?.hits ?? [], skipped: [], busy: true }));
+    const h = setTimeout(() => {
+      invoke<{ hits: Hit[]; skipped: string[] }>("search_objects", { query: filter, limit: 50 }).then(
+        (r) => alive && setDbHits({ ...r, busy: false }),
+        () => alive && setDbHits({ hits: [], skipped: [], busy: false }),
+      );
+    }, 300);
+    return () => { alive = false; clearTimeout(h); };
+  }, [filter, connectedKey]);
   // geração por conexão: resposta de carga antiga (antes de atualizar) é descartada
   const gens = useRef(new Map<string, number>());
   const onError = useRef(p.onError);
@@ -151,7 +172,27 @@ export default function Navigator(p: Props) {
     return n;
   }), []);
   const collapseAll = () => setCollapsed(new Set(p.conns.filter((c) => p.connected.has(c.id)).map((c) => c.id)));
-  const tree: Tree = { cache, open, load, toggle, filter, hits, actions: p, openObj: setObjDlg, collapsed, toggleConn };
+  // achados no catálogo: carrega os nós até cada um (schema > Tabelas), e o filtro abre o caminho na árvore
+  useEffect(() => {
+    if (!dbHits || dbHits.busy) return;
+    const want = new Map<string, { c: ConnectionConfig; path: string[] }>();
+    for (const h of dbHits.hits) {
+      const c = p.conns.find((x) => x.id === h.conn_id);
+      if (!c) continue;
+      for (let k = 1; k < h.path.length; k++) {
+        const path = h.path.slice(0, k);
+        want.set(nodeKey(c.id, path), { c, path });
+      }
+    }
+    let n = 0;
+    for (const [k, w] of want) {
+      if (cache.has(k)) continue;
+      if (++n > 40) break; // não abre a árvore inteira de uma vez
+      load(w.c, w.path);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dbHits]);
+  const tree: Tree = { cache, open, load, toggle, filter, hits, actions: p, openObj: setObjDlg, collapsed, toggleConn, copyTable: (conn, path) => setCopySrc({ conn, path }) };
 
   // depois de executar: recarrega só os nós afetados que já foram carregados
   const objDone = (o: ObjTarget) => {
@@ -192,11 +233,14 @@ export default function Navigator(p: Props) {
         </div>
         {p.conns.length > 0 && (
           <div className="nav-filter">
-            <span className="muted">{"\uf002"}</span>
-            <input value={filterRaw} placeholder={t.navFilter} title={t.navFilter} spellCheck={false}
+            <label className="nf-box">
+              <span className="nf-ic">{"\uf002"}</span>
+              <input value={filterRaw} placeholder={t.navFilter} title={t.navFilter} spellCheck={false}
               onChange={(e) => setFilter(e.target.value)}
               onKeyDown={(e) => e.key === "Escape" && setFilter("")} />
-            {filterRaw && <button className="icon" onClick={() => setFilter("")}>{"\uf00d"}</button>}
+              {dbHits?.busy && <Spinner size={12} />}
+              {filterRaw && <button className="icon nf-clear" onClick={() => setFilter("")}>{"\uf00d"}</button>}
+            </label>
             <button className="qo-hint" title={t.navQuickHint} onClick={() => window.dispatchEvent(new Event("rustql:quick-open"))}>
               {"\uf002"} <kbd>{binding("app.quickOpen")}</kbd>
             </button>
@@ -218,6 +262,10 @@ export default function Navigator(p: Props) {
       {showSettings && <SettingsDialog conns={p.conns} onConnsChanged={p.onConnChanged} onClose={() => setShowSettings(false)} />}
       {editFilter && (
         <SchemaFilterDialog conn={editFilter} onClose={() => setEditFilter(null)} onSave={(v) => saveFilter(editFilter, v)} />
+      )}
+      {copySrc && (
+        <TransferDialog source={copySrc} conns={p.conns} connected={p.connected} onClose={() => setCopySrc(null)}
+          onDone={(id) => reset(id, true)} />
       )}
       {objDlg && (
         <ObjectDialog target={objDlg} onClose={() => setObjDlg(null)} onDone={() => objDone(objDlg)}
@@ -306,6 +354,7 @@ function ObjectTree({ conn, path, depth, shown }: { conn: ConnectionConfig; path
       ...(isEntity ? [{ label: t.navOpen, icon: "\uf2d0", run: () => actions.onOpenEntity!(conn, p) }] : []),
       ...(isData ? [{ label: t.viewData, icon: "\uf0ce", run: () => actions.onViewData(conn, p) }] : []),
       ...(hasDdl ? [{ label: t.showDdl, icon: "\uf121", run: () => actions.onDdl(conn, p) }] : []),
+      ...(isData && (kind === "table" || kind === "view") ? [{ label: t.trMenu, icon: "\uf019", run: () => tree.copyTable(conn, p) }] : []),
       ...obj.create.map((it, i) => ({ ...it, sep: i === 0 && (isData || hasDdl) })),
       ...(isData || hasDdl || kind === "schema" || kind === "database" ? [{
         label: t.copyName, icon: "\uf0c5", sep: true,
