@@ -192,3 +192,11 @@ body.ctrl-held .grid td.fk:hover { color: var(--accent); text-decoration: underl
 .cj-name { flex: none; max-width: 55%; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cj-comment { flex: 1; min-width: 0; color: var(--muted); font-size: calc(var(--ui-font, 14px) - 2px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cj-type { flex: none; }
+
+/* cabeçalho e números de linha bem diferentes dos dados */
+.grid thead th { background: color-mix(in srgb, var(--accent) 14%, var(--panel)); border-bottom: 2px solid color-mix(in srgb, var(--accent) 55%, var(--line)); height: 30px; }
+.grid th .th-name { color: var(--fg); font-weight: 700; }
+.grid th.sel .th-name { color: var(--fg); }
+.grid tbody td.rownum { background: color-mix(in srgb, var(--accent) 9%, var(--panel)); color: color-mix(in srgb, var(--accent) 70%, var(--fg)); font-weight: 700; border-right: 2px solid color-mix(in srgb, var(--accent) 40%, var(--line)); }
+.grid thead th.rownum { border-right: 2px solid color-mix(in srgb, var(--accent) 40%, var(--line)); }
+.grid tbody tr:hover td.rownum, .grid tbody td.rownum.sel { background: color-mix(in srgb, var(--accent) 30%, var(--panel)); color: var(--fg); }
