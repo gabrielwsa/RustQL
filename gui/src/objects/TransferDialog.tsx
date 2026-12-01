@@ -26,7 +26,7 @@ const FORMATS: { f: ExportFormat; label: string; ext: string }[] = [
   { f: "markdown", label: "Markdown", ext: "md" },
 ];
 interface MapCol { src_name: string; src_type: string; dst_name: string; dst_type: string; nullable: boolean; pk: boolean; skip: boolean }
-interface Plan { columns: MapCol[]; order: string[]; total: number | null; warnings: string[] }
+interface Plan { columns: MapCol[]; order: string[]; total: number | null; warnings: string[]; journal: "na" | "yes" | "no" | "unknown" }
 interface Report { rows: number; elapsed_ms: number; created: boolean; transactional: boolean }
 
 function F({ label, children }: { label?: string; children: React.ReactNode }) {
@@ -65,6 +65,8 @@ export default function TransferDialog({ source, conns, connected, onClose, onDo
   const [sysName, setSysName] = useState("");
   const [tables, setTables] = useState<string[]>([]);
   const [filter, setFilter] = useState("");
+  // padrão: sempre com transação; sem transação só se o usuário marcar (IBM i sem journal)
+  const [noTx, setNoTx] = useState(false);
   const [plan, setPlan] = useState<Plan | null>(null);
   const [cols, setCols] = useState<MapCol[]>([]);
   const [planErr, setPlanErr] = useState<string | null>(null);
@@ -118,7 +120,10 @@ export default function TransferDialog({ source, conns, connected, onClose, onDo
   const target = useMemo(() => ({
     conn_id: dstId, schema: isLite ? null : schema || null, name: name.trim(), mode,
     system_name: isDb2 && mode === "create" && sysName.trim() ? sysName.trim() : null,
-  }), [dstId, schema, name, mode, sysName, isLite, isDb2]);
+    no_tx: noTx,
+  }), [dstId, schema, name, mode, sysName, isLite, isDb2, noTx]);
+  // destino mudou: volta ao padrão (com transação)
+  useEffect(() => setNoTx(false), [dstId, schema, mode, name]);
   const sourceReq = useMemo(() => ({ conn_id: src.id, path: source.path, filter: filter.trim() || null }), [src.id, source.path, filter]);
 
   // plano: colunas e tipos sugeridos (recarrega quando muda o destino, o modo, a tabela ou o filtro)
@@ -168,7 +173,9 @@ export default function TransferDialog({ source, conns, connected, onClose, onDo
   const sameTable = dst?.id === src.id && (target.schema ?? "").toLowerCase() === (srcSplit.schema ?? "").toLowerCase()
     && target.name.toLowerCase() === srcName.toLowerCase();
   const scriptErr = script?.[0]?.startsWith("-- ") ? script[0].slice(3) : null;
-  const canRun = !!dst && !!plan && cols.some((c) => !c.skip) && !!target.name && !sameTable && !scriptErr && !run && !report;
+  const journal = plan?.journal ?? "na";
+  const canRun = !!dst && !!plan && cols.some((c) => !c.skip) && !!target.name && !sameTable && !scriptErr && !run && !report
+    && (journal !== "no" || noTx);
 
   const start = async () => {
     if (!dst || !plan || !canRun) return;
@@ -296,6 +303,16 @@ export default function TransferDialog({ source, conns, connected, onClose, onDo
 
         {kind === "db" && sameTable && <p className="obj-warn">{t.trSameTable}</p>}
         {kind === "db" && planErr && <pre className="obj-script err">{planErr}</pre>}
+        {kind === "db" && plan && (journal === "no" || journal === "unknown") && (
+          <div className={"tr-journal" + (journal === "no" ? " bad" : "")}>
+            <p>{"\uf071"} {journal === "no" ? (mode === "create" ? t.trNoJournalLib : t.trNoJournal) : t.trJournalUnknown}</p>
+            <label className="check">
+              <input type="checkbox" checked={noTx} disabled={!!run} onChange={(e) => setNoTx(e.target.checked)} />
+              {t.trNoTx}
+            </label>
+          </div>
+        )}
+        {kind === "db" && plan && (journal === "yes" || journal === "na") && <p className="tr-tx-ok">{"\uf00c"} {t.trJournalOk}</p>}
         {kind === "db" && plan?.warnings.map((w) => <p key={w} className="obj-warn tr-warn">{"\uf071"} {w}</p>)}
 
         {cols.length > 0 && (
@@ -356,6 +373,7 @@ export default function TransferDialog({ source, conns, connected, onClose, onDo
           <p className="tr-done">
             {"\uf00c"} {report.rows.toLocaleString()} {t.trCopied} {fmtMs(report.elapsed_ms)}
             {report.created ? ` - ${t.trCreated}` : ""}
+            {!report.transactional ? ` - ${t.trWasNoTx}` : ""}
           </p>
         )}
         {runErr && <pre className="obj-script err">{runErr}</pre>}

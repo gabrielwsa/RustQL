@@ -26,6 +26,8 @@ pub const FN_FETCH: u16 = 0x180B;
 pub const FN_OPEN_DESCRIBE_FETCH: u16 = 0x180E;
 pub const FN_CANCEL: u16 = 0x1818;
 pub const FN_SET_ATTRIBUTES: u16 = 0x1F80;
+pub const FN_COMMIT: u16 = 0x1807;
+pub const FN_ROLLBACK: u16 = 0x1808;
 pub const FN_SEND_RESULTS_SET: u16 = 0x1F00;
 pub const FN_CREATE_RPB: u16 = 0x1D00;
 pub const FN_DELETE_RPB: u16 = 0x1D02;
@@ -177,6 +179,15 @@ pub fn be32(b: &[u8], o: usize) -> u32 {
 }
 
 /// Mensagem de erro do servidor de segurança (returnSecurityException do jt400).
+/// Liga/desliga o autocommit como o jt400 (setAutoCommit com "new auto commit support"):
+/// desligado = controle de compromisso *CHG (precisa de journal nas tabelas alteradas);
+/// ligado = *NONE, o modo normal da sessão.
+pub fn autocommit_request(on: bool) -> DbRequest {
+    DbRequest::sql(FN_SET_ATTRIBUTES, 0, ORS_RETURN_DATA | ORS_SERVER_ATTRIBUTES)
+        .byte(0x3824, if on { 0xE8 } else { 0xD5 })
+        .short(0x380E, if on { 0 } else { 2 })
+}
+
 pub fn security_error(rc: u32) -> String {
     let what = match rc {
         0x0002_0001 => "usuário desconhecido",
@@ -376,6 +387,11 @@ mod tests {
         let c = DbRequest::sql(FN_CANCEL, 0, ORS_RETURN_DATA).var_str(0x3826, 284, "QZDASOINITQUSER     123456").finish(1);
         assert_eq!(c, req("cancel"));
         assert_eq!(DbRequest::sql(FN_DELETE_RPB, 1, 0).finish(12), req("delete_rpb"));
+        // transação (JDTransactionManager): autocommit off + *CHG, commit/rollback, volta a *NONE
+        assert_eq!(autocommit_request(false).finish(13), req("autocommit_off_chg"));
+        assert_eq!(autocommit_request(true).finish(14), req("autocommit_on"));
+        assert_eq!(DbRequest::sql(FN_COMMIT, 0, ORS_RETURN_DATA | ORS_SQLCA).byte(0x380F, 1).finish(15), req("commit"));
+        assert_eq!(DbRequest::sql(FN_ROLLBACK, 0, ORS_RETURN_DATA).byte(0x380F, 1).finish(16), req("rollback"));
     }
 
     #[test]

@@ -71,3 +71,9 @@
 .tr-kind { border: none; border-radius: 0; height: 32px; padding: 0 18px; background: none; color: var(--muted); }
 .tr-kind + .tr-kind { border-left: 1px solid var(--field-line); }
 .tr-kind.on { background: color-mix(in srgb, var(--accent) 20%, transparent); color: var(--fg); }
+.tr-journal { border: 1px solid var(--test); border-radius: var(--radius-sm); padding: 8px 12px; display: flex; flex-direction: column; gap: 6px; background: color-mix(in srgb, var(--test) 8%, transparent); }
+.tr-journal.bad { border-color: var(--err); background: color-mix(in srgb, var(--err) 10%, transparent); }
+.tr-journal p { margin: 0; }
+.tr-journal.bad p { color: var(--err); }
+.tr-journal label.check { display: flex; align-items: center; gap: 8px; color: var(--fg); font-weight: 600; flex-direction: row; font-size: var(--ui-font, 14px); }
+.tr-tx-ok { margin: 0; color: var(--accent); font-size: calc(var(--ui-font, 14px) - 1px); }

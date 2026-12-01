@@ -437,6 +437,34 @@ impl Conn {
 
     /// Pede ao servidor que cancele a instrução em execução no job indicado
     /// (AS400JDBCConnectionImpl.cancel, feito numa segunda conexão).
+    /// Abre uma transação: autocommit desligado e controle de compromisso *CHG.
+    pub async fn begin(&mut self) -> Result<()> {
+        let r = self.request(autocommit_request(false)).await?;
+        if r.error_class != 0 && r.return_code < 0 {
+            return Err(self.error(&r, 0).await);
+        }
+        Ok(())
+    }
+
+    /// COMMIT (ou ROLLBACK) e volta ao autocommit *NONE.
+    pub async fn end(&mut self, commit: bool) -> Result<()> {
+        let req = if commit {
+            DbRequest::sql(FN_COMMIT, 0, ORS_RETURN_DATA | ORS_SQLCA).byte(0x380F, 1)
+        } else {
+            DbRequest::sql(FN_ROLLBACK, 0, ORS_RETURN_DATA).byte(0x380F, 1)
+        };
+        let r = self.request(req).await?;
+        let res = if r.error_class != 0 && r.return_code < 0 { Err(self.error(&r, 0).await) } else { Ok(()) };
+        // volta ao modo normal mesmo se o commit falhou
+        let back = self.request(autocommit_request(true)).await;
+        res?;
+        let b = back?;
+        if b.error_class != 0 && b.return_code < 0 {
+            return Err(self.error(&b, 0).await);
+        }
+        Ok(())
+    }
+
     pub async fn cancel_job(&mut self, job_id: &str) -> Result<()> {
         let req = DbRequest::sql(FN_CANCEL, 0, ORS_RETURN_DATA).var_str(0x3826, self.attrs.ccsid, job_id);
         let r = self.request(req).await?;

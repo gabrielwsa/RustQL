@@ -502,3 +502,7 @@ body.resizing-v { cursor: row-resize; user-select: none; -webkit-user-select: no
 .nav-filter .nf-box input, .nav-filter .nf-box input:focus, .nav-filter .nf-box input:hover { flex: 1; min-width: 0; height: 100%; padding: 0; border: none !important; background: transparent !important; box-shadow: none !important; outline: none; }
 .nav-filter .nf-clear { flex: none; padding: 0 4px; color: var(--muted); }
 .nav-filter .qo-hint { height: 28px; }
+
+/* aviso de nova versão: botão maior na barra de status */
+.status .upd-pill { height: 24px; padding: 0 14px; gap: 4px; font-weight: 600; font-size: var(--ui-font, 14px); }
+.status .upd-pill .upd-ico { width: 1.5em; }

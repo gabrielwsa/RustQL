@@ -58,6 +58,18 @@ pub trait Session: Send {
         Err(Error::Database(format!("editor de entidade não suportado por este driver ({})", path.join("/"))))
     }
 
+    /// Transação feita pelo driver (protocolo), para bancos onde BEGIN/COMMIT em SQL
+    /// não servem (Db2 for i: autocommit + controle de compromisso). `Ok(false)`: o
+    /// driver não faz; use o SQL de `edit::transaction`.
+    async fn tx_begin(&mut self) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Fim da transação aberta por `tx_begin`: COMMIT (`true`) ou ROLLBACK.
+    async fn tx_end(&mut self, _commit: bool) -> Result<()> {
+        Err(Error::Database("transação do driver não suportada".into()))
+    }
+
     /// Encerra a conexão; a sessão não deve ser usada depois.
     async fn close(&mut self) -> Result<()>;
 }

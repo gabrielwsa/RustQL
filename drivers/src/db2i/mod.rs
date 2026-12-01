@@ -306,6 +306,18 @@ impl Session for Db2iSession {
         }
     }
 
+    async fn tx_begin(&mut self) -> Result<bool> {
+        if self.read_only {
+            return Err(Error::Database("conexão somente leitura".into()));
+        }
+        self.c()?.begin().await?;
+        Ok(true)
+    }
+
+    async fn tx_end(&mut self, commit: bool) -> Result<()> {
+        self.c()?.end(commit).await
+    }
+
     async fn close(&mut self) -> Result<()> {
         if let Some(mut c) = self.conn.take() {
             c.close().await?;

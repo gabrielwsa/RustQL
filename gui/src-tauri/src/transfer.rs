@@ -43,6 +43,21 @@ pub struct Target {
     /// Db2 for i: nome de sistema (até 10) ao criar
     #[serde(default)]
     pub system_name: Option<String>,
+    /// o usuário aceitou copiar sem transação (tabela sem journal no IBM i)
+    #[serde(default)]
+    pub no_tx: bool,
+}
+
+/// Journal da tabela de destino (Db2 for i): sem journal não há transação.
+#[derive(Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Journal {
+    /// banco com transação comum (PG, MySQL, SQLite)
+    Na,
+    Yes,
+    No,
+    /// não deu para consultar o catálogo
+    Unknown,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -61,6 +76,45 @@ pub struct Plan {
     pub order: Vec<String>,
     pub total: Option<u64>,
     pub warnings: Vec<String>,
+    pub journal: Journal,
+}
+
+fn lit(s: &str) -> String {
+    edit::literal(DriverKind::Db2i, &dbviwear_core::model::Value::Text(s.to_string()))
+}
+
+fn first_text(r: &dbviwear_core::model::QueryResult) -> Option<String> {
+    r.rows.first().and_then(|r| r.first()).and_then(|v| match v {
+        dbviwear_core::model::Value::Text(s) => Some(s.trim().to_string()),
+        dbviwear_core::model::Value::Int(i) => Some(i.to_string()),
+        _ => None,
+    })
+}
+
+/// IBM i: a tabela existente tem journal? Ao criar: a biblioteca registra as tabelas
+/// novas num journal sozinha (schema SQL com QSQJRN, ou área de dados QDFTJRN)?
+async fn db2i_journal(s: &mut Box<dyn dbviwear_core::driver::Session>, schema: &str, table: &str, create: bool) -> Result<bool> {
+    let lib = first_text(&s.execute(&format!("SELECT SYSTEM_SCHEMA_NAME FROM QSYS2.SYSSCHEMAS WHERE SCHEMA_NAME = {}", lit(schema)), Some(1)).await?)
+        .ok_or_else(|| Error::Database(format!("biblioteca não encontrada: {schema}")))?;
+    if create {
+        let n = first_text(&s.execute(&format!(
+            "SELECT COUNT(*) FROM TABLE(QSYS2.OBJECT_STATISTICS({}, '*JRN *DTAARA')) X WHERE OBJNAME IN ('QSQJRN', 'QDFTJRN')",
+            lit(&lib)
+        ), Some(1)).await?);
+        return Ok(n.is_some_and(|n| n != "0"));
+    }
+    let file = first_text(&s.execute(&format!(
+        "SELECT SYSTEM_TABLE_NAME FROM QSYS2.SYSTABLES WHERE TABLE_SCHEMA = {} AND TABLE_NAME = {}",
+        lit(schema),
+        lit(table)
+    ), Some(1)).await?)
+    .ok_or_else(|| Error::Database(format!("tabela não encontrada: {schema}.{table}")))?;
+    let j = first_text(&s.execute(&format!(
+        "SELECT JOURNALED FROM TABLE(QSYS2.OBJECT_STATISTICS({}, '*FILE', {})) X",
+        lit(&lib),
+        lit(&file)
+    ), Some(1)).await?);
+    Ok(j.is_some_and(|j| j.eq_ignore_ascii_case("YES")))
 }
 
 fn src_table(path: &ObjectPath) -> Result<EditTable> {
@@ -149,7 +203,20 @@ pub async fn transfer_plan(state: tauri::State<'_, AppState>, source: Source, ta
             Err(_) => None,
         }
     };
-    Ok(Plan { columns, order, total, warnings })
+    let journal = if dst_cfg.driver != DriverKind::Db2i {
+        Journal::Na
+    } else {
+        let sch = target.schema.as_deref().unwrap_or("").trim().to_string();
+        let s = state.session(target.conn_id).await?;
+        let mut s = s.lock().await;
+        let tname = if target.mode == Mode::Create { String::new() } else { target.name.clone() };
+        match tokio::time::timeout(Duration::from_secs(15), db2i_journal(&mut s, &sch, &tname, target.mode == Mode::Create)).await {
+            Ok(Ok(true)) => Journal::Yes,
+            Ok(Ok(false)) => Journal::No,
+            _ => Journal::Unknown,
+        }
+    };
+    Ok(Plan { columns, order, total, warnings, journal })
 }
 
 /// Tabela de destino (referência no SQL) e CREATE TABLE quando for criar.
@@ -243,6 +310,16 @@ const PAGE: u64 = 2000;
 const BATCH_ROWS: usize = 200;
 const BATCH_BYTES: usize = 256 * 1024;
 
+/// SQL7008 no IBM i: a tabela não tem journal, então não entra em transação.
+fn journal_hint(dk: DriverKind, e: Error) -> Error {
+    let s = e.to_string();
+    if dk == DriverKind::Db2i && (s.contains("7008") || s.to_ascii_lowercase().contains("journal")) {
+        Error::Database(format!("{s}. A tabela de destino não tem journal e não entra em transação; marque \"copiar sem transação\" para copiar assim mesmo"))
+    } else {
+        e
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run(
     app: &AppHandle,
@@ -287,7 +364,9 @@ async fn run(
         dst.execute(sql, None).await?;
     }
     let created = !create.is_empty();
-    let tx = edit::transaction(dk);
+    // sempre com transação, a não ser que o usuário tenha aceitado sem (tabela sem journal no IBM i)
+    let tx = if target.no_tx { None } else { edit::transaction(dk) };
+    let driver_tx = !target.no_tx && tx.is_none() && dst.tx_begin().await.map_err(|e| journal_hint(dk, e))?;
     if let Some((begin, _, _)) = tx {
         dst.execute(begin, None).await?;
     }
@@ -326,18 +405,26 @@ async fn run(
             }
         }
     };
-    let res: Result<u64> = body.await;
-    match (res, tx) {
-        (Ok(rows), Some((_, commit, _))) => {
+    let res: Result<u64> = body.await.map_err(|e| journal_hint(dk, e));
+    let extra = if created { " (a tabela criada continua no destino, vazia)" } else { "" };
+    match (res, tx, driver_tx) {
+        (Ok(rows), Some((_, commit, _)), _) => {
             dst.execute(commit, None).await?;
             Ok(Report { rows, elapsed_ms: 0, created, transactional: true })
         }
-        (Ok(rows), None) => Ok(Report { rows, elapsed_ms: 0, created, transactional: false }),
-        (Err(e), Some((_, _, rollback))) => {
+        (Ok(rows), None, true) => {
+            dst.tx_end(true).await.map_err(|e| journal_hint(dk, e))?;
+            Ok(Report { rows, elapsed_ms: 0, created, transactional: true })
+        }
+        (Ok(rows), None, false) => Ok(Report { rows, elapsed_ms: 0, created, transactional: false }),
+        (Err(e), Some((_, _, rollback)), _) => {
             let _ = dst.execute(rollback, None).await;
-            let extra = if created { " (a tabela criada continua no destino, vazia)" } else { "" };
             Err(Error::Database(format!("{e}; nada foi gravado{extra}")))
         }
-        (Err(e), None) => Err(Error::Database(format!("{e}; sem transação neste banco: as linhas já inseridas continuam no destino"))),
+        (Err(e), None, true) => match dst.tx_end(false).await {
+            Ok(()) => Err(Error::Database(format!("{e}; nada foi gravado{extra}"))),
+            Err(r) => Err(Error::Database(format!("{e}; o ROLLBACK também falhou ({r}): confira o destino"))),
+        },
+        (Err(e), None, false) => Err(Error::Database(format!("{e}; sem transação: as linhas já apagadas/inseridas continuam assim no destino"))),
     }
 }
