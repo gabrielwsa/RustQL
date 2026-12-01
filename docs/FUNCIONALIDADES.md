@@ -93,6 +93,7 @@ Formatos de exportação no DBeaver: CSV, XML, DbUnit, JSON, HTML, Markdown, SQL
 - [ ] [F3] Copiar tabela entre conexões (banco → banco)
 
 ## 7. Outros módulos do DBeaver (fase 3+ ou fora de escopo)
+- [x] Atualização pelo app (releases do GitHub; AppImage, pacman, apt, dnf/zypper/rpm) e Configurações > Sobre
 - [ ] ERD (`ui.editors.erd`) — diagrama a partir de FKs
 - [ ] Comparação simples de estrutura (`cmp.simple`)
 - [ ] Sessões e locks do servidor (`ui.editors.session`, `ui.editors.locks`)

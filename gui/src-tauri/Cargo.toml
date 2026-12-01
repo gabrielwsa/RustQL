@@ -25,3 +25,7 @@ tokio = { version = "1", features = ["sync", "time", "net", "io-util", "rt", "ma
 russh = "0.65"
 uuid = { version = "1", features = ["v4"] }
 futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
+# atualizações pelos releases do GitHub (TLS pelo mesmo rustls/aws-lc do SQL Server)
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "http2"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+sha2 = "0.11"

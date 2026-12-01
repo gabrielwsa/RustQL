@@ -105,6 +105,21 @@ table.grid { border-collapse: collapse; font-size: var(--grid-font, 14px); }
 .status { padding: 2px 8px; font-size: calc(var(--ui-font, 14px) - 1px); border-top: 1px solid var(--line); min-height: 20px; background: var(--panel); display: flex; justify-content: space-between; gap: 12px; }
 .status .connecting { overflow: hidden; white-space: nowrap; }
 .status .err { color: var(--err); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* atualização: pílula na barra de status */
+.status-right { display: flex; align-items: center; gap: 10px; flex: none; min-width: 0; }
+.upd-pill { display: inline-flex; align-items: center; height: 18px; padding: 0 8px; border: 1px solid var(--accent); border-radius: var(--radius-sm); background: none; color: var(--accent); font-size: inherit; white-space: nowrap; cursor: pointer; }
+.upd-pill:hover { background: color-mix(in srgb, var(--accent) 14%, transparent); }
+.upd-pill.ready { border-color: var(--dev); background: var(--dev); color: #fff; }
+.upd-pill.ready:hover { filter: brightness(1.1); }
+.upd-pill.bad { border-color: var(--err); color: var(--err); }
+.upd-pill.busy { border-color: var(--line); color: var(--muted); cursor: default; }
+.upd-ico { display: inline-block; width: 1.4em; text-align: center; }
+.upd-ico.spin { animation: upd-spin 1s linear infinite; }
+@keyframes upd-spin { to { transform: rotate(360deg); } }
+.about-check { display: flex; align-items: center; gap: 10px; }
+.about-result { overflow-wrap: anywhere; white-space: normal; }
+.about-link { border: none; background: none; padding: 0; height: auto; color: var(--accent); cursor: pointer; }
+.about-link:hover { text-decoration: underline; }
 .err { color: var(--err); }
 .log .log-msg { white-space: pre-wrap; }
 input[type="checkbox"] { accent-color: var(--accent); }

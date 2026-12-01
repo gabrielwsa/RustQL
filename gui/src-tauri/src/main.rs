@@ -15,6 +15,7 @@ mod scripts;
 mod explain;
 mod tunnel;
 mod profiles;
+mod update;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -352,6 +353,8 @@ fn statement_at(script: String, offset: usize) -> Option<Statement> {
 }
 
 fn main() {
+    // TLS do atualizador (reqwest) e do SQL Server: um só provedor (aws-lc) para o processo todo
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let store = ConnectionStore::open(ConnectionStore::default_path())
         .expect("não foi possível ler as conexões salvas");
     let profiles = ProfileStore::open(ProfileStore::default_path()).expect("não foi possível ler os perfis");
@@ -366,6 +369,11 @@ fn main() {
         .manage(history::History::default())
         .manage(completion::CompletionCache::default())
         .manage(scripts::Scripts::default())
+        .manage(update::Updater::new())
+        .setup(|app| {
+            update::start(app.handle().clone());
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             profiles::profiles_init, profiles::save_profile, profiles::delete_profile,
             search::search_objects,
@@ -392,6 +400,8 @@ fn main() {
             statement_at,
             export::export_result,
             edit::edit_script, edit::apply_changes, edit::edit_lookup,
+            update::update_status, update::update_check, update::update_download,
+            update::update_install, update::update_open_page, update::update_open_repo,
         ])
         .run(tauri::generate_context!())
         .expect("erro ao iniciar o dbviwear");

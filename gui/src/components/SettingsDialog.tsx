@@ -5,6 +5,7 @@ import type { ConnectionConfig, Profile } from "../api";
 import { deleteProfile, useProfiles } from "../profiles";
 import { policyLabel, ProfileForm } from "./ProfileEditor";
 import { ask } from "./Confirm";
+import { AboutPane } from "../Update";
 import { ACTIONS, binding, comboOf, conflicts, normalize, type KeyArea } from "../keymap";
 
 // linha do formulário (mesmo padrão do diálogo de conexão)
@@ -159,6 +160,9 @@ export default function SettingsDialog({ onClose, conns = [], onConnsChanged }: 
             <button type="button" className={tab === "keys" ? "on" : ""} onClick={() => setTab("keys")}>
               <span className="set-ico">{"\uf11c"}</span>{t.setKeys}
             </button>
+            <button type="button" className={tab === "about" ? "on" : ""} onClick={() => setTab("about")}>
+              <span className="set-ico">{"\uf05a"}</span>{t.setAbout}
+            </button>
           </nav>
           <div className="set-pane">
             {tab === "appearance" && (
@@ -247,6 +251,12 @@ export default function SettingsDialog({ onClose, conns = [], onConnsChanged }: 
                   <button type="button" disabled={Object.keys(s.keys).length === 0} onClick={() => set({ keys: {} })}>{t.kResetAll}</button>
                 </div>
                 <div className="prof-wrap"><KeysPane keys={s.keys} onChange={(keys) => set({ keys })} /></div>
+              </div>
+            )}
+            {tab === "about" && (
+              <div className="form labels-wide">
+                <div className="f-section">{t.setAbout}</div>
+                <AboutPane />
               </div>
             )}
           </div>

@@ -18,6 +18,25 @@ Baixe o pacote da sua distro em [Releases](../../releases/latest):
 
 Os arquivos são conferíveis pelo `SHA256SUMS` do release.
 
+## Atualizações
+
+O RustQL procura uma versão nova nos releases do GitHub 5 s depois de abrir e a cada 4 h (pré-lançamentos
+`X.Y.Z-algo` são ignorados). Havendo uma, aparece **Atualizar para X** na barra de status; também dá para
+verificar em Configurações > Sobre. Todo download é conferido com o `SHA256SUMS` do release; se não conferir,
+é descartado.
+
+| Instalado como | O que acontece |
+|---|---|
+| AppImage | baixa a nova ao lado da atual, troca o arquivo e abre de novo (sem senha) |
+| pacote do Arch (pacman) | baixa o `.pkg.tar.zst` e instala com `pkexec pacman -U` (pede a senha do sistema) |
+| `.deb` (apt) | baixa e instala com `pkexec apt-get install` |
+| `.rpm` (dnf, zypper ou rpm) | baixa e instala com `pkexec dnf install` / `zypper install` / `rpm -U` |
+| compilado à mão / build de desenvolvimento | só avisa (**Nova versão X - baixar**) e abre a página do release |
+
+Com conexões abertas, scripts abertos ou alterações no grid não gravadas, o app pede confirmação antes de reiniciar.
+Para testar o fluxo: `RUSTQL_UPDATE_API` / `RUSTQL_UPDATE_SITE` apontam para um servidor de teste,
+`RUSTQL_UPDATE_CURRENT` finge outra versão instalada e `APPIMAGE` força o modo AppImage (também no build de desenvolvimento).
+
 ## Lançar uma versão
 
 A tag define a versão; o workflow `.github/workflows/release.yml` compila no Ubuntu 22.04, roda os testes

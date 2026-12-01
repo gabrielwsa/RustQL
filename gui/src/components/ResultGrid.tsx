@@ -15,6 +15,7 @@ import CtxMenu, { MenuEntry } from "../grid/CtxMenu";
 import { ask, policyCheck } from "./Confirm";
 import { keyHint, match, matchArea, useKeymap, withKey } from "../keymap";
 import Spinner from "./Spinner";
+import { setGridPending } from "../Update";
 import RecordView from "./RecordView";
 import ValuePanel from "./ValuePanel";
 import GridExport from "./GridExport";
@@ -241,6 +242,10 @@ export default function ResultGrid(props: Props) {
   const rowAt = (vr: number): Value[] => r.columns.map((_, c) => shownAt(vr, c));
 
   const pending = Object.keys(edits).filter((k) => !deleted.has(Number(k))).length + deleted.size + added.length;
+  // aviso antes de reiniciar para atualizar
+  const pendKey = useMemo(() => Symbol("grid"), []);
+  useEffect(() => { setGridPending(pendKey, pending); }, [pendKey, pending]);
+  useEffect(() => () => setGridPending(pendKey, 0), [pendKey]);
 
   /** colunas visíveis tocadas pela seleção (ou a ativa) */
   const selCols = (): number[] => {

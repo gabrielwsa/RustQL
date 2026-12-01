@@ -14,6 +14,7 @@ import { ask, ConfirmHost, inform } from "./components/Confirm";
 import { t } from "./i18n";
 import { initProfiles } from "./profiles";
 import { binding, match, useKeymap, withKey } from "./keymap";
+import { fmt, gridPendingTotal, updateApi, UpdatePill, useUpdate } from "./Update";
 
 interface ScriptTab { id: number; title: string; connId: string | null; text: string; autorun: boolean; entity?: string[]; dataOf?: string; data?: { path: string[]; where: string; orderBy: string } }
 
@@ -225,6 +226,20 @@ export default function App() {
   const patchTab = (id: number, p: Partial<ScriptTab>) =>
     setTabs((ts) => ts.map((x) => (x.id === id ? { ...x, ...p } : x)));
 
+  // atualização: confirma antes de reiniciar se houver trabalho aberto
+  const update = useUpdate();
+  const restartToUpdate = async () => {
+    const scripts = tabs.filter((x) => !x.data && !x.entity && x.text.trim()).length;
+    const edits = gridPendingTotal();
+    const lose = [
+      connected.size && fmt(t.updLoseConns, { n: connected.size }),
+      scripts && fmt(t.updLoseScripts, { n: scripts }),
+      edits && fmt(t.updLoseEdits, { n: edits }),
+    ].filter(Boolean);
+    if (lose.length && !(await ask(`${t.updRestartQ}\n\n${lose.join("\n")}`))) return;
+    void updateApi.install();
+  };
+
   const tab: ScriptTab | undefined = tabs.find((x) => x.id === active) ?? tabs[0];
   useKeymap();
   const tabConn = (tab && conns.find((c) => c.id === tab.connId)) ?? null;
@@ -297,7 +312,10 @@ export default function App() {
         />}
         <footer className="status">
           <span className={connecting.size ? "connecting" : "err"}>{status}</span>
-          <span className="muted">{tabConn && connected.get(tabConn.id)?.split(" on ")[0]}</span>
+          <span className="status-right">
+            <span className="muted">{tabConn && connected.get(tabConn.id)?.split(" on ")[0]}</span>
+            <UpdatePill s={update} onRestart={restartToUpdate} />
+          </span>
         </footer>
       </main>
       {editing && (
