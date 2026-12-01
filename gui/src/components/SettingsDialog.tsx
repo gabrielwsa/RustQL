@@ -68,6 +68,13 @@ const AREAS: [KeyArea, () => string][] = [["general", () => t.kGeneral], ["edito
 /** Atalhos: clique grava a próxima combinação; Esc cancela, Backspace limpa. */
 function KeysPane({ keys, onChange }: { keys: Record<string, string>; onChange(k: Record<string, string>): void }) {
   const [rec, setRec] = useState<string | null>(null);
+  const [q, setQ] = useState("");
+  // busca pelo nome da ação ou pela tecla (ex.: "ctrl+s", "colar")
+  const hit = (a: (typeof ACTIONS)[number]) => {
+    const s = q.trim().toLowerCase().replace(/\s+/g, "");
+    if (!s) return true;
+    return a.label().toLowerCase().replace(/\s+/g, "").includes(s) || binding(a.id, keys).toLowerCase().replace(/\s+/g, "").includes(s);
+  };
   const setKey = (id: string, combo: string | null) => {
     const n = { ...keys };
     const def = normalize(ACTIONS.find((a) => a.id === id)?.def ?? "");
@@ -87,10 +94,16 @@ function KeysPane({ keys, onChange }: { keys: Record<string, string>; onChange(k
   };
   return (
     <div className="keys-pane">
-      {AREAS.map(([area, label]) => (
+      <div className="keys-search">
+        <span className="muted">{"\uf002"}</span>
+        <input autoFocus value={q} spellCheck={false} placeholder={t.keysSearch} onChange={(e) => setQ(e.target.value)}
+          onKeyDown={(e) => { if (e.key === "Escape" && q) { e.preventDefault(); e.stopPropagation(); setQ(""); } }} />
+      </div>
+      {ACTIONS.filter(hit).length === 0 && <div className="muted pad">{t.keysNone}</div>}
+      {AREAS.filter(([area]) => ACTIONS.some((a) => a.area === area && hit(a))).map(([area, label]) => (
         <div key={area} className="keys-group">
           <div className="f-section">{label()}</div>
-          {ACTIONS.filter((a) => a.area === area).map((a) => {
+          {ACTIONS.filter((a) => a.area === area && hit(a)).map((a) => {
             const b = binding(a.id, keys);
             const cf = conflicts(a.id, keys);
             const custom = keys[a.id] !== undefined;

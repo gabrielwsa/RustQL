@@ -3,6 +3,8 @@ import { api, ConnectionConfig, DriverInfo, PASSWORD_REQUIRED, qualifiedName, UN
 import Navigator from "./components/Navigator";
 import QuickOpen, { type Hit } from "./components/QuickOpen";
 import DataTab from "./components/DataTab";
+import ScriptsPanel from "./components/ScriptsPanel";
+import ScriptPicker from "./components/ScriptPicker";
 import { Logo } from "./components/Logo";
 import { settings } from "./settings";
 import EntityEditor from "./components/EntityEditor";
@@ -14,15 +16,16 @@ import { ask, ConfirmHost, inform } from "./components/Confirm";
 import { t } from "./i18n";
 import { initProfiles } from "./profiles";
 import { binding, match, useKeymap, withKey } from "./keymap";
-import { fmt, gridPendingTotal, updateApi, UpdatePill, useUpdate } from "./Update";
+import { fmt, gridPendingTotal, pendingTabs, updateApi, UpdatePill, useUpdate } from "./Update";
+import { TabIdContext } from "./tabctx";
 
-interface ScriptTab { id: number; title: string; connId: string | null; text: string; autorun: boolean; entity?: string[]; dataOf?: string; data?: { path: string[]; where: string; orderBy: string } }
+interface ScriptTab { id: number; title: string; connId: string | null; text: string; savedText: string; path?: string; autorun: boolean; entity?: string[]; dataOf?: string; data?: { path: string[]; where: string; orderBy: string } }
 
 // id único mesmo após hot-reload (o contador do módulo reinicia, o timestamp não)
 let tabSeq = 0;
 const newTab = (connId: string | null, title?: string, text = "", autorun = false): ScriptTab => {
   tabSeq++;
-  return { id: Date.now() * 1000 + tabSeq, title: title ?? `Script-${tabSeq}`, connId, text, autorun };
+  return { id: Date.now() * 1000 + tabSeq, title: title ?? `Script-${tabSeq}`, connId, text, savedText: text, autorun };
 };
 
 const SIDE_DEFAULT = 300;
@@ -148,14 +151,27 @@ export default function App() {
     setActive(tab.id);
   };
 
-  const viewData = (c: ConnectionConfig, path: string[]) => {
+  const viewData = (c: ConnectionConfig, path: string[], where = "") => {
     const name = qualifiedName(c.driver, path, c.properties);
-    // uma aba de dados por tabela: clicar de novo só ativa a aba
-    const key = `${c.id}\u0000${path.join("\u0000")}`;
+    // uma aba de dados por tabela (e por filtro inicial): clicar de novo só ativa a aba
+    const key = `${c.id}\u0000${path.join("\u0000")}\u0000${where}`;
     const same = tabs.find((x) => x.dataOf === key);
     if (same) return setActive(same.id);
-    openTab({ ...newTab(c.id, path[path.length - 1], `SELECT * FROM ${name}`), dataOf: key, data: { path, where: "", orderBy: "" } });
+    const title = path[path.length - 1];
+    openTab({ ...newTab(c.id, title, `SELECT * FROM ${name}`), dataOf: key, data: { path, where, orderBy: "" } });
   };
+  // FK no grid: abre a tabela referenciada já filtrada
+  const viewDataRef = useRef(viewData);
+  viewDataRef.current = viewData;
+  useEffect(() => {
+    const h = (e: Event) => {
+      const d = (e as CustomEvent<{ connId: string; path: string[]; where: string }>).detail;
+      const c = conns.find((x) => x.id === d.connId);
+      if (c) viewDataRef.current(c, d.path, d.where);
+    };
+    window.addEventListener("rustql:open-data", h);
+    return () => window.removeEventListener("rustql:open-data", h);
+  }, [conns]);
 
   const showDdl = async (c: ConnectionConfig, path: string[]) => {
     try {
@@ -165,9 +181,17 @@ export default function App() {
 
   // atalhos gerais (Configurações > Atalhos); Ctrl+K: busca de tabelas em todas as conexões abertas
   const [quick, setQuick] = useState(false);
+  const [picker, setPicker] = useState(false);
+  // abre um .sql da pasta de scripts (ou ativa a aba onde já está)
+  const openScriptFile = (f: { name: string; path: string; text: string }) => {
+    const same = tabs.find((x) => x.path === f.path);
+    if (same) return setActive(same.id);
+    openTab({ ...newTab(selected ?? tab?.connId ?? null, f.name.replace(/\.sql$/i, ""), f.text), path: f.path });
+  };
   const globalRef = useRef<(id: string) => void>(() => {});
   globalRef.current = (id: string) => {
     if (id === "app.quickOpen") setQuick((v) => !v);
+    else if (id === "app.scripts") setPicker((v) => !v);
     else if (id === "app.newScript") openTab(newTab(selected ?? tab?.connId ?? null));
     else if (id === "app.closeTab") closeTab(active);
   };
@@ -176,8 +200,11 @@ export default function App() {
       const el = document.activeElement as HTMLElement | null;
       // diálogo aberto (menos a própria busca rápida): atalhos gerais não valem
       const dlg = el?.closest(".overlay");
-      const id = ["app.quickOpen", "app.newScript", "app.closeTab"].find((x) => match(e, x));
-      if (!id || (dlg && !(id === "app.quickOpen" && dlg.classList.contains("qo-overlay")))) return;
+      const id = ["app.quickOpen", "app.scripts", "app.newScript", "app.closeTab"].find((x) => match(e, x));
+      // F3 de novo fecha a busca de scripts; Ctrl+K a de tabelas
+      const own = dlg && ((id === "app.quickOpen" && dlg.classList.contains("qo-overlay") && !dlg.classList.contains("sp-overlay"))
+        || (id === "app.scripts" && dlg.classList.contains("sp-overlay")));
+      if (!id || (dlg && !own)) return;
       e.preventDefault();
       e.stopPropagation();
       globalRef.current(id);
@@ -240,6 +267,31 @@ export default function App() {
     void updateApi.install();
   };
 
+  // abas com algo não salvo: script alterado desde a última gravação ou grid com alterações pendentes
+  const [gridDirty, setGridDirty] = useState<Set<number>>(new Set());
+  useEffect(() => {
+    const h = () => setGridDirty((cur) => {
+      const n = pendingTabs();
+      return n.size === cur.size && [...n].every((x) => cur.has(x)) ? cur : n;
+    });
+    h();
+    window.addEventListener("rustql:pending", h);
+    return () => window.removeEventListener("rustql:pending", h);
+  }, []);
+  const isDirty = (x: ScriptTab) => gridDirty.has(x.id) || (!x.data && !x.entity && x.text !== x.savedText);
+  // F3 pelo botão do painel de scripts
+  useEffect(() => {
+    const h = () => setPicker(true);
+    window.addEventListener("rustql:scripts-picker", h);
+    return () => window.removeEventListener("rustql:scripts-picker", h);
+  }, []);
+  // Ctrl+K pelo botão do navegador
+  useEffect(() => {
+    const h = () => setQuick(true);
+    window.addEventListener("rustql:quick-open", h);
+    return () => window.removeEventListener("rustql:quick-open", h);
+  }, []);
+
   const tab: ScriptTab | undefined = tabs.find((x) => x.id === active) ?? tabs[0];
   useKeymap();
   const tabConn = (tab && conns.find((c) => c.id === tab.connId)) ?? null;
@@ -266,6 +318,13 @@ export default function App() {
           onConnChanged={reload}
           onError={fail}
         />
+        <ScriptsPanel
+          openPaths={new Set(tabs.flatMap((x) => (x.path ? [x.path] : [])))}
+          onOpen={openScriptFile}
+          onNew={() => openTab(newTab(selected ?? tab?.connId ?? null))}
+          onRenamed={(old, f) => setTabs((ts) => ts.map((x) => (x.path === old ? { ...x, path: f.path, title: f.name.replace(/\.sql$/i, "") } : x)))}
+          onError={fail}
+        />
       </aside>
       <div className="splitter" title={t.resizeHint} onMouseDown={startResize} onDoubleClick={() => saveSideW(SIDE_DEFAULT)} />
       <main className="main">
@@ -273,12 +332,14 @@ export default function App() {
           {tabs.map((x) => (
             <div key={x.id} className={"tab" + (x.id === active ? " active" : "")} onClick={() => setActive(x.id)}
               onAuxClick={(e) => e.button === 1 && closeTab(x.id)}>
-              <span>{x.title}</span>
+              <span title={x.data?.where ? `WHERE ${x.data.where}` : undefined}>{x.title}</span>
+              {isDirty(x) && <span className="tab-dirty" title={t.tabUnsaved}>*</span>}
               <button className="icon" onClick={(e) => { e.stopPropagation(); closeTab(x.id); }}>{"\uf00d"}</button>
             </div>
           ))}
           <button className="icon" title={withKey(t.newScript, "app.newScript")} onClick={() => openTab(newTab(selected ?? tab?.connId ?? null))}>{"\uf067"}</button>
         </div>
+        <TabIdContext.Provider value={tab?.id ?? null}>
         {!tab ? (
           <div className="home">
             <Logo size={96} />
@@ -286,6 +347,7 @@ export default function App() {
             <div className="home-keys muted">
               <button className="link" onClick={() => openTab(newTab(selected))}>{t.newScript}</button><kbd>{binding("app.newScript")}</kbd>
               <button className="link" onClick={() => setQuick(true)}>{t.homeSearch}</button><kbd>{binding("app.quickOpen")}</kbd>
+              <button className="link" onClick={() => setPicker(true)}>{t.kScripts}</button><kbd>{binding("app.scripts")}</kbd>
             </div>
           </div>
         ) : tab.data ? tabConn && (
@@ -308,8 +370,12 @@ export default function App() {
           onAutorunDone={() => patchTab(tab.id, { autorun: false })}
           tabId={tab.id}
           onTitle={(title) => patchTab(tab.id, { title })}
+          onSaved={(text, path) => patchTab(tab.id, { text, savedText: text, ...(path ? { path } : {}) })}
+          title={tab.title}
+          path={tab.path ?? null}
           onOpenScript={(title, text) => { const nt = newTab(tab.connId, title, text); openTab(nt); return nt.id; }}
         />}
+        </TabIdContext.Provider>
         <footer className="status">
           <span className={connecting.size ? "connecting" : "err"}>{status}</span>
           <span className="status-right">
@@ -337,6 +403,8 @@ export default function App() {
           onSubmit={(pw, remember) => doConnect(askingSsh.conn, askingSsh.password, remember, { password: pw })}
         />
       )}
+      {picker && <ScriptPicker openPaths={new Set(tabs.flatMap((x) => (x.path ? [x.path] : [])))} onOpen={openScriptFile}
+        onClose={() => setPicker(false)} onError={fail} />}
       {quick && <QuickOpen connectedCount={connected.size} conns={conns} onOpen={openHit} onClose={() => setQuick(false)} />}
       <ConfirmHost />
       {asking && (

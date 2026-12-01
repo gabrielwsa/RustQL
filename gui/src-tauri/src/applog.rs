@@ -1,4 +1,4 @@
-//! Log de diagnóstico em `~/.cache/dbviwear/app.log` (só comando, conexão,
+//! Log de diagnóstico em `~/.cache/RustQL/app.log` (só comando, conexão,
 //! duração e erro; nunca senhas nem dados).
 
 use std::io::Write;
@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 fn path() -> Option<PathBuf> {
-    let d = dirs::cache_dir()?.join("dbviwear");
+    let d = dbviwear_core::paths::cache_dir();
     std::fs::create_dir_all(&d).ok()?;
     Some(d.join("app.log"))
 }

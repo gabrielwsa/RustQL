@@ -1,5 +1,7 @@
+import type { ResultFk } from "../grid/edit";
 import { save, settings, subscribe } from "../settings";
-import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import { useContext, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import { TabIdContext } from "../tabctx";
 import { api, DriverKind, QueryResult, Value } from "../api";
 import { t } from "../i18n";
 import { cellText, CopyFormat, countSql, formatRows, isQuerySql, plain, sourceTable } from "../grid/format";
@@ -106,6 +108,35 @@ function PageSize() {
 /** canvas reaproveitado para medir texto */
 let canvas: HTMLCanvasElement | undefined;
 
+/** ícone pelo tipo da coluna */
+function typeIcon(type: string): string {
+  const x = type.toLowerCase();
+  if (/bool|bit\b/.test(x)) return "\uf205";
+  if (/uuid|uniqueidentifier/.test(x)) return "\uf084";
+  if (/json|xml/.test(x)) return "\uf121";
+  if (/timestamp|datetime|date/.test(x)) return "\uf073";
+  if (/time/.test(x)) return "\uf017";
+  if (/int|dec|num|float|double|real|money|serial/.test(x)) return "\uf292";
+  if (/blob|binary|bytea|image|graphic/.test(x)) return "\uf15b";
+  return "\uf031";
+}
+/** largura do texto na fonte do grid (cache) */
+const textW = (() => {
+  const cache = new Map<string, number>();
+  return (s: string, font: string) => {
+    const k = font + "\u0000" + s;
+    let w = cache.get(k);
+    if (w == null) {
+      const ctx = (canvas ??= document.createElement("canvas")).getContext("2d");
+      if (!ctx) return s.length * 8;
+      ctx.font = font;
+      w = ctx.measureText(s).width;
+      cache.set(k, w);
+    }
+    return w;
+  };
+})();
+
 export default function ResultGrid(props: Props) {
   const { r: base, busy, onFetchMore, onFetchAll, sql, connId, dialect, onServerSort, onServerFilter, serverSort, serverFiltered, onRefresh } = props;
   useKeymap(); // dicas dos menus seguem os atalhos configurados
@@ -136,11 +167,15 @@ export default function ResultGrid(props: Props) {
   const [over, setOver] = useState<QueryResult | null>(null); // resultado relido depois de salvar
   const r = over ?? base;
   const [meta, setMeta] = useState<EditMeta | null>(null);
+  // chaves estrangeiras da tabela de origem (mesmo em resultado só leitura)
+  const [fks, setFks] = useState<ResultFk[]>([]);
+  const fkOf = (c: number) => fks.find((f) => f.cols.includes(c));
+  const fkCols = useMemo(() => new Set(fks.flatMap((f) => f.cols)), [fks]);
   const [roHint, setRoHint] = useState<string | null>(null);
   const [edits, setEdits] = useState<Edits>({});
   const [deleted, setDeleted] = useState<Set<number>>(() => new Set());
   const [added, setAdded] = useState<NewRow[]>([]);
-  const [editing, setEditing] = useState<{ cell: Cell; text: string } | null>(null);
+  const [editing, setEditing] = useState<{ cell: Cell; text: string; also?: Cell[] } | null>(null);
   const [saving, setSaving] = useState(false);
   const [script, setScript] = useState<string | null>(null);
   // estado atual da célula em edição (o blur pode chegar depois do Enter/Escape)
@@ -168,9 +203,10 @@ export default function ResultGrid(props: Props) {
     let dead = false;
     setMeta(null);
     setRoHint(null);
+    setFks([]);
     if (!sql || !connId || !table || ncols === 0) return;
     loadEditMeta(connId, sql, table, colKey.split("\u0001"))
-      .then((m) => { if (!dead) { if ("ro" in m) setRoHint(m.ro); else setMeta(m); } })
+      .then((m) => { if (!dead) { setFks(m.fks ?? []); if ("ro" in m) setRoHint(m.ro); else setMeta(m); } })
       .catch(() => { if (!dead) setRoHint(t.geRoTable); });
     return () => { dead = true; };
   }, [connId, sql, table, colKey, ncols]);
@@ -244,7 +280,10 @@ export default function ResultGrid(props: Props) {
   const pending = Object.keys(edits).filter((k) => !deleted.has(Number(k))).length + deleted.size + added.length;
   // aviso antes de reiniciar para atualizar
   const pendKey = useMemo(() => Symbol("grid"), []);
-  useEffect(() => { setGridPending(pendKey, pending); }, [pendKey, pending]);
+  const tabId = useContext(TabIdContext);
+  // informa sempre que renderiza com mudança (barato): resiste a hot-reload e troca de aba
+  useEffect(() => { setGridPending(pendKey, pending, tabId); });
+  useEffect(() => () => setGridPending(pendKey, 0), [pendKey]);
   useEffect(() => () => setGridPending(pendKey, 0), [pendKey]);
 
   /** colunas visíveis tocadas pela seleção (ou a ativa) */
@@ -294,6 +333,13 @@ export default function ResultGrid(props: Props) {
     } catch {
       flash(t.gridCopyFail, true);
     }
+  };
+
+  /** recortar: copia e deixa as células (que aceitam NULL) como NULL */
+  const cut = async () => {
+    if (!meta) { await copy("tsv"); if (roHint) flash(roHint); return; }
+    await copy("tsv");
+    setNullSelected();
   };
 
   const copyText = async (text: string) => {
@@ -352,7 +398,12 @@ export default function ResultGrid(props: Props) {
     if (cell.r >= nRows || isDeleted(cell.r) || !editableCol(cell.c)) return;
     const v = valueAt(cell.r, cell.c);
     if (v?.t === "bytes") { flash(t.geBinNoEdit); return; }
-    setEditing({ cell, text: typed ?? (v && v.t !== "default" && v.t !== "expr" ? plain(v) ?? "" : "") });
+    // várias células selecionadas (incluindo esta): o valor digitado vai para todas
+    const sel = targetCells();
+    const also = sel.length > 1 && sel.some((x) => x.r === cell.r && x.c === cell.c)
+      ? sel.filter((x) => !(x.r === cell.r && x.c === cell.c) && !isDeleted(x.r) && editableCol(x.c) && valueAt(x.r, x.c)?.t !== "bytes")
+      : undefined;
+    setEditing({ cell, also, text: typed ?? (v && v.t !== "default" && v.t !== "expr" ? plain(v) ?? "" : "") });
   };
 
   /** grava vários valores de uma vez; undefined = volta ao original (linha nova: padrão) */
@@ -395,10 +446,10 @@ export default function ResultGrid(props: Props) {
     const ed = editRef.current;
     if (!ed) return;
     editRef.current = null;
-    const { cell, text } = ed;
-    setMany([{ cell, v: parseInput(text, r.columns[cell.c].type_name, origAt(cell.r, cell.c)) }]);
+    const { cell, text, also } = ed;
+    setMany([cell, ...(also ?? [])].map((x) => ({ cell: x, v: parseInput(text, r.columns[x.c].type_name, origAt(x.r, x.c)) })));
     setEditing(null);
-    if (move) {
+    if (move && !also?.length) {
       const next = { r: Math.min(nRows - 1, Math.max(0, cell.r + move[0])), c: stepCol(cell.c, move[1]) };
       pick(next, PLAIN);
       scrollTo(next.r, next.c);
@@ -667,6 +718,44 @@ export default function ResultGrid(props: Props) {
     hideCols(empty);
   };
 
+  // largura inicial fixa por coluna (cabeçalho + primeiras linhas, com folga): não "pula" ao rolar
+  useEffect(() => {
+    const tbl = wrap.current?.querySelector("table");
+    const ctx = (canvas ??= document.createElement("canvas")).getContext("2d");
+    if (!tbl || !ctx) return;
+    const cs = getComputedStyle(tbl);
+    ctx.font = `${cs.fontSize} ${cs.fontFamily}`;
+    const lim = Math.min(r.rows.length, 300);
+    setWidths((w) => {
+      let next: Record<number, number> | null = null;
+      r.columns.forEach((col, c) => {
+        if (w[c]) return; // já medida ou ajustada pelo usuário
+        // cabeçalho, "[padrão]" das linhas novas e os valores
+        let max = Math.max(ctx.measureText(col.name).width + 76, ctx.measureText(t.geDefault).width + 28);
+        for (let ri = 0; ri < lim; ri++) max = Math.max(max, ctx.measureText(cellText(r.rows[ri][c])).width + 28);
+        (next ??= { ...w })[c] = Math.round(Math.min(420, Math.max(60, max)));
+      });
+      return next ?? w;
+    });
+  }, [r, colKey]);
+
+  // arrastar a borda direita do cabeçalho muda a largura; duplo clique ajusta ao conteúdo
+  const startColResize = (e: React.MouseEvent, c: number) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const th = (e.currentTarget as HTMLElement).parentElement as HTMLElement;
+    const x0 = e.clientX, w0 = th.getBoundingClientRect().width;
+    document.body.classList.add("resizing");
+    const move = (ev: MouseEvent) => setWidths((w) => ({ ...w, [c]: Math.max(40, Math.round(w0 + ev.clientX - x0)) }));
+    const up = () => {
+      document.body.classList.remove("resizing");
+      window.removeEventListener("mousemove", move);
+      window.removeEventListener("mouseup", up);
+    };
+    window.addEventListener("mousemove", move);
+    window.addEventListener("mouseup", up);
+  };
+
   /** largura pelo maior texto da coluna (até 5000 linhas) */
   const fitCols = (cols: number[]) => {
     const tbl = wrap.current?.querySelector("table");
@@ -692,6 +781,29 @@ export default function ResultGrid(props: Props) {
       return next;
     });
   };
+
+  /** abre a tabela referenciada pela FK da célula, filtrada pelo valor da linha */
+  const openForeign = (cell: Cell | null = active) => {
+    if (!cell || !connId) return;
+    const fk = fkOf(cell.c);
+    if (!fk) { flash(t.fkNone); return; }
+    const conds: string[] = [];
+    for (let k = 0; k < fk.cols.length; k++) {
+      const v = valueAt(cell.r, fk.cols[k]);
+      if (!v || v.t === "null" || v.t === "default" || v.t === "expr") { flash(t.fkNull); return; }
+      conds.push(condition(dialect, { name: fk.refCols[k], type_name: r.columns[fk.cols[k]].type_name }, "eq", v as Value));
+    }
+    window.dispatchEvent(new CustomEvent("rustql:open-data", { detail: { connId, path: fk.refPath, where: conds.join(" AND ") } }));
+  };
+
+  /** Ctrl+G: busca de coluna no canto do grid */
+  const openJump = () => {
+    const b = wrap.current?.getBoundingClientRect();
+    setMenu(null);
+    setJump({ x: (b?.left ?? 100) + 40, y: (b?.top ?? 100) + 26, q: "" });
+    setJumpSel(0);
+  };
+  const [jumpSel, setJumpSel] = useState(0);
 
   const goToColumn = (c: number) => {
     setJump(null);
@@ -724,6 +836,13 @@ export default function ResultGrid(props: Props) {
     if (e.button === 2) {
       if (!inRects(rects, cell.r, cell.c)) pick(cell, PLAIN);
       else setActive(cell);
+      return;
+    }
+    // Ctrl+clique em célula de chave estrangeira: abre a tabela referenciada
+    if (e.button === 0 && (e.ctrlKey || e.metaKey) && !e.shiftKey && fkOf(cell.c)) {
+      e.preventDefault();
+      pick(cell, PLAIN);
+      openForeign(cell);
       return;
     }
     if (e.button !== 0) return;
@@ -809,7 +928,10 @@ export default function ResultGrid(props: Props) {
     // ação do grid: não sobe para a aba/editor
     const run = (f: () => void) => { e.preventDefault(); e.stopPropagation(); f(); };
     if (id === "grid.selectAll") return run(selectAll);
+    if (id === "grid.goToColumn" && !record) return run(openJump);
+    if (id === "grid.openForeign") return run(() => openForeign());
     if (id === "grid.copy") return run(() => copy("tsv"));
+    if (id === "grid.cut" && !record) return run(cut);
     if (id === "grid.copyHeader") return run(() => copy("tsv", true));
     if (id === "grid.paste" && !record) return run(paste);
     if (id === "grid.record") return run(() => setRecord((x) => !x));
@@ -906,7 +1028,7 @@ export default function ResultGrid(props: Props) {
     { label: t.gmHideEmpty, onClick: hideEmpty },
     "sep",
     { label: t.gmFit, icon: "\uf07e", disabled: cols.length === 0, onClick: () => fitCols(cols) },
-    { label: t.gmGoCol, icon: "\uf002", onClick: () => setJump({ x: menu?.x ?? 100, y: menu?.y ?? 100, q: "" }) },
+    { label: t.gmGoCol, icon: "\uf002", keys: keyHint("grid.goToColumn"), onClick: () => { setJump({ x: menu?.x ?? 100, y: menu?.y ?? 100, q: "" }); setJumpSel(0); } },
   ];
 
   const viewItems: MenuEntry[] = [
@@ -926,7 +1048,11 @@ export default function ResultGrid(props: Props) {
     const cols = selCols();
     const ri = layout[cell.r] && "ri" in layout[cell.r] ? (layout[cell.r] as { ri: number }).ri : -1;
     const filterVal = ri >= 0 ? r.rows[ri][cell.c] : shownAt(cell.r, cell.c);
+    const fk = fkOf(cell.c);
     return [
+      // FK: abre a tabela referenciada
+      fk && { label: `${t.fkOpen} ${fk.refTable}`, icon: "\uf0c1", keys: keyHint("grid.openForeign"), onClick: () => openForeign(cell) },
+      fk && "sep",
       // Editar
       meta && { label: t.geEditCell, icon: "\uf044", keys: keyHint("grid.edit"), disabled: !activeOk, onClick: () => startEdit(cell) },
       meta && { label: t.geSetNull, keys: keyHint("grid.setNull"), icon: "\u2205", disabled: editT.length === 0 || !anyNullable, title: anyNullable ? undefined : t.gmNotNull, onClick: setNullSelected },
@@ -944,6 +1070,7 @@ export default function ResultGrid(props: Props) {
       ] },
       "sep",
       // Copiar
+      meta && { label: t.gmCut, icon: "\uf0c4", keys: keyHint("grid.cut"), disabled: editT.length === 0 || !anyNullable, onClick: cut },
       { label: t.gridCopy, icon: "\uf0c5", keys: keyHint("grid.copy"), onClick: () => copy("tsv") },
       { label: t.gridCopyHeader, keys: keyHint("grid.copyHeader"), onClick: () => copy("tsv", true) },
       { label: t.gridCopyAs, sub: COPY_AS.map((x) => ({ label: x.label, onClick: () => copy(x.f) })) },
@@ -978,12 +1105,13 @@ export default function ResultGrid(props: Props) {
       { label: t.gmHideCols, icon: "\uf070", disabled: cols.length >= visCols.length, onClick: () => hideCols(cols) },
       hidden.size > 0 && { label: t.gmShowAll, icon: "\uf06e", onClick: () => setHidden(new Set()) },
       { label: t.gmFit, icon: "\uf07e", onClick: () => fitCols(cols) },
-      { label: t.gmGoCol, icon: "\uf002", onClick: () => setJump({ x: menu?.x ?? 100, y: menu?.y ?? 100, q: "" }) },
+      { label: t.gmGoCol, icon: "\uf002", keys: keyHint("grid.goToColumn"), onClick: () => { setJump({ x: menu?.x ?? 100, y: menu?.y ?? 100, q: "" }); setJumpSel(0); } },
       "sep",
       { label: t.gmCopyName, icon: "\uf0c5", onClick: () => copyText(cols.map((x) => r.columns[x].name).join(", ")) },
     ];
   };
 
+  const gridFont = () => { const tbl = wrap.current?.querySelector("table"); if (!tbl) return null; const cs = getComputedStyle(tbl); return `${cs.fontSize} ${cs.fontFamily}`; };
   const wstyle = (c: number) => { const w = widths[c]; return w ? { width: w, minWidth: w, maxWidth: w } : undefined; };
 
   const renderRow = (vr: number) => {
@@ -1003,6 +1131,7 @@ export default function ResultGrid(props: Props) {
           if (rects.length && inRects(rects, vr, j)) cls += " sel";
           if (active && active.r === vr && active.c === j) cls += " act";
           if ((rowEdits && j in rowEdits) || (isNew && v !== undefined)) cls += " dirty";
+          if (fkCols.has(j)) cls += " fk";
           if (editing && editing.cell.r === vr && editing.cell.c === j) {
             return (
               <td key={j} data-c={j} className="editing" style={wstyle(j)}>
@@ -1028,9 +1157,14 @@ export default function ResultGrid(props: Props) {
   return (
     <div className="grid-box" ref={box}>
       <div className="grid-tools">
-        <span className="glyph muted">{"\uf0b0"}</span>
-        <input className="grid-filter" placeholder={t.gridFilter} value={quick} spellCheck={false}
-          onChange={(e) => setQuick(e.target.value)} onKeyDown={(e) => { if (e.key === "Escape") setQuick(""); }} />
+        <label className={"grid-filter-box" + (quick ? " on" : "")} title={t.gridFilterHint}>
+          <span className="gf-ic">{"\uf002"}</span>
+          <input className="grid-filter" placeholder={t.gridFilter} value={quick} spellCheck={false}
+            onChange={(e) => setQuick(e.target.value)}
+            onKeyDown={(e) => { if (e.key === "Escape" && quick) { e.stopPropagation(); setQuick(""); } }} />
+          {quick && <span className="gf-count">{view.length}/{r.rows.length}</span>}
+          {quick && <button type="button" className="gf-clear" title={t.gridClearFilters} onClick={() => setQuick("")}>{"\uf00d"}</button>}
+        </label>
         {filters.map((f) => (
           <span key={f.col} className="chip">
             {r.columns[f.col]?.name} {filterLabel(f.op, f.value)}
@@ -1068,7 +1202,7 @@ export default function ResultGrid(props: Props) {
             onCol={(c) => pick({ r: recordPos, c }, PLAIN)} />
         ) : (
           <div className="grid-wrap" ref={wrap} tabIndex={0} onScroll={(e) => setTop(e.currentTarget.scrollTop)}>
-            <table className="grid">
+            <table className="grid" style={{ ["--rn-w" as string]: `${Math.max(3, String(r.rows.length + added.length).length) + 2.2}ch` }}>
               <thead onMouseDown={onHeadDown} onContextMenu={onHeadContext}>
                 <tr>
                   <th className="rownum" title={t.gridSelectAll} onClick={selectAll}>#</th>
@@ -1079,13 +1213,33 @@ export default function ResultGrid(props: Props) {
                       <th key={i} data-c={i} title={`${c.type_name}\n${t.gmColHint}`} style={wstyle(i)}
                         className={(colSelected(i) ? "sel" : "") + (d ? " sorted" : "")}>
                         <span className="th-in">
+                          {(() => {
+                            const fk = fkOf(i);
+                            const pk = meta?.cols[i]?.pk;
+                            return fk
+                              ? <span className="th-ic fk" title={`FK ${fk.name} -> ${fk.refTable}(${fk.refCols.join(", ")})\n${c.type_name}`}>{"\uf0c1"}</span>
+                              : pk
+                                ? <span className="th-ic pk" title={`PK\n${c.type_name}`}>{"\uf084"}</span>
+                                : <span className="th-ic" title={c.type_name}>{typeIcon(c.type_name)}</span>;
+                          })()}
                           <span className="th-name">{c.name}</span>
+                          {(() => {
+                            // tipo por extenso só se couber na largura da coluna
+                            const w = widths[i], font = gridFont();
+                            if (!w || !font || !c.type_name) return null;
+                            const need = textW(c.name, font) + textW(c.type_name, font) * 0.86 + 60;
+                            return need <= w ? <span className="th-type">{c.type_name.toLowerCase()}</span> : null;
+                          })()}
                           <span className={"sort-btn" + (d ? " on" : "")} title={t.gmSortBtn}
                             onMouseDown={(e) => e.stopPropagation()}
                             onClick={(e) => { e.stopPropagation(); cycleSort(i); }}>
                             {d === "asc" ? "\uf0de" : d === "desc" ? "\uf0dd" : "\uf0dc"}
                           </span>
                         </span>
+                        <span className="col-rs" title={t.gmColResize}
+                          onMouseDown={(e) => startColResize(e, i)}
+                          onClick={(e) => e.stopPropagation()}
+                          onDoubleClick={(e) => { e.stopPropagation(); fitCols([i]); }} />
                       </th>
                     );
                   })}
@@ -1138,13 +1292,16 @@ export default function ResultGrid(props: Props) {
         <div className="gm-menu col-jump" style={{ left: Math.min(jump.x, window.innerWidth - 300), top: Math.min(jump.y, window.innerHeight - 380) }}
           onMouseDown={(e) => e.stopPropagation()}>
           <input autoFocus spellCheck={false} placeholder={t.gmGoColPh} value={jump.q}
-            onChange={(e) => setJump({ ...jump, q: e.target.value })}
+            onChange={(e) => { setJump({ ...jump, q: e.target.value }); setJumpSel(0); }}
             onKeyDown={(e) => {
+              e.stopPropagation();
               if (e.key === "Escape") { e.preventDefault(); setJump(null); wrap.current?.focus(); }
-              else if (e.key === "Enter" && jumpList.length) { e.preventDefault(); goToColumn(jumpList[0].i); }
+              else if (e.key === "ArrowDown") { e.preventDefault(); setJumpSel((i) => Math.min(jumpList.length - 1, i + 1)); }
+              else if (e.key === "ArrowUp") { e.preventDefault(); setJumpSel((i) => Math.max(0, i - 1)); }
+              else if (e.key === "Enter" && jumpList.length) { e.preventDefault(); goToColumn(jumpList[Math.min(jumpSel, jumpList.length - 1)].i); }
             }} />
-          {jumpList.map((x) => (
-            <button key={x.i} onClick={() => goToColumn(x.i)}>
+          {jumpList.map((x, k) => (
+            <button key={x.i} className={k === jumpSel ? "open" : ""} onMouseEnter={() => setJumpSel(k)} onClick={() => goToColumn(x.i)}>
               <span className="gm-ic">{hidden.has(x.i) ? "\uf070" : ""}</span>
               <span className="gm-lb">{x.c.name}</span>
               <span className="gm-keys">{x.c.type_name}</span>

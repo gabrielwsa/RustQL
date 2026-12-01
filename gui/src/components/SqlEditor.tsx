@@ -1,3 +1,4 @@
+import { scriptsChanged } from "./ScriptsPanel";
 import { settings } from "../settings";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { api, byteOffset, ConnectionConfig, isReadOnlySql, QueryResult } from "../api";
@@ -38,6 +39,12 @@ interface Props {
   onTitle?(title: string): void;
   /** abre um script em nova aba; devolve o id da aba criada */
   onOpenScript?(title: string, text: string): number | void;
+  /** texto gravado no arquivo (a aba deixa de ter alterações não salvas) */
+  onSaved?(text: string, path?: string): void;
+  /** título da aba (nome do arquivo ao gravar na pasta de scripts) */
+  title?: string;
+  /** caminho do arquivo desta aba (aberta pelo painel Scripts) */
+  path?: string | null;
 }
 
 interface LogLine { at: string; sql: string; msg: string; ok: boolean }
@@ -258,10 +265,16 @@ export default function SqlEditor(p: Props) {
   const save = async (saveAs: boolean) => {
     const text = handle.view?.state.doc.toString() ?? p.text;
     try {
-      const f = await editorApi.scriptSave(text, saveAs ? null : store.s.path, store.s.path ? null : "script");
+      const path = p.path ?? store.s.path ?? null; // a aba manda (renomear no painel muda o caminho)
+      // script novo: Ctrl+S grava direto na pasta de scripts (Salvar como abre o diálogo)
+      const f = !saveAs && !path
+        ? await editorApi.scriptsWrite(p.title?.trim() || "script", text, true)
+        : await editorApi.scriptSave(text, saveAs ? null : path, path ? null : (p.title ?? "script"));
       if (!f) return;
       set(() => ({ path: f.path }));
-      p.onTitle?.(f.name);
+      p.onTitle?.(f.name.replace(/\.sql$/i, ""));
+      p.onSaved?.(text, f.path);
+      scriptsChanged();
       addLog("", `${t.edSaved} ${f.path}`, true);
     } catch (e) { fail(String(e)); }
   };
@@ -279,7 +292,8 @@ export default function SqlEditor(p: Props) {
       if (current.trim() && !(await ask(t.edOpenReplace))) return;
       p.onText(f.text);
       set(() => ({ path: f.path }));
-      p.onTitle?.(f.name);
+      p.onTitle?.(f.name.replace(/\.sql$/i, ""));
+      p.onSaved?.(f.text, f.path);
     } catch (e) { fail(String(e)); }
   };
 

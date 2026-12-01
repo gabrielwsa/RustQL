@@ -87,3 +87,70 @@
 /* célula alterada e ainda não gravada (Ctrl+S): âmbar + marca à esquerda, diferente da seleção */
 .grid td.dirty { background: color-mix(in srgb, #c8a040 20%, var(--bg)); box-shadow: inset 3px 0 0 #c8a040; }
 .grid td.dirty.sel { background: color-mix(in srgb, #c8a040 34%, var(--bg)); }
+/* linha nova inteira verde, excluída inteira vermelha */
+.grid tr.added td { background: color-mix(in srgb, #4caf50 18%, var(--bg)); }
+.grid tr.added td.rownum { color: #6fcf73; }
+.grid tr.added td.sel { background: color-mix(in srgb, #4caf50 32%, var(--bg)); }
+.grid tr.deleted td { background: color-mix(in srgb, var(--err) 20%, var(--bg)); }
+.grid tr.deleted td.sel { background: color-mix(in srgb, var(--err) 34%, var(--bg)); }
+/* alça de largura na borda direita do cabeçalho */
+.grid th:not(.rownum) { position: sticky; }
+.grid th .col-rs { position: absolute; top: 0; right: -3px; width: 7px; height: 100%; cursor: col-resize; z-index: 2; }
+.grid th .col-rs:hover { background: linear-gradient(to right, transparent 3px, var(--accent) 3px, var(--accent) 4px, transparent 4px); }
+/* nº da linha com largura fixa pelo maior número: não desloca ao rolar */
+.grid th.rownum, .grid td.rownum { width: var(--rn-w); min-width: var(--rn-w); max-width: var(--rn-w); padding: 2px 6px; text-overflow: clip; }
+/* painel de valor */
+.value-panel { width: 380px; background: var(--panel); border-left: 1px solid var(--line); }
+.vp-head { display: flex; align-items: center; padding: 6px 10px; border-bottom: 1px solid var(--line); }
+.vp-title { color: var(--accent); font-size: calc(var(--ui-font, 14px) - 1px); letter-spacing: 0.03em; }
+.vp-meta { display: flex; align-items: center; gap: 8px; padding: 8px 10px 6px; min-width: 0; }
+.vp-name { color: var(--fg); font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vp-type { flex: none; border: 1px solid color-mix(in srgb, var(--accent) 50%, var(--line)); color: var(--accent); border-radius: var(--radius-sm); padding: 0 6px; font-size: calc(var(--ui-font, 14px) - 2px); line-height: 1.6; }
+.vp-box { flex: 1; min-height: 0; display: flex; margin: 0 10px; border: 1px solid var(--line); border-left: 3px solid var(--accent); border-radius: var(--radius-sm); background: var(--bg); overflow: hidden; }
+.vp-box:focus-within { border-color: color-mix(in srgb, var(--accent) 60%, var(--line)); border-left-color: var(--accent); }
+.vp-box.null { border-left-color: var(--muted); }
+.value-panel .vp-box textarea { flex: 1; resize: none; border: none; background: transparent; color: var(--fg); padding: 8px 10px; font-size: var(--grid-font, 14px); line-height: 1.45; white-space: pre; overflow: auto; outline: none; }
+.value-panel .vp-box textarea.wrap { white-space: pre-wrap; word-break: break-word; }
+.vp-box.null textarea { color: var(--muted); font-style: italic; }
+.vp-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px; font-size: calc(var(--ui-font, 14px) - 1px); }
+.vp-actions { display: flex; gap: 4px; }
+.vp-actions .icon.on { color: var(--accent); border-color: var(--accent); }
+.vp-empty { padding: 14px 10px; }
+/* painel: ferramentas em cima, borda de 2px em volta do valor */
+.vp-tools { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 10px 6px; font-size: calc(var(--ui-font, 14px) - 1px); }
+.vp-box { margin: 0 10px 10px; border: 2px solid var(--accent); border-radius: var(--radius-sm); }
+.vp-box:focus-within { border-color: var(--accent); }
+.vp-box.null { border-color: var(--muted); }
+/* cabeçalho: ícone do tipo e tipo por extenso quando cabe */
+.grid th .th-ic { flex: none; width: 14px; text-align: center; color: var(--muted); }
+.grid th .th-type { flex: none; color: var(--muted); font-size: 0.86em; }
+/* JSON colorido no painel de valor */
+.vp-json { flex: 1; margin: 0; padding: 8px 10px; overflow: auto; white-space: pre; font-size: var(--grid-font, 14px); line-height: 1.45; color: var(--fg); outline: none; user-select: text; -webkit-user-select: text; }
+.vp-json.wrap { white-space: pre-wrap; word-break: break-word; }
+.vp-json .j-key { color: #8fb4d8; }
+.vp-json .j-str { color: #98c379; }
+.vp-json .j-num { color: #d19a66; }
+.vp-json .j-bool { color: #c678dd; }
+.vp-json .j-null { color: var(--muted); font-style: italic; }
+.vp-json .j-pun { color: var(--muted); }
+/* alça de largura do painel de valor (borda esquerda) */
+.value-panel { position: relative; }
+.vp-resize { position: absolute; left: -3px; top: 0; bottom: 0; width: 7px; cursor: col-resize; z-index: 3; }
+.vp-resize:hover { background: linear-gradient(to right, transparent 3px, var(--accent) 3px, var(--accent) 4px, transparent 4px); }
+.grid th .th-ic.fk { color: var(--accent); }
+.grid th .th-ic.pk { color: #d0a640; }
+/* chave estrangeira: com Ctrl segurado a célula vira link */
+body.ctrl-held .grid td.fk:hover { color: var(--accent); text-decoration: underline; cursor: pointer; }
+/* ícones Nerd Font desenham além da largura do caractere: caixa própria, sem cortar */
+.grid th .th-ic { width: 1.5em; flex: none; display: inline-block; text-align: center; overflow: visible; margin-right: 2px; }
+/* filtro rápido do grid: campo com ícone, contagem e limpar */
+.grid-tools { padding: 5px 8px; gap: 8px; }
+.grid-filter-box { display: inline-flex; align-items: center; gap: 6px; width: 300px; height: 28px; padding: 0 4px 0 8px; background: var(--field); border: 1px solid var(--field-line); border-radius: var(--radius-sm); cursor: text; }
+.grid-filter-box:hover { border-color: color-mix(in srgb, var(--accent) 35%, var(--field-line)); }
+.grid-filter-box:focus-within { border-color: var(--accent); box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 35%, transparent); }
+.grid-filter-box.on { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--field)); }
+.grid-filter-box .gf-ic { color: var(--accent); flex: none; }
+.grid-tools .grid-filter-box .grid-filter, .grid-tools .grid-filter-box .grid-filter:focus, .grid-tools .grid-filter-box .grid-filter:hover { flex: 1; min-width: 0; width: auto; border: none; box-shadow: none; background: transparent; padding: 0; height: 26px; }
+.grid-filter-box .gf-count { flex: none; color: var(--accent); font-size: calc(var(--ui-font, 14px) - 2px); }
+.grid-tools .grid-filter-box .gf-clear { flex: none; border: none; background: none; height: 22px; padding: 0 5px; color: var(--muted); }
+.grid-tools .grid-filter-box .gf-clear:hover { color: var(--fg); }

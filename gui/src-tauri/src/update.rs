@@ -459,7 +459,7 @@ async fn download(app: &AppHandle) -> Result<PathBuf, String> {
     let dir = if up.install == Install::AppImage {
         up.exe.parent().map(Path::to_path_buf).ok_or("AppImage")?
     } else {
-        let d = dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("dbviwear").join("update");
+        let d = dbviwear_core::paths::cache_dir().join("update");
         std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
         d
     };

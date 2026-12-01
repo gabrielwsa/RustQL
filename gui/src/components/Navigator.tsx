@@ -1,3 +1,4 @@
+import { binding } from "../keymap";
 import SettingsDialog from "./SettingsDialog";
 import { settings } from "../settings";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
@@ -196,6 +197,9 @@ export default function Navigator(p: Props) {
               onChange={(e) => setFilter(e.target.value)}
               onKeyDown={(e) => e.key === "Escape" && setFilter("")} />
             {filterRaw && <button className="icon" onClick={() => setFilter("")}>{"\uf00d"}</button>}
+            <button className="qo-hint" title={t.navQuickHint} onClick={() => window.dispatchEvent(new Event("rustql:quick-open"))}>
+              {"\uf002"} <kbd>{binding("app.quickOpen")}</kbd>
+            </button>
           </div>
         )}
         {p.conns.length === 0 && (
@@ -264,11 +268,12 @@ function ConnNode({ c, onReset, onFilterEdit, ...p }: Props & {
               {"\uf1c0"}{on && <span className="db-badge" />}
             </span>}
         <span className="name"><Highlight text={c.name} filter={tree.filter} /></span>
-        <ProfileDot conn={c} />
         {sf && <span className="flt" title={`${t.navSchemaFilterOn}: ${sf}`}>{"\uf0b0"}</span>}
         {busy
           ? <span className="connecting small">{t.connectingShort}</span>
-          : <span className="muted small">{drv?.label}</span>}
+          : <span className="muted small conn-drv">{drv?.label}</span>}
+        {/* coluna fixa à direita: as bolinhas ficam alinhadas em todas as conexões */}
+        <span className="pdot-slot"><ProfileDot conn={c} /></span>
         <button className={"icon more" + (menu ? " open" : "")} title={t.options}
           onClick={(e) => { e.stopPropagation(); openMenu(e.currentTarget.getBoundingClientRect()); }}>
           {"\uf141"}
@@ -414,10 +419,10 @@ function SchemaFilterDialog({ conn, onClose, onSave }: { conn: ConnectionConfig;
   );
 }
 
-interface MenuItem { label: string; icon: string; run(): void; disabled?: boolean; danger?: boolean; sep?: boolean }
+export interface MenuItem { label: string; icon: string; run(): void; disabled?: boolean; danger?: boolean; sep?: boolean }
 
 /** Menu "..." da conexão: fecha com Esc, clique fora ou ao escolher. */
-function ConnMenu({ at, items, onClose }: { at: { x: number; y: number; alignRight?: boolean }; items: MenuItem[]; onClose(): void }) {
+export function ConnMenu({ at, items, onClose }: { at: { x: number; y: number; alignRight?: boolean }; items: MenuItem[]; onClose(): void }) {
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
   useLayoutEffect(() => {

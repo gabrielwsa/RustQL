@@ -16,10 +16,7 @@ pub struct ConnectionStore {
 
 impl ConnectionStore {
     pub fn default_path() -> PathBuf {
-        dirs::config_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("dbviwear")
-            .join("connections.json")
+        crate::paths::config_dir().join("connections.json")
     }
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {

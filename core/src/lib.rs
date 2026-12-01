@@ -9,6 +9,7 @@ pub mod edit;
 pub mod entity;
 pub mod error;
 pub mod model;
+pub mod paths;
 pub mod profile;
 pub mod sql;
 pub mod store;

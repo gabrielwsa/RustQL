@@ -1,0 +1,142 @@
+// painel "Scripts": os .sql guardados na pasta do app (Ctrl+S de um script novo grava aqui)
+import { useCallback, useEffect, useState } from "react";
+import { editorApi, type ScriptEntry } from "../editor/api";
+import { t } from "../i18n";
+import { binding } from "../keymap";
+import { ask } from "./Confirm";
+import { ConnMenu, type MenuItem } from "./Navigator";
+
+const H_DEFAULT = 220, H_MIN = 90;
+
+/** avisa o painel que a pasta mudou (salvou, renomeou...) */
+export const scriptsChanged = () => window.dispatchEvent(new Event("rustql:scripts-changed"));
+
+const when = (s: number) => {
+  const d = new Date(s * 1000), now = new Date();
+  return d.toDateString() === now.toDateString()
+    ? d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+    : d.toLocaleDateString([], { day: "2-digit", month: "2-digit" });
+};
+
+interface Props {
+  /** caminhos abertos em abas (marca e ativa em vez de abrir de novo) */
+  openPaths: Set<string>;
+  onOpen(f: { name: string; path: string; text: string }): void;
+  onNew(): void;
+  onRenamed(oldPath: string, f: { name: string; path: string }): void;
+  onError(e: unknown): void;
+}
+
+export default function ScriptsPanel({ openPaths, onOpen, onNew, onRenamed, onError }: Props) {
+  const [list, setList] = useState<ScriptEntry[]>([]);
+  const [open, setOpen] = useState(() => localStorage.getItem("scriptsOpen") !== "0");
+  const [h, setH] = useState(() => Number(localStorage.getItem("scriptsH")) || H_DEFAULT);
+  const [q, setQ] = useState("");
+  const [menu, setMenu] = useState<{ at: { x: number; y: number; alignRight?: boolean }; s: ScriptEntry } | null>(null);
+  const [renaming, setRenaming] = useState<{ s: ScriptEntry; v: string } | null>(null);
+
+  const load = useCallback(() => { editorApi.scriptsList().then(setList).catch(onError); }, [onError]);
+  useEffect(() => {
+    load();
+    window.addEventListener("rustql:scripts-changed", load);
+    return () => window.removeEventListener("rustql:scripts-changed", load);
+  }, [load]);
+
+  const toggle = () => setOpen((o) => { localStorage.setItem("scriptsOpen", o ? "0" : "1"); return !o; });
+  // arrastar a borda de cima muda a altura
+  const startResize = (e: React.MouseEvent) => {
+    e.preventDefault();
+    const y0 = e.clientY, h0 = h;
+    let last = h0;
+    document.body.classList.add("resizing-v");
+    const move = (ev: MouseEvent) => { last = Math.round(Math.min(window.innerHeight - 200, Math.max(H_MIN, h0 + y0 - ev.clientY))); setH(last); };
+    const up = () => {
+      document.body.classList.remove("resizing-v");
+      localStorage.setItem("scriptsH", String(last));
+      window.removeEventListener("mousemove", move);
+      window.removeEventListener("mouseup", up);
+    };
+    window.addEventListener("mousemove", move);
+    window.addEventListener("mouseup", up);
+  };
+
+  const openOne = async (s: ScriptEntry) => {
+    try { onOpen(await editorApi.scriptsRead(s.name)); } catch (e) { onError(e); }
+  };
+  const doRename = async () => {
+    if (!renaming) return;
+    const { s, v } = renaming;
+    setRenaming(null);
+    if (!v.trim() || v.trim() === s.name) return;
+    try { const f = await editorApi.scriptsRename(s.name, v.trim()); onRenamed(s.path, f); load(); } catch (e) { onError(e); }
+  };
+  const remove = async (s: ScriptEntry) => {
+    if (!(await ask(`${t.scrDeleteAsk} ${s.name}?`, true))) return;
+    try { await editorApi.scriptsDelete(s.name); load(); } catch (e) { onError(e); }
+  };
+
+  const shown = q.trim() ? list.filter((s) => s.name.toLowerCase().includes(q.trim().toLowerCase())) : list;
+  const items = (s: ScriptEntry): MenuItem[] => [
+    { label: t.scrOpen, icon: "\uf15c", run: () => openOne(s) },
+    { label: t.scrRename, icon: "\uf044", run: () => setRenaming({ s, v: s.name.replace(/\.sql$/i, "") }) },
+    { label: t.scrDelete, icon: "\uf1f8", danger: true, sep: true, run: () => remove(s) },
+  ];
+
+  return (
+    <div className={"scripts-panel" + (open ? "" : " closed")} style={open ? { height: h } : undefined}>
+      {open && <div className="scripts-resize" title={t.resizeHint} onMouseDown={startResize} onDoubleClick={() => { setH(H_DEFAULT); localStorage.removeItem("scriptsH"); }} />}
+      <div className="panel-head scripts-head">
+        <button className="scripts-title" onClick={toggle} title={open ? t.collapse : t.expand}>
+          <span className="caret">{open ? "\uf107" : "\uf105"}</span> {t.scrTitle}
+          <span className="scr-count">{list.length}</span>
+        </button>
+        <span className="head-icons">
+          <button className="icon" title={`${t.kScripts} (${binding("app.scripts")})`} onClick={() => window.dispatchEvent(new Event("rustql:scripts-picker"))}>{"\uf002"}</button>
+          <button className="icon" title={t.scrFolder} onClick={() => editorApi.scriptsOpenDir().catch(onError)}>{"\uf07c"}</button>
+          <button className="icon" title={t.scrRefresh} onClick={load}>{"\uf021"}</button>
+          <button className="icon" title={t.scrNew} onClick={onNew}>{"\uf067"}</button>
+        </span>
+      </div>
+      {open && (
+        <>
+          {list.length > 6 && (
+            <div className="nav-filter">
+              <span className="muted">{"\uf002"}</span>
+              <input value={q} placeholder={t.scrFilter} spellCheck={false} onChange={(e) => setQ(e.target.value)}
+                onKeyDown={(e) => e.key === "Escape" && setQ("")} />
+            </div>
+          )}
+          <div className="scripts-list">
+            {list.length === 0 && <div className="muted pad small">{t.scrEmpty}</div>}
+            {shown.map((s) => (
+              renaming?.s.name === s.name ? (
+                <div key={s.name} className="node script-row">
+                  <span className="scr-ic">{"\uf1c0"}</span>
+                  <input autoFocus className="scr-rename" value={renaming.v} spellCheck={false}
+                    onFocus={(e) => e.currentTarget.select()}
+                    onChange={(e) => setRenaming({ s, v: e.target.value })}
+                    onBlur={doRename}
+                    onKeyDown={(e) => { if (e.key === "Enter") doRename(); else if (e.key === "Escape") setRenaming(null); }} />
+                </div>
+              ) : (
+                <div key={s.name} className={"node script-row" + (openPaths.has(s.path) ? " open" : "") + (menu?.s.name === s.name ? " sel" : "")}
+                  title={`${s.path}\n${(s.size / 1024).toFixed(1)} KB`}
+                  onClick={() => openOne(s)}
+                  onContextMenu={(e) => { e.preventDefault(); setMenu({ at: { x: e.clientX, y: e.clientY }, s }); }}>
+                  <span className="scr-ic">{"\uf15c"}</span>
+                  <span className="name">{s.name.replace(/\.sql$/i, "")}</span>
+                  <span className="muted small scr-when">{when(s.modified)}</span>
+                  <button className="icon more" title={t.options}
+                    onClick={(e) => { e.stopPropagation(); const r = e.currentTarget.getBoundingClientRect(); setMenu({ at: { x: r.right, y: r.bottom + 2, alignRight: true }, s }); }}>
+                    {"\uf141"}
+                  </button>
+                </div>
+              )
+            ))}
+          </div>
+        </>
+      )}
+      {menu && <ConnMenu at={menu.at} items={items(menu.s)} onClose={() => setMenu(null)} />}
+    </div>
+  );
+}

@@ -45,3 +45,9 @@ document.addEventListener("contextmenu", (e) => {
   if (el?.closest("input, textarea, .cm-editor")) return;
   e.preventDefault();
 });
+
+// Ctrl segurado: células de chave estrangeira viram "link" (Ctrl+clique abre a tabela)
+const ctrlHeld = (e: KeyboardEvent) => document.body.classList.toggle("ctrl-held", e.ctrlKey || e.metaKey);
+window.addEventListener("keydown", ctrlHeld);
+window.addEventListener("keyup", ctrlHeld);
+window.addEventListener("blur", () => document.body.classList.remove("ctrl-held"));

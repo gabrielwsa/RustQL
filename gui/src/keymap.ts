@@ -18,6 +18,7 @@ export interface KeyAction {
 export const ACTIONS: KeyAction[] = [
   // geral
   { id: "app.quickOpen", area: "general", label: () => t.kQuickOpen, def: "Ctrl+K" },
+  { id: "app.scripts", area: "general", label: () => t.kScripts, def: "F3" },
   { id: "app.newScript", area: "general", label: () => t.newScript, def: "Ctrl+N" },
   { id: "app.closeTab", area: "general", label: () => t.kCloseTab, def: "Ctrl+W" },
   // editor SQL
@@ -42,8 +43,11 @@ export const ACTIONS: KeyAction[] = [
   { id: "grid.deleteRow", area: "grid", label: () => t.gmDelRows, def: "Delete" },
   { id: "grid.addRow", area: "grid", label: () => t.geAddRow, def: "Insert" },
   { id: "grid.copy", area: "grid", label: () => t.gridCopy, def: "Ctrl+C" },
+  { id: "grid.cut", area: "grid", label: () => t.gmCut, def: "Ctrl+X" },
   { id: "grid.copyHeader", area: "grid", label: () => t.gridCopyHeader, def: "Ctrl+Shift+C" },
   { id: "grid.paste", area: "grid", label: () => t.gmPaste, def: "Ctrl+V" },
+  { id: "grid.openForeign", area: "grid", label: () => t.fkOpenKey, def: "F4" },
+  { id: "grid.goToColumn", area: "grid", label: () => t.gmGoCol, def: "Ctrl+G" },
   { id: "grid.selectAll", area: "grid", label: () => t.gridSelectAll, def: "Ctrl+A" },
   { id: "grid.record", area: "grid", label: () => t.gridRecord, def: "Alt+R" },
   { id: "grid.refresh", area: "grid", label: () => t.kRefresh, def: "F5" },

@@ -111,7 +111,7 @@ pub struct ProfileStore {
 
 impl ProfileStore {
     pub fn default_path() -> PathBuf {
-        dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("dbviwear").join("profiles.json")
+        crate::paths::config_dir().join("profiles.json")
     }
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {

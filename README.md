@@ -52,7 +52,7 @@ git tag -a v0.2.0 -m "RustQL v0.2.0" && git push origin v0.2.0
 core/              crate sem GUI e sem banco
   src/model.rs     conexões (e leitura de URL), objetos do navegador, valores e resultados
   src/driver.rs    traits Driver / Session / CancelHandle + registro de drivers
-  src/store.rs     conexões salvas (~/.config/dbviwear/connections.json, sem senhas)
+  src/store.rs     conexões salvas (~/.config/RustQL/connections.json, sem senhas)
   src/sql.rs       divisor de scripts SQL (strings, comentários, $tag$)
 drivers/           um módulo por banco, cada um atrás de uma feature
   src/postgres.rs  tokio-postgres

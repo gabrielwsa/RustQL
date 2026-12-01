@@ -28,6 +28,9 @@ export interface UserTemplate { name: string; abbr: string; dialect: string; bod
 export type PlanFormat = "pg" | "mysql" | "text" | "sqlite";
 export interface PlanResult { format: PlanFormat; raw: string; sql: string; elapsed_ms: number }
 
+/** .sql da pasta de scripts do app */
+export interface ScriptEntry { name: string; path: string; size: number; modified: number }
+
 export const editorApi = {
   completionNames: (id: string, schemas: string[], refresh = false) =>
     invoke<MetaNames>("completion_names", { id, schemas, refresh }),
@@ -38,6 +41,13 @@ export const editorApi = {
   scriptOpen: () => invoke<ScriptFile | null>("script_open"),
   scriptSave: (text: string, path: string | null, suggested: string | null) =>
     invoke<ScriptFile | null>("script_save", { text, path, suggested }),
+  scriptsList: () => invoke<ScriptEntry[]>("scripts_list"),
+  scriptsSearch: (q: string) => invoke<(ScriptEntry & { line: [number, string] | null })[]>("scripts_search", { q }),
+  scriptsRead: (name: string) => invoke<ScriptFile>("scripts_read", { name }),
+  scriptsWrite: (name: string, text: string, create: boolean) => invoke<ScriptFile>("scripts_write", { name, text, create }),
+  scriptsRename: (name: string, newName: string) => invoke<ScriptFile>("scripts_rename", { name, newName }),
+  scriptsDelete: (name: string) => invoke<void>("scripts_delete", { name }),
+  scriptsOpenDir: () => invoke<void>("scripts_open_dir"),
   sqlVariables: (sql: string) => invoke<string[]>("sql_variables", { sql }),
   sqlSubstitute: (sql: string, values: Record<string, string>) => invoke<string>("sql_substitute", { sql, values }),
   sqlParams: (sql: string) => invoke<string[]>("sql_params", { sql }),

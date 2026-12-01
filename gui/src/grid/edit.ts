@@ -36,6 +36,25 @@ export interface EditMeta {
   keyIdx: number[];
   /** coluna da entidade (nulável, padrão, tipo completo) por coluna do resultado */
   cols: (EntityColumn | null)[];
+  fks: ResultFk[];
+}
+
+/** chave estrangeira em termos do resultado: colunas do resultado -> tabela/colunas referenciadas */
+export interface ResultFk { name: string; cols: number[]; refPath: string[]; refTable: string; refCols: string[] }
+
+/** FKs da entidade cujas colunas estão todas no resultado */
+function resultFks(conn: ConnectionConfig, e: Entity, columns: string[]): ResultFk[] {
+  const idx = (n: string) => {
+    const i = columns.indexOf(n);
+    return i >= 0 ? i : columns.findIndex((c) => c.toLowerCase() === n.toLowerCase());
+  };
+  return e.foreign_keys.flatMap((fk) => {
+    const cols = fk.columns.map(idx);
+    if (cols.some((i) => i < 0)) return [];
+    const schema = fk.ref_schema ?? e.schema;
+    const refPath = conn.driver === "sqlite" || !schema ? ["tables", fk.ref_table] : [schema, "tables", fk.ref_table];
+    return [{ name: fk.name, cols, refPath, refTable: fk.ref_table, refCols: fk.ref_columns }];
+  });
 }
 
 const EDITABLE: DriverKind[] = ["postgres", "mysql", "mariadb", "sqlite", "db2i"];
@@ -106,7 +125,7 @@ export function entityKey(e: Entity): string[] | null {
 }
 
 /** EditMeta ou o motivo (texto curto) de ser somente leitura */
-export async function loadEditMeta(connId: string, sql: string, tableText: string, columns: string[]): Promise<EditMeta | { ro: string }> {
+export async function loadEditMeta(connId: string, sql: string, tableText: string, columns: string[]): Promise<EditMeta | { ro: string; fks?: ResultFk[] }> {
   const conn = (await api.listConnections()).find((c) => c.id === connId);
   if (!conn) return { ro: t.geRoTable };
   if (conn.read_only) return { ro: t.geRoConn };
@@ -121,8 +140,9 @@ export async function loadEditMeta(connId: string, sql: string, tableText: strin
   } catch {
     return { ro: t.geRoTable };
   }
+  const fks = resultFks(conn, e, columns);
   const key = entityKey(e);
-  if (!key) return { ro: t.geRoNoKey };
+  if (!key) return { ro: t.geRoNoKey, fks };
   const colNames = columns.map((n) => {
     const exact = e.columns.find((c) => c.name === n);
     if (exact) return exact.name;
@@ -132,10 +152,10 @@ export async function loadEditMeta(connId: string, sql: string, tableText: strin
   // coluna repetida no resultado: só a primeira é editável
   colNames.forEach((n, i) => { if (n && colNames.indexOf(n) !== i) colNames[i] = null; });
   const keyIdx = key.map((k) => colNames.indexOf(k));
-  if (keyIdx.some((i) => i < 0)) return { ro: t.geRoKeyCols };
+  if (keyIdx.some((i) => i < 0)) return { ro: t.geRoKeyCols, fks };
   const schema = conn.driver === "sqlite" ? null : e.schema;
   const cols = colNames.map((n) => (n ? e.columns.find((c) => c.name === n) ?? null : null));
-  return { conn, table: { schema, name: e.name }, systemNaming: conn.driver === "db2i" && conn.properties.naming === "system", colNames, keyIdx, cols };
+  return { conn, table: { schema, name: e.name }, systemNaming: conn.driver === "db2i" && conn.properties.naming === "system", colNames, keyIdx, cols, fks };
 }
 
 const INT_T = /int|serial|^bit$/i;

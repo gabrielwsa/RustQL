@@ -64,11 +64,18 @@ export function useUpdate(): UpdateStatus | null {
 }
 
 // alterações do grid ainda não gravadas, por grid montado (para avisar antes de reiniciar)
-const gridPending = new Map<symbol, number>();
-export function setGridPending(key: symbol, n: number) {
-  if (n > 0) gridPending.set(key, n); else gridPending.delete(key);
+// guardado na window: sobrevive a hot-reload do módulo (senão a marca * da aba se perde)
+const gw = window as unknown as { __rqPending?: Map<symbol, { n: number; tab: number | null }> };
+const gridPending = (gw.__rqPending ??= new Map());
+export function setGridPending(key: symbol, n: number, tab: number | null = null) {
+  const old = gridPending.get(key);
+  if (n > 0 ? old?.n === n && old.tab === tab : !old) return; // nada mudou
+  if (n > 0) gridPending.set(key, { n, tab }); else gridPending.delete(key);
+  window.dispatchEvent(new Event("rustql:pending"));
 }
-export const gridPendingTotal = () => [...gridPending.values()].reduce((a, b) => a + b, 0);
+export const gridPendingTotal = () => [...gridPending.values()].reduce((a, b) => a + b.n, 0);
+/** abas com alterações do grid não gravadas */
+export const pendingTabs = () => new Set([...gridPending.values()].flatMap((x) => (x.tab == null ? [] : [x.tab])));
 
 const SPIN = "\uf110", DOWN = "\uf019", RESTART = "\uf021";
 
