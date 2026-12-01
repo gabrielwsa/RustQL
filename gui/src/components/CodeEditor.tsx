@@ -23,7 +23,14 @@ const theme = EditorView.theme(
     ".cm-gutters": { backgroundColor: "var(--panel)", color: "var(--muted)", border: "none", borderRight: "1px solid var(--line)" },
     ".cm-activeLine, .cm-activeLineGutter": { backgroundColor: "#ffffff08" },
     "&.cm-focused .cm-selectionBackground, .cm-selectionBackground, ::selection": { backgroundColor: "#3a4a5e !important" },
-    ".cm-cursor": { borderLeftColor: "var(--fg)" },
+    // cursor em bloco, como no terminal: ocupa a largura de um caractere e deixa a letra visível
+    ".cm-cursor, .cm-dropCursor": {
+      borderLeft: "none",
+      width: "1ch",
+      background: "color-mix(in srgb, var(--accent) 65%, transparent)",
+      mixBlendMode: "screen",
+    },
+    "&:not(.cm-focused) .cm-cursor": { background: "none", outline: "1px solid color-mix(in srgb, var(--accent) 70%, transparent)" },
     ".cm-tooltip": { backgroundColor: "var(--panel)", border: "1px solid var(--line)" },
     ".cm-tooltip-autocomplete ul li[aria-selected]": { backgroundColor: "var(--sel)", color: "var(--fg)" },
     ".cm-tooltip-autocomplete ul li": { fontFamily: "inherit" },

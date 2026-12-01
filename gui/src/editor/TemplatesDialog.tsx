@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import Select from "../components/Select";
 import { t } from "../i18n";
 import { ask } from "../components/Confirm";
 import Spinner from "../components/Spinner";
@@ -82,9 +83,9 @@ export default function TemplatesDialog({ onClose }: { onClose(): void }) {
               <div className="f-field">
                 <input className="port" value={cur.abbr} spellCheck={false} onChange={(e) => edit({ abbr: e.target.value })} />
                 <span className="f-inline">{t.tplDialect}</span>
-                <select className="grow" value={cur.dialect} onChange={(e) => edit({ dialect: e.target.value })}>
+                <Select className="grow" value={cur.dialect} onChange={(e) => edit({ dialect: e.target.value })}>
                   {DIALECTS.map(([v]) => <option key={v} value={v}>{dialectName(v)}</option>)}
-                </select>
+                </Select>
               </div>
               <span className="f-label">{t.tplBody}</span>
               <div className="f-field">

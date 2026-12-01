@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import Select from "./Select";
 import type { ConnectionConfig, EditPolicy, Profile } from "../api";
 import { t } from "../i18n";
 import { TYPE_COLORS } from "../settings";
@@ -65,11 +66,11 @@ export function ProfileForm({ initial, onDone }: { initial: Profile | null; onDo
       </div>
       <span className="f-label">{t.profPolicy}</span>
       <div className="f-field">
-        <select className="grow" value={p.policy} onChange={(e) => set({ policy: e.target.value as EditPolicy })}>
+        <Select className="grow" value={p.policy} onChange={(e) => set({ policy: e.target.value as EditPolicy })}>
           <option value="confirm">{t.polConfirm}</option>
           <option value="block">{t.polBlock}</option>
           <option value="allow">{t.polAllow}</option>
-        </select>
+        </Select>
       </div>
       <span className="f-label" />
       <div className="f-field">

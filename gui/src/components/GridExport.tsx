@@ -1,4 +1,5 @@
 import { useState } from "react";
+import Select from "./Select";
 import { save } from "@tauri-apps/plugin-dialog";
 import type { DriverKind, QueryResult, Value } from "../api";
 import { exportResult, ExportFormat } from "../grid/view";
@@ -59,9 +60,9 @@ export default function GridExport(p: Props) {
         onKeyDown={(e) => { if (e.key === "Escape" && !busy) p.onClose(); }}>
         <h3>{t.gridExportTitle}</h3>
         <label>{t.gridFormat}
-          <select value={fmt} onChange={(e) => setFmt(e.target.value as ExportFormat)} autoFocus>
+          <Select value={fmt} onChange={(e) => setFmt(e.target.value as ExportFormat)} autoFocus>
             {FORMATS.map((x) => <option key={x.f} value={x.f}>{x.label}</option>)}
-          </select>
+          </Select>
         </label>
         {fmt === "sql" && (
           <label>{t.gridTable}

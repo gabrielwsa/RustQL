@@ -1,4 +1,5 @@
 import Spinner from "./Spinner";
+import Select from "./Select";
 import { useState } from "react";
 import { open as openFile } from "@tauri-apps/plugin-dialog";
 import { api, ConnectionConfig, DriverInfo, DriverKind, SshAuth, SshTunnel } from "../api";
@@ -149,7 +150,7 @@ export default function ConnectionDialog({ initial, drivers, onSave, onClose }: 
 
           <div className="f-section">{t.secConnection}</div>
           <F label={t.driver}>
-            <select className="grow" value={c.driver} onChange={(e) => changeDriver(e.target.value as DriverKind)}>
+            <Select className="grow" value={c.driver} onChange={(e) => changeDriver(e.target.value as DriverKind)}>
               <optgroup label={t.driversReady}>
                 {drivers.filter((d) => d.available).map((d) => <option key={d.kind} value={d.kind}>{d.label}</option>)}
               </optgroup>
@@ -158,7 +159,7 @@ export default function ConnectionDialog({ initial, drivers, onSave, onClose }: 
                   <option key={d.kind} value={d.kind} disabled={d.kind !== c.driver}>{d.label}</option>
                 ))}
               </optgroup>
-            </select>
+            </Select>
           </F>
           <F label={t.name}>
             <input className="grow" value={c.name} onChange={(e) => set({ name: e.target.value })} autoFocus />
@@ -179,10 +180,10 @@ export default function ConnectionDialog({ initial, drivers, onSave, onClose }: 
                   onChange={(e) => setProp("libraries", e.target.value.toUpperCase())} />
               </F>
               <F label={t.naming}>
-                <select className="grow" value={c.properties.naming ?? "sql"} onChange={(e) => setProp("naming", e.target.value === "sql" ? "" : e.target.value)}>
+                <Select className="grow" value={c.properties.naming ?? "sql"} onChange={(e) => setProp("naming", e.target.value === "sql" ? "" : e.target.value)}>
                   <option value="sql">{t.namingSql}</option>
                   <option value="system">{t.namingSystem}</option>
-                </select>
+                </Select>
               </F>
             </>
           ) : (
@@ -207,13 +208,13 @@ export default function ConnectionDialog({ initial, drivers, onSave, onClose }: 
 
           <div className="f-section">{t.secGeneral}</div>
           <F label={t.profile}>
-            <select className="type" value={c.profile_id && profiles.some((x) => x.id === c.profile_id) ? c.profile_id : ""}
+            <Select className="type" value={c.profile_id && profiles.some((x) => x.id === c.profile_id) ? c.profile_id : ""}
               style={{ color: profiles.find((x) => x.id === c.profile_id)?.color || undefined }}
               onChange={(e) => (e.target.value === "+" ? setNewProfile(true) : set({ profile_id: e.target.value || null }))}>
               <option value="">{t.profNoneOpt}</option>
               {profiles.map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}
               <option value="+">{t.profNewOpt}</option>
-            </select>
+            </Select>
             <span className="f-inline">{t.folder}</span>
             <input className="grow" value={c.folder ?? ""} onChange={(e) => set({ folder: e.target.value.trim() || null })} />
           </F>
@@ -246,11 +247,11 @@ export default function ConnectionDialog({ initial, drivers, onSave, onClose }: 
                     <input className="grow" value={c.ssh.user} onChange={(e) => setSsh({ user: e.target.value.trim() })} />
                   </F>
                   <F label={t.sshAuth}>
-                    <select className="grow" value={c.ssh.auth} onChange={(e) => setSsh({ auth: e.target.value as SshAuth })}>
+                    <Select className="grow" value={c.ssh.auth} onChange={(e) => setSsh({ auth: e.target.value as SshAuth })}>
                       <option value="password">{t.sshAuthPassword}</option>
                       <option value="key">{t.sshAuthKey}</option>
                       <option value="agent">{t.sshAuthAgent}</option>
-                    </select>
+                    </Select>
                   </F>
                   {c.ssh.auth === "key" && (
                     <F label={t.sshKeyFile}>

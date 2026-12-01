@@ -1,4 +1,5 @@
 import { useState } from "react";
+import Select from "./Select";
 import { t } from "../i18n";
 import { ACCENTS, DEFAULTS, save, settings, type Settings } from "../settings";
 import type { ConnectionConfig, Profile } from "../api";
@@ -182,23 +183,23 @@ export default function SettingsDialog({ onClose, conns = [], onConnsChanged }: 
               <div className="form labels-wide">
                 <div className="f-section">{t.setAppearance}</div>
           <F label={t.setLang}>
-            <select className="lang" value={s.lang} onChange={(e) => set({ lang: e.target.value as Settings["lang"] })}>
+            <Select className="lang" value={s.lang} onChange={(e) => set({ lang: e.target.value as Settings["lang"] })}>
               <option value="auto">{t.setLangAuto}</option>
               <option value="pt">Português</option>
               <option value="es">Español</option>
-            </select>
+            </Select>
             {s.lang !== original.lang && <span className="muted small">{t.setLangReload}</span>}
           </F>
           <F label={t.setUiFont}><Num value={s.uiFont} min={11} max={18} onChange={(v) => set({ uiFont: v })} /></F>
           <F label={t.setEditorFont}><Num value={s.editorFont} min={10} max={24} onChange={(v) => set({ editorFont: v })} /></F>
           <F label={t.setGridFont}><Num value={s.gridFont} min={10} max={18} onChange={(v) => set({ gridFont: v })} /></F>
           <F label={t.setRadius}>
-            <select className="type" value={s.radius} onChange={(e) => set({ radius: Number(e.target.value) })}>
+            <Select className="type" value={s.radius} onChange={(e) => set({ radius: Number(e.target.value) })}>
               <option value={0}>{t.setRadiusNone}</option>
               <option value={4}>{t.setRadiusSmall}</option>
               <option value={6}>{t.setRadiusMedium}</option>
               <option value={10}>{t.setRadiusLarge}</option>
-            </select>
+            </Select>
           </F>
           <F label={t.setAccent}>
             <span className="swatches">
@@ -220,11 +221,11 @@ export default function SettingsDialog({ onClose, conns = [], onConnsChanged }: 
             </label>
           </F>
           <F label={t.setTintStrength}>
-            <select className="type" value={s.tintStrength} disabled={!s.tintOn} onChange={(e) => set({ tintStrength: Number(e.target.value) })}>
+            <Select className="type" value={s.tintStrength} disabled={!s.tintOn} onChange={(e) => set({ tintStrength: Number(e.target.value) })}>
               <option value={6}>{t.setWeak}</option>
               <option value={10}>{t.setMedium}</option>
               <option value={16}>{t.setStrong}</option>
-            </select>
+            </Select>
           </F>
                 <div className="f-section">{t.profList}</div>
                 <div className="prof-wrap"><ProfilesPane conns={conns} onConnsChanged={onConnsChanged} /></div>
@@ -234,10 +235,10 @@ export default function SettingsDialog({ onClose, conns = [], onConnsChanged }: 
               <div className="form labels-wide">
                 <div className="f-section">{t.setBehavior}</div>
           <F label={t.setTableClick}>
-            <select className="grow" value={s.tableClick} onChange={(e) => set({ tableClick: e.target.value as Settings["tableClick"] })}>
+            <Select className="grow" value={s.tableClick} onChange={(e) => set({ tableClick: e.target.value as Settings["tableClick"] })}>
               <option value="data">{t.setTableClickData}</option>
               <option value="entity">{t.setTableClickEntity}</option>
-            </select>
+            </Select>
           </F>
               </div>
             )}
@@ -245,15 +246,15 @@ export default function SettingsDialog({ onClose, conns = [], onConnsChanged }: 
               <div className="form labels-wide">
                 <div className="f-section">{t.setFormat}</div>
           <F label={t.setKeywords}>
-            <select className="type" value={s.keywordUpper ? "upper" : "lower"} onChange={(e) => set({ keywordUpper: e.target.value === "upper" })}>
+            <Select className="type" value={s.keywordUpper ? "upper" : "lower"} onChange={(e) => set({ keywordUpper: e.target.value === "upper" })}>
               <option value="upper">SELECT</option>
               <option value="lower">select</option>
-            </select>
+            </Select>
           </F>
           <F label={t.setIndent}>
-            <select className="type" value={s.indent} onChange={(e) => set({ indent: Number(e.target.value) })}>
+            <Select className="type" value={s.indent} onChange={(e) => set({ indent: Number(e.target.value) })}>
               {[2, 4].map((n) => <option key={n} value={n}>{n} {t.setSpaces}</option>)}
-            </select>
+            </Select>
           </F>
               </div>
             )}

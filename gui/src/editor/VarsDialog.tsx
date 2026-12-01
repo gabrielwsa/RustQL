@@ -1,4 +1,5 @@
 import { useState } from "react";
+import Select from "../components/Select";
 import { t } from "../i18n";
 import type { ParamMode, ParamValue } from "./api";
 
@@ -74,11 +75,11 @@ export default function VarsDialog({ names, params, onDone }: Props) {
               <Row key={"p" + n} label={":" + n}>
                 <input className="grow" autoFocus={names.length === 0 && i === 0} value={pv[n].value} spellCheck={false}
                   disabled={isNull} onChange={(e) => setValue(n, e.target.value)} />
-                <select className="type" value={isNull ? (before[n] ?? "text") : pv[n].mode} disabled={isNull}
+                <Select className="type" value={isNull ? (before[n] ?? "text") : pv[n].mode} disabled={isNull}
                   title={t.edParamModeHint} onChange={(e) => setMode(n, e.target.value as ParamMode)}>
                   <option value="text">{t.edParamText}</option>
                   <option value="literal">{t.edParamLiteral}</option>
-                </select>
+                </Select>
                 <label className="check">
                   <input type="checkbox" checked={isNull} onChange={(e) => toggleNull(n, e.target.checked)} />
                   NULL

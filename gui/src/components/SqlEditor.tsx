@@ -1,4 +1,5 @@
 import { RunInline, RunOverlay } from "./RunIndicator";
+import Select from "./Select";
 import { invoke } from "@tauri-apps/api/core";
 import { tablePath } from "../grid/edit";
 import { scriptsChanged } from "./ScriptsPanel";
@@ -446,10 +447,10 @@ export default function SqlEditor(p: Props) {
         <button className="icon" disabled={!p.conn || !p.isConnected} title={t.edRefreshMeta} onClick={refreshCompletion}>{"\uf021"}</button>
         <button className="icon" title={t.tplTitle} onClick={() => setTplOpen(true)}>{"\uf121"}</button>
         <span className="sep" />
-        <select value={p.conn?.id ?? ""} onChange={(e) => p.onConn(e.target.value || null)}>
+        <Select value={p.conn?.id ?? ""} onChange={(e) => p.onConn(e.target.value || null)}>
           <option value="">[{t.noConnSelected}]</option>
           {p.conns.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
-        </select>
+        </Select>
         <ProfileBadge conn={p.conn} />
         {s.busy && <span className="busy-note"><RunInline /></span>}
         {s.path && <span className="muted small path" title={s.path}>{s.path}</span>}

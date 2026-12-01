@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import Select from "./Select";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import type { Value } from "../api";
 import { b64ToBytes } from "../grid/format";
@@ -187,12 +188,12 @@ export default function ValuePanel({ name, type, value }: Props) {
             <span className="muted">{view?.note || `${lines} ${lines === 1 ? t.vpLine : t.vpLines}`}</span>
             <span className="vp-actions">
               {value.t === "text" && (
-                <select className="vp-fmt" value={fmt} title={t.vpFormat} onChange={(e) => setFmt(e.target.value as VpFormat)}>
+                <Select className="vp-fmt" value={fmt} title={t.vpFormat} onChange={(e) => setFmt(e.target.value as VpFormat)}>
                   <option value="auto">{t.vpFmtAuto}</option>
                   <option value="text">{t.vpFmtText}</option>
                   <option value="json">JSON</option>
                   <option value="xml">XML</option>
-                </select>
+                </Select>
               )}
               <button className={"icon" + (wrap ? " on" : "")} title={t.vpWrap} onClick={toggleWrap}>{"\uf035"}</button>
               <button className="icon" title={t.gridCopy} disabled={value.t === "null"} onClick={copy}>{copied ? "\uf00c" : "\uf0c5"}</button>

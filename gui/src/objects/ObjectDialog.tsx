@@ -1,4 +1,5 @@
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
+import Select from "../components/Select";
 import { useEffect, useMemo, useState } from "react";
 import { api } from "../api";
 import { t } from "../i18n";
@@ -28,14 +29,14 @@ function TypeField({ types, col, onChange }: { types: TypeInfo[]; col: ColumnDef
   const ty = types.find((x) => x.name.toLowerCase() === col.data_type.toLowerCase());
   return (
     <>
-      <select className="obj-type" value={ty?.name ?? col.data_type}
+      <Select className="obj-type" value={ty?.name ?? col.data_type}
         onChange={(e) => {
           const n = types.find((x) => x.name === e.target.value);
           onChange({ data_type: e.target.value, params: n?.default_params ?? "" });
         }}>
         {!ty && col.data_type && <option value={col.data_type}>{col.data_type}</option>}
         {types.map((x) => <option key={x.name} value={x.name}>{x.name}{x.suffix ? ` ${x.suffix}` : ""}</option>)}
-      </select>
+      </Select>
       <input className="obj-params" value={col.params} disabled={!ty?.params} placeholder={ty?.params ?? ""}
         title={ty?.params ?? ""} spellCheck={false} onChange={(e) => onChange({ params: e.target.value })} />
     </>

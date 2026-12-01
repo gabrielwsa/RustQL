@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import Select from "../components/Select";
 import { listen } from "@tauri-apps/api/event";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { save } from "@tauri-apps/plugin-dialog";
@@ -255,9 +256,9 @@ export default function TransferDialog({ source, conns, connected, onClose, onDo
           <div className="form">
             <div className="f-section">{t.trDest}</div>
             <F label={t.trConn}>
-              <select className="grow" value={dstId} disabled={!!run} onChange={(e) => setDstId(e.target.value)}>
+              <Select className="grow" value={dstId} disabled={!!run} onChange={(e) => setDstId(e.target.value)}>
                 {targets.map((c) => <option key={c.id} value={c.id}>{c.name}{c.id === src.id ? ` (${t.trSameConn})` : ""}</option>)}
-              </select>
+              </Select>
             </F>
             {!isLite && (
               <F label={dst?.driver === "db2i" ? t.trLibrary : "Schema"}>
@@ -279,10 +280,10 @@ export default function TransferDialog({ source, conns, connected, onClose, onDo
               {mode === "create" ? (
                 <input className="grow" value={name} disabled={!!run} spellCheck={false} onChange={(e) => setName(e.target.value)} />
               ) : (
-                <select className="grow" value={name} disabled={!!run} onChange={(e) => setName(e.target.value)}>
+                <Select className="grow" value={name} disabled={!!run} onChange={(e) => setName(e.target.value)}>
                   {!tables.length && <option value="">-</option>}
                   {tables.map((n) => <option key={n} value={n}>{n}</option>)}
-                </select>
+                </Select>
               )}
               {isDb2 && mode === "create" && (
                 <input className="obj-sys" value={sysName} maxLength={10} disabled={!!run} spellCheck={false}
