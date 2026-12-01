@@ -44,9 +44,117 @@ pub fn split(script: &str) -> Vec<Statement> {
     out
 }
 
-/// Instrução que contém (ou termina logo antes de) `offset`.
+/// Palavras que começam uma instrução nova numa linha (sem `;` antes).
+const STARTERS: &[&str] = &[
+    "select", "with", "insert", "update", "delete", "merge", "create", "alter", "drop", "truncate", "call", "values",
+    "set", "grant", "revoke", "comment", "label", "rename", "explain", "declare", "commit", "rollback", "show",
+    "describe", "use", "exec", "execute", "replace", "upsert", "refresh", "vacuum", "analyze",
+];
+/// Linha anterior terminando assim: a próxima continua a mesma instrução.
+const CONTINUES: &[&str] = &[
+    "union", "all", "except", "intersect", "minus", "as", "then", "else", "and", "or", "on", "by", "distinct", "in",
+    "not", "exists", "from", "join", "where", "select", "into", "using", "with", "when", "is", "like", "between",
+];
+
+fn first_word(s: &str) -> String {
+    s.trim_start().chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect::<String>().to_lowercase()
+}
+
+fn last_word(s: &str) -> String {
+    let w: String = s.trim_end().chars().rev().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+    w.chars().rev().collect::<String>().to_lowercase()
+}
+
+/// Só o código do trecho (sem comentários nem strings), para olhar palavras e pontuação.
+fn code_only(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for (a, z) in code_spans(s) {
+        out.push_str(&s[a..z]);
+        out.push(' ');
+    }
+    out
+}
+
+/// Como `split`, mas também separa instruções sem `;` (modo do editor, como o DBeaver):
+/// linha em branco termina a instrução, e uma linha que começa com SELECT, UPDATE...
+/// começa outra, a não ser que continue a anterior (UNION, `,`, parênteses abertos,
+/// INSERT ... SELECT, CREATE ... AS SELECT).
+pub fn split_smart(script: &str) -> Vec<Statement> {
+    let b = script.as_bytes();
+    // bytes dentro de string/comentário não contam; o fim de linha de um `--` conta
+    let mut code = vec![false; b.len()];
+    let spans = code_spans(script);
+    let mut last = 0;
+    for &(a, z) in &spans {
+        if script[last..a].starts_with("--") || script[last..a].starts_with('#') {
+            if let Some(k) = script[last..a].rfind('\n') {
+                code[last + k] = true;
+            }
+        }
+        code[a..z].iter_mut().for_each(|c| *c = true);
+        last = z;
+    }
+    if script[last..].starts_with("--") {
+        if let Some(k) = script[last..].rfind('\n') {
+            code[last + k] = true;
+        }
+    }
+    let mut out = Vec::new();
+    for st in split(script) {
+        let (s0, s1) = (st.start, st.end);
+        let mut seg = s0;
+        let mut depth: i32 = 0;
+        let mut blank_before = false;
+        for i in s0..s1 {
+            if code[i] {
+                match b[i] {
+                    b'(' => depth += 1,
+                    b')' => depth -= 1,
+                    _ => {}
+                }
+            }
+            // só olha começos de linha fora de string/comentário e de parênteses
+            if b[i] != b'\n' || !code[i] || depth > 0 {
+                continue;
+            }
+            let ls = i + 1;
+            let le = script[ls..s1].find('\n').map(|k| ls + k).unwrap_or(s1);
+            let line = &script[ls..le];
+            if line.trim().is_empty() {
+                blank_before = true;
+                continue;
+            }
+            let indent = line.len() - line.trim_start().len();
+            if !code.get(ls + indent).copied().unwrap_or(false) {
+                continue; // linha começa com comentário: fica com a instrução atual
+            }
+            let prev = code_only(&script[seg..i]);
+            if prev.trim().is_empty() {
+                blank_before = false;
+                continue;
+            }
+            let fw = first_word(line);
+            let head = first_word(&prev);
+            let p = prev.trim_end();
+            let continues = p.ends_with([',', '(', '=', '+', '-', '|', '*', '/', '<', '>'])
+                || CONTINUES.contains(&last_word(p).as_str());
+            let nested = matches!(fw.as_str(), "select" | "with" | "values")
+                && matches!(head.as_str(), "insert" | "create" | "replace" | "merge" | "declare" | "explain" | "upsert" | "with");
+            let starts = STARTERS.contains(&fw.as_str()) && !continues && !nested;
+            if blank_before || starts {
+                push(script, seg, i, &mut out);
+                seg = ls;
+            }
+            blank_before = false;
+        }
+        push(script, seg, s1, &mut out);
+    }
+    out
+}
+
+/// Instrução que contém (ou termina logo antes de) `offset` (modo do editor: `split_smart`).
 pub fn statement_at(script: &str, offset: usize) -> Option<Statement> {
-    let stmts = split(script);
+    let stmts = split_smart(script);
     stmts
         .iter()
         .find(|s| offset >= s.start && offset <= s.end)
@@ -465,5 +573,40 @@ mod tests {
         assert_eq!(statement_at(s, 12).unwrap().text, "select 2");
         assert_eq!(statement_at(s, 0).unwrap().text, "select 1");
         assert_eq!(statement_at(s, s.len()).unwrap().text, "select 2");
+    }
+
+    #[test]
+    fn smart_split_without_semicolons() {
+        let s = "SELECT * FROM GXDB.LOTESPRE -- comentario\nSELECT * FROM GXDB.ENTR_INI_VD\nselect * from website.conc_prec;\n\n\nSELECT a\nFROM t\nWHERE x = 1\n\nselect 2";
+        let t: Vec<_> = split_smart(s).into_iter().map(|x| x.text).collect();
+        assert_eq!(
+            t,
+            vec![
+                "SELECT * FROM GXDB.LOTESPRE -- comentario",
+                "SELECT * FROM GXDB.ENTR_INI_VD",
+                "select * from website.conc_prec",
+                "SELECT a\nFROM t\nWHERE x = 1",
+                "select 2",
+            ]
+        );
+        let pos = s.find("ENTR_INI").unwrap();
+        assert_eq!(statement_at(s, pos).unwrap().text, "SELECT * FROM GXDB.ENTR_INI_VD");
+        // `;` continua funcionando como antes
+        assert_eq!(split("select 1;\nselect 2").len(), 2);
+    }
+
+    #[test]
+    fn smart_split_keeps_continuations() {
+        let one = |s: &str| assert_eq!(split_smart(s).len(), 1, "{s}");
+        one("select a from t\nunion all\nselect b from u");
+        one("select a from t union\nselect b from u");
+        one("insert into t (a)\nselect a from u");
+        one("create table x as\nselect * from y");
+        one("select *\nfrom t\nwhere a in (\n  select a from u\n)");
+        one("select a,\n  b\nfrom t");
+        one("with c as (select 1)\nselect * from c");
+        one("select 'a\n\nselect b' from t");
+        one("update t set a = 1\nwhere b = 2");
+        one("select a -- x\n-- outro comentario\nfrom t");
     }
 }

@@ -51,6 +51,13 @@ interface Props {
   serverFiltered?: boolean;
   /** F5: roda de novo (aba de dados: com o filtro; editor: a mesma instrução) */
   onRefresh?(): void;
+  /** editor SQL: mostra a instrução resumida no começo da barra */
+  showSql?: boolean;
+}
+
+/** instrução numa linha só, sem comentários, para o resumo da barra */
+function sqlSummary(sql: string): string {
+  return sql.replace(/--[^\n]*/g, " ").replace(/\/\*[\s\S]*?\*\//g, " ").replace(/\s+/g, " ").trim();
 }
 
 type Cell = { r: number; c: number };
@@ -981,11 +988,17 @@ export default function ResultGrid(props: Props) {
     try {
       const res = await api.execute(connId, countSql(sql), null);
       const v = res.rows[0]?.[0];
-      setCount({ busy: false, text: `${t.gridTotal}: ${v ? cellText(v) : "?"} ${t.rows}`, err: !v });
+      const n = v ? Number(cellText(v)) : NaN;
+      setCount({ busy: false, text: `${t.gridTotal}: ${Number.isFinite(n) ? n.toLocaleString() : v ? cellText(v) : "?"} ${t.rows}`, err: !v });
     } catch (e) {
       setCount({ busy: false, text: String(e), err: true });
     }
   };
+  // resultado parcial (has_more): conta o total sozinho, sempre que chega um resultado novo
+  useEffect(() => {
+    if (base.has_more && queryOk) doCount(); else setCount(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [base]);
 
   if (ncols === 0) {
     return <p className="pad">{r.affected ?? 0} {t.affected} ({r.elapsed_ms} ms)</p>;
@@ -1157,6 +1170,13 @@ export default function ResultGrid(props: Props) {
   return (
     <div className="grid-box" ref={box}>
       <div className="grid-tools">
+        {props.showSql && props.sql && (
+          <span className="grid-sql" title={props.sql + "\n\n" + t.gridSqlCopy}
+            onClick={() => navigator.clipboard.writeText(props.sql!).catch(() => {})}>
+            <span className="gs-ic">{"\uf1c0"}</span>
+            <code>{sqlSummary(props.sql)}</code>
+          </span>
+        )}
         <label className={"grid-filter-box" + (quick ? " on" : "")} title={t.gridFilterHint}>
           <span className="gf-ic">{"\uf002"}</span>
           <input className="grid-filter" placeholder={t.gridFilter} value={quick} spellCheck={false}
@@ -1270,6 +1290,9 @@ export default function ResultGrid(props: Props) {
         </div>
       )}
       <div className="grid-foot muted">
+        {onRefresh && (
+          <button className="gf-refresh" disabled={busy} title={withKey(t.kRefresh, "grid.refresh")} onClick={refresh}>{"\uf021"} {t.gridReload}</button>
+        )}
         <span>
           {filtered ? `${view.length} ${t.gridOf} ${r.rows.length}${r.has_more ? "+" : ""}` : `${r.rows.length}${r.has_more ? "+" : ""}`} {t.rows} - {r.elapsed_ms} ms
         </span>
@@ -1280,6 +1303,8 @@ export default function ResultGrid(props: Props) {
             <button disabled={busy || pending > 0} onClick={onFetchAll}>{t.fetchAll}</button>
           </>
         )}
+        {/* total que a consulta devolve: tudo carregado = linhas na tela; senão COUNT(*) automático */}
+        {!r.has_more && !count && <span className="count">{t.gridTotal}: {r.rows.length.toLocaleString()} {t.rows}</span>}
         {count && <span className={count.err ? "err" : "count"}>{count.text}</span>}
         {note && <span className={note.err ? "err" : ""}>{note.text}</span>}
         <PageSize />

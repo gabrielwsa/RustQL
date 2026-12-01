@@ -75,7 +75,7 @@ const stores = new Map<number | string, Store>();
 function getStore(key: number | string): Store {
   let st = stores.get(key);
   if (!st) {
-    st = { s: { results: [], log: [], panel: "log", path: null, seq: 1, busy: false, histVersion: 0, logClosed: false }, subs: new Set() };
+    st = { s: { results: [], log: [], panel: "log", path: null, seq: 1, busy: false, histVersion: 0, logClosed: true }, subs: new Set() };
     stores.set(key, st);
   }
   return st;
@@ -108,6 +108,7 @@ export default function SqlEditor(p: Props) {
   };
   const [vars, setVars] = useState<{ names: string[]; params: string[]; resolve(v: VarsResult | null): void } | null>(null);
   const [analyze, setAnalyze] = useState(false);
+  const [hasSel, setHasSel] = useState(false);
   const [tplOpen, setTplOpen] = useState(false);
   const cur = useRef(p);
   cur.current = p;
@@ -147,7 +148,8 @@ export default function SqlEditor(p: Props) {
     if (!sqls) return;
     if (!(await policyCheck(conn, t.prodConfirm, !sqls.every(isReadOnlySql)))) return;
     if (store.s.busy) return;
-    set(() => ({ busy: true }));
+    // o Log fica fechado: só volta quando der erro
+    set((x) => ({ busy: true, logClosed: true, panel: x.panel === "log" ? (x.results[x.results.length - 1]?.id ?? "none") : x.panel }));
     try {
       const fresh: ResTab[] = [];
       let lastAny: ResTab | null = null;
@@ -205,9 +207,20 @@ export default function SqlEditor(p: Props) {
     const { from, to, head } = v.state.selection.main;
     const doc = v.state.doc.toString();
     const sel = doc.slice(from, to).trim();
-    if (sel) return run([sel], mode);
+    if (sel) return runSelection(mode);
     const st = await api.statementAt(doc, byteOffset(doc, head));
     if (st) run([st.text], mode);
+  };
+
+  /** Só o texto selecionado; várias instruções na seleção viram uma aba de resultado cada. */
+  const runSelection = async (mode: Mode = "replace") => {
+    const v = handle.view;
+    if (!v) return;
+    const { from, to } = v.state.selection.main;
+    const sel = v.state.sliceDoc(from, to);
+    if (!sel.trim()) return fail(t.edNoSelection);
+    const list = (await api.splitSql(sel)).map((x) => x.text);
+    if (list.length > 1) run(list, "script"); else run(list, mode);
   };
 
   /** Plano de execução da seleção ou da instrução sob o cursor (Ctrl+Shift+E). */
@@ -247,8 +260,11 @@ export default function SqlEditor(p: Props) {
     }
   };
 
+  // Alt+X: o script inteiro, ou só o trecho selecionado (dividido em instruções)
   const runScript = async () => {
-    const doc = handle.view?.state.doc.toString() ?? p.text;
+    const v = handle.view;
+    const sel = v ? v.state.sliceDoc(v.state.selection.main.from, v.state.selection.main.to) : "";
+    const doc = sel.trim() ? sel : v?.state.doc.toString() ?? p.text;
     run((await api.splitSql(doc)).map((x) => x.text), "script");
   };
 
@@ -349,6 +365,7 @@ export default function SqlEditor(p: Props) {
       "editor.run": () => runStatement("replace"),
       "editor.runNewTab": () => runStatement("new"),
       "editor.runScript": runScript,
+      "editor.runSelection": () => runSelection("replace"),
       "editor.cancel": () => { if (cur.current.conn && store.s.busy) api.cancel(cur.current.conn.id); },
       "editor.explain": explain,
       "editor.format": format,
@@ -414,6 +431,7 @@ export default function SqlEditor(p: Props) {
         <button className="icon" disabled={!canRun} title={withKey(t.execStatement, "editor.run")} onClick={() => runStatement("replace")}>{"\uf04b"}</button>
         <button className="icon" disabled={!canRun} title={withKey(t.edRunNewTab, "editor.runNewTab")} onClick={() => runStatement("new")}>{"\uf0fe"}</button>
         <button className="icon" disabled={!canRun} title={withKey(t.execScript, "editor.runScript")} onClick={runScript}>{"\uf04e"}</button>
+        <button className="icon" disabled={!canRun || !hasSel} title={withKey(t.edRunSelection, "editor.runSelection")} onClick={() => runSelection("replace")}>{"\uf246"}</button>
         <button className="icon stop" disabled={!s.busy} title={withKey(t.stop, "editor.cancel")} onClick={() => p.conn && api.cancel(p.conn.id)}>{"\uf04d"}</button>
         <span className="sep" />
         <button className="icon" disabled={!canRun} title={withKey(t.edExplain, "editor.explain")} onClick={explain}>{"\uf0e8"}</button>
@@ -447,6 +465,7 @@ export default function SqlEditor(p: Props) {
         onChange={p.onText}
         handle={handle}
         onCtrlClick={openRef}
+        onSelection={setHasSel}
       />
       {collapsed ? (
         // tudo fechado: só uma barra fina para reabrir o Log ou o Histórico
@@ -482,6 +501,7 @@ export default function SqlEditor(p: Props) {
             r={active.r}
             busy={s.busy}
             sql={active.sql}
+            showSql
             connId={p.conn?.id ?? null}
             dialect={p.conn?.driver ?? null}
             onFetchMore={() => run([active.sql], { tab: active.id }, (active.fetch ?? page()) + page() * 5)}

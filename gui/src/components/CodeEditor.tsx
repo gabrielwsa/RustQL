@@ -62,6 +62,8 @@ interface Props {
   handle: EditorHandle;
   /** Ctrl+clique num nome (tabela, schema.tabela, LIB/ARQ) */
   onCtrlClick?(ref: { schema: string | null; name: string }): void;
+  /** seleção vazia ou não (habilita "executar só o selecionado") */
+  onSelection?(has: boolean): void;
 }
 
 // ---- Ctrl+clique: nome sob o mouse vira link ----
@@ -178,6 +180,7 @@ export default function CodeEditor(p: Props) {
           }),
           EditorView.updateListener.of((u) => {
             if (u.docChanged) cb.current.onChange(u.state.doc.toString());
+            if (u.selectionSet || u.docChanged) cb.current.onSelection?.(!u.state.selection.main.empty);
           }),
         ],
       }),

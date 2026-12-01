@@ -344,7 +344,8 @@ async fn cancel(state: tauri::State<'_, AppState>, id: Uuid) -> Result<()> {
 
 #[tauri::command]
 fn split_sql(script: String) -> Vec<Statement> {
-    sql::split(&script)
+    // como no editor: também separa por linha em branco e por SELECT/UPDATE... sem `;`
+    sql::split_smart(&script)
 }
 
 #[tauri::command]

@@ -26,7 +26,7 @@
 .grid td.sel { background: var(--sel); }
 .grid td.act { outline: 1px solid var(--accent); outline-offset: -1px; }
 .grid td.bytes { color: var(--muted); font-family: inherit; }
-.grid-foot .count { color: var(--fg); }
+.grid-foot .count { color: var(--accent); font-weight: 700; font-size: var(--ui-font, 14px); padding: 1px 12px; border: 1px solid color-mix(in srgb, var(--accent) 60%, transparent); background: color-mix(in srgb, var(--accent) 12%, transparent); border-radius: var(--radius-sm); }
 
 .record-view { display: flex; flex-direction: column; min-height: 0; }
 .record-nav { display: flex; align-items: center; gap: 8px; padding: 3px 6px; border-bottom: 1px solid var(--line); font-size: calc(var(--ui-font, 14px) - 1px); }
@@ -154,3 +154,15 @@ body.ctrl-held .grid td.fk:hover { color: var(--accent); text-decoration: underl
 .grid-filter-box .gf-count { flex: none; color: var(--accent); font-size: calc(var(--ui-font, 14px) - 2px); }
 .grid-tools .grid-filter-box .gf-clear { flex: none; border: none; background: none; height: 22px; padding: 0 5px; color: var(--muted); }
 .grid-tools .grid-filter-box .gf-clear:hover { color: var(--fg); }
+
+/* resumo da instrução no começo da barra do resultado (editor SQL) */
+.grid-sql { display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto; width: min(240px, 22%); min-width: 90px; box-sizing: border-box; height: 28px; padding: 0 10px 0 2px; margin-right: 6px; border-right: 1px solid var(--line); cursor: copy; }
+.grid-sql .gs-ic { color: var(--accent); flex: none; }
+.grid-sql code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg); font-size: calc(var(--ui-font, 14px) - 1px); }
+.grid-sql:hover code { color: var(--accent); }
+
+/* rodapé: recarregar a consulta */
+.grid-tools ~ .grid-foot .gf-refresh, .grid-foot .gf-refresh { height: 24px; min-width: 150px; padding: 0 22px; justify-content: center; display: inline-flex; align-items: center; gap: 6px; font-weight: 600;
+  color: var(--accent); border: 1px solid var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
+.grid-foot .gf-refresh:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 26%, transparent); }
+.grid-foot .gf-refresh:disabled { color: var(--muted); border-color: var(--line); background: none; }

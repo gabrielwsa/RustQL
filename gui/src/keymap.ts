@@ -25,6 +25,7 @@ export const ACTIONS: KeyAction[] = [
   { id: "editor.run", area: "editor", label: () => t.execStatement, def: "Ctrl+Enter" },
   { id: "editor.runNewTab", area: "editor", label: () => t.edRunNewTab, def: "Ctrl+\\" },
   { id: "editor.runScript", area: "editor", label: () => t.execScript, def: "Alt+X" },
+  { id: "editor.runSelection", area: "editor", label: () => t.edRunSelection, def: "Ctrl+Shift+Enter" },
   { id: "editor.cancel", area: "editor", label: () => t.kCancelQuery, def: "Ctrl+Shift+X" },
   { id: "editor.explain", area: "editor", label: () => t.edExplain, def: "Ctrl+Shift+E" },
   { id: "editor.format", area: "editor", label: () => t.edFormat, def: "Ctrl+Shift+F" },
