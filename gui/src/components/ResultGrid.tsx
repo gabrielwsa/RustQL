@@ -1496,7 +1496,7 @@ export default function ResultGrid(props: Props) {
         {r.has_more && (
           <>
             {/* buscar mais relê a consulta: com mudanças pendentes elas se perderiam */}
-            <button disabled={busy || pending > 0} onClick={onFetchMore}>{t.fetchMore}</button>
+            <button disabled={busy || pending > 0} onClick={onFetchMore} title={t.fetchMore}>+{settings().pageSize.toLocaleString()} {t.rows}</button>
             <button disabled={busy || pending > 0} onClick={onFetchAll}>{t.fetchAll}</button>
           </>
         )}

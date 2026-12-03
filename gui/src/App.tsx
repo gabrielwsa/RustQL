@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { moveScriptConn, scriptConn, setScriptConn } from "./scriptConn";
 import TabStrip from "./components/TabStrip";
 import { api, ConnectionConfig, DriverInfo, PASSWORD_REQUIRED, qualifiedName, UNREACHABLE } from "./api";
 import Navigator from "./components/Navigator";
@@ -278,8 +279,15 @@ export default function App() {
   const openScriptFile = (f: { name: string; path: string; text: string }) => {
     const same = tabs.find((x) => x.path === f.path);
     if (same) return setActive(same.id);
-    openTab({ ...newTab(selected ?? tab?.connId ?? null, f.name.replace(/\.sql$/i, ""), f.text), path: f.path });
+    // conexão em que o script foi usado por último (se ainda existir)
+    const saved = scriptConn(f.path);
+    const connId = saved && conns.some((c) => c.id === saved) ? saved : selected ?? tab?.connId ?? null;
+    openTab({ ...newTab(connId, f.name.replace(/\.sql$/i, ""), f.text), path: f.path });
   };
+  // aba de script salvo: lembra a conexão dela (ao salvar, abrir ou trocar a conexão)
+  useEffect(() => {
+    for (const x of tabs) if (x.path && !x.data && !x.entity && x.connId) setScriptConn(x.path, x.connId);
+  }, [tabs]);
   const globalRef = useRef<(id: string) => void>(() => {});
   globalRef.current = (id: string) => {
     if (id === "app.quickOpen") setQuick((v) => !v);
@@ -416,6 +424,8 @@ export default function App() {
     const o = tabObj(x);
     const copy = (s: string) => writeText(s).catch(() => {});
     const others = tabs.filter((k) => k.id !== id);
+    const pos = tabs.findIndex((k) => k.id === id);
+    const left = tabs.slice(0, pos), right = tabs.slice(pos + 1);
     return [
       o && { label: t.copyName, icon: "\uf0c5", onClick: () => copy(o.name) },
       o && { label: t.tabCopyFull, icon: "\uf0c5", onClick: () => copy(qualifiedName(o.c.driver, o.path, o.c.properties)) },
@@ -427,7 +437,9 @@ export default function App() {
       o && { label: t.trMenu, icon: "\uf019", onClick: () => window.dispatchEvent(new CustomEvent("rustql:export", { detail: { connId: o.c.id, path: o.path } })) },
       "sep",
       { label: t.tabClose, icon: "\uf00d", onClick: () => closeTab(id) },
-      others.length > 0 && { label: t.tabCloseOthers, onClick: () => others.forEach((k) => closeTab(k.id)) },
+      others.length > 0 && { label: t.tabCloseOthers, onClick: () => { others.forEach((k) => closeTab(k.id)); setActive(id); } },
+      left.length > 0 && { label: t.tabCloseLeft, icon: "\uf100", onClick: () => { left.forEach((k) => closeTab(k.id)); if (left.some((k) => k.id === active)) setActive(id); } },
+      right.length > 0 && { label: t.tabCloseRight, icon: "\uf101", onClick: () => { right.forEach((k) => closeTab(k.id)); if (right.some((k) => k.id === active)) setActive(id); } },
     ];
   };
 
@@ -457,7 +469,7 @@ export default function App() {
           openPaths={new Set(tabs.flatMap((x) => (x.path ? [x.path] : [])))}
           onOpen={openScriptFile}
           onNew={() => openTab(newTab(selected ?? tab?.connId ?? null))}
-          onRenamed={(old, f) => setTabs((ts) => ts.map((x) => (x.path === old ? { ...x, path: f.path, title: f.name.replace(/\.sql$/i, "") } : x)))}
+          onRenamed={(old, f) => { moveScriptConn(old, f.path); setTabs((ts) => ts.map((x) => (x.path === old ? { ...x, path: f.path, title: f.name.replace(/\.sql$/i, "") } : x))); }}
           onError={fail}
         />
       </aside>

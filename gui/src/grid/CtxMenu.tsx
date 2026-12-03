@@ -62,6 +62,16 @@ export default function CtxMenu({ x, y, items, onClose, flipX }: Props) {
     return () => window.removeEventListener("keydown", k, true);
   }, [flipX, onClose]);
 
+  // clique fora (em qualquer lugar: grid, abas, árvore) ou janela perde o foco: fecha
+  useEffect(() => {
+    if (flipX != null) return;
+    const down = (e: MouseEvent) => { if (!(e.target as HTMLElement)?.closest?.(".gm-menu")) onClose(); };
+    const blur = () => onClose();
+    window.addEventListener("mousedown", down, true);
+    window.addEventListener("blur", blur);
+    return () => { window.removeEventListener("mousedown", down, true); window.removeEventListener("blur", blur); };
+  }, [flipX, onClose]);
+
   const openSub = (i: number, el: HTMLElement) => {
     const r = el.getBoundingClientRect();
     const m = ref.current!.getBoundingClientRect();

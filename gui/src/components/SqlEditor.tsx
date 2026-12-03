@@ -541,7 +541,7 @@ export default function SqlEditor(p: Props) {
             showSql
             connId={p.conn?.id ?? null}
             dialect={p.conn?.driver ?? null}
-            onFetchMore={() => run([active.sql], { tab: active.id }, (active.fetch ?? page()) + page() * 5)}
+            onFetchMore={() => run([active.sql], { tab: active.id }, (active.fetch ?? page()) + page())}
             onFetchAll={() => run([active.sql], { tab: active.id }, null)}
             onRefresh={() => run([active.sql], { tab: active.id }, active.fetch)}
           />

@@ -151,7 +151,7 @@ export default function DataTab({ conn, path, isConnected, where, orderBy, onFil
             sql={sql}
             connId={conn.id}
             dialect={conn.driver}
-            onFetchMore={() => run(where, orderBy, (fetchRef.current ?? settings().pageSize) + settings().pageSize * 5)}
+            onFetchMore={() => run(where, orderBy, (fetchRef.current ?? settings().pageSize) + settings().pageSize)}
             onFetchAll={() => run(where, orderBy, null)}
             onServerSort={serverSort}
             onServerFilter={serverFilter}
