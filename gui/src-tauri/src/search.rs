@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use dbviwear_core::entity::SchemaFilter;
 use dbviwear_core::model::{DriverKind, Value};
 use dbviwear_core::Result;
 use serde::Serialize;
@@ -28,25 +29,27 @@ pub struct SearchResult {
     pub skipped: Vec<String>,
 }
 
-/// texto do usuário -> padrão LIKE literal (sem curingas do usuário)
+/// texto do usuário -> padrão LIKE literal (sem curingas do usuário).
+/// Escape `!`: no MySQL `'\'` é um literal sem fim (a barra escapa a aspa).
 fn like(q: &str, upper: bool) -> String {
     let mut s = String::from("'%");
     for ch in q.trim().chars() {
         match ch {
             '\'' => s.push_str("''"),
-            '%' | '_' | '\\' => {
-                s.push('\\');
+            '%' | '_' | '!' => {
+                s.push('!');
                 s.push(ch);
             }
             c => s.push(if upper { c.to_ascii_uppercase() } else { c }),
         }
     }
-    s.push_str("%' ESCAPE '\\'");
+    s.push_str("%' ESCAPE '!'");
     s
 }
 
-/// SQL que devolve (schema, nome, tipo T/V) para o banco
-fn catalog_sql(driver: DriverKind, q: &str, limit: usize) -> Option<String> {
+/// SQL que devolve (schema, nome, tipo T/V) para o banco. `filter`: filtro de
+/// schemas/bibliotecas da conexão (o mesmo da árvore).
+fn catalog_sql(driver: DriverKind, q: &str, limit: usize, filter: &SchemaFilter) -> Option<String> {
     Some(match driver {
         DriverKind::Postgres => format!(
             "SELECT table_schema, table_name, CASE WHEN table_type = 'VIEW' THEN 'V' ELSE 'T' END \
@@ -59,9 +62,10 @@ fn catalog_sql(driver: DriverKind, q: &str, limit: usize) -> Option<String> {
             "SELECT table_schema, table_name, CASE WHEN table_type = 'VIEW' THEN 'V' ELSE 'T' END \
              FROM information_schema.tables \
              WHERE table_schema NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys') \
-             AND LOWER(table_name) LIKE LOWER({}) \
+             AND LOWER(table_name) LIKE {} \
              ORDER BY LENGTH(table_name), table_name LIMIT {limit}",
-            like(q, false)
+            // ESCAPE não pode ficar dentro do LOWER(): padrão já em minúsculas
+            like(&q.to_lowercase(), false)
         ),
         DriverKind::Sqlite => format!(
             "SELECT NULL, name, CASE WHEN type = 'view' THEN 'V' ELSE 'T' END FROM sqlite_master \
@@ -69,13 +73,19 @@ fn catalog_sql(driver: DriverKind, q: &str, limit: usize) -> Option<String> {
              ORDER BY length(name), name LIMIT {limit}",
             like(q, false)
         ),
-        // nomes do IBM i são maiúsculos; procura também pelo nome de sistema
+        // nomes do IBM i são maiúsculos; procura também pelo nome de sistema.
+        // Sem filtro, as bibliotecas do sistema (Q*, SYS*) ficam de fora: varrer o
+        // catálogo inteiro passava do prazo e a conexão sumia dos resultados.
         DriverKind::Db2i => {
             let p = like(q, true);
+            let libs = filter
+                .sql_condition("TABLE_SCHEMA")
+                .unwrap_or_else(|| "TABLE_SCHEMA NOT LIKE 'Q%' AND TABLE_SCHEMA NOT LIKE 'SYS%'".into());
             format!(
                 "SELECT TABLE_SCHEMA, TABLE_NAME, CASE WHEN TABLE_TYPE IN ('V', 'L') THEN 'V' ELSE 'T' END \
                  FROM QSYS2.SYSTABLES \
-                 WHERE TABLE_TYPE IN ('T', 'P', 'V', 'L') AND (TABLE_NAME LIKE {p} OR SYSTEM_TABLE_NAME LIKE {p}) \
+                 WHERE TABLE_TYPE IN ('T', 'P', 'V', 'L') AND {libs} \
+                 AND (TABLE_NAME LIKE {p} OR SYSTEM_TABLE_NAME LIKE {p}) \
                  ORDER BY LENGTH(TABLE_NAME), TABLE_NAME FETCH FIRST {limit} ROWS ONLY"
             )
         }
@@ -109,20 +119,32 @@ pub async fn search_objects(state: tauri::State<'_, AppState>, query: String, li
     let store = state.store.lock().await;
     let conns: Vec<_> = open
         .into_iter()
-        .filter_map(|(id, s)| store.get(id).ok().map(|c| (id, c.name.clone(), c.driver, s)))
+        .filter_map(|(id, s)| {
+            store.get(id).ok().map(|c| {
+                let f = c.properties.get(SchemaFilter::PROPERTY).map(|f| SchemaFilter::parse(f)).unwrap_or_default();
+                (id, c.name.clone(), c.driver, f, s)
+            })
+        })
         .collect();
     drop(store);
 
     // todas as conexões em paralelo; cada uma com prazo curto
-    let tasks = conns.into_iter().map(|(id, name, driver, sess)| {
+    let tasks = conns.into_iter().map(|(id, name, driver, filter, sess)| {
         let q = query.clone();
         async move {
-            let Some(sql) = catalog_sql(driver, &q, limit) else { return Err(name) };
-            // sessão ocupada (consulta rodando): pula em vez de esperar
-            let Ok(mut s) = sess.try_lock() else { return Err(name) };
-            match tokio::time::timeout(Duration::from_secs(8), s.execute(&sql, Some(limit))).await {
+            let Some(sql) = catalog_sql(driver, &q, limit, &filter) else { return Err(name) };
+            // sessão ocupada (consulta rodando): espera um pouco antes de pular
+            let Ok(mut s) = tokio::time::timeout(Duration::from_secs(2), sess.lock()).await else { return Err(name) };
+            match tokio::time::timeout(Duration::from_secs(20), s.execute(&sql, Some(limit))).await {
                 Ok(Ok(r)) => Ok((id, name, driver, r)),
-                _ => Err(name),
+                Ok(Err(e)) => {
+                    crate::applog::line(&format!("busca Ctrl+K em {name}: {e}"));
+                    Err(name)
+                }
+                Err(_) => {
+                    crate::applog::line(&format!("busca Ctrl+K em {name}: tempo esgotado"));
+                    Err(name)
+                }
             }
         }
     });
@@ -167,7 +189,9 @@ pub async fn find_table(state: tauri::State<'_, AppState>, id: Uuid, schema: Opt
         let c = store.get(id)?;
         (c.name.clone(), c.driver)
     };
-    let Some(sql) = catalog_sql(driver, &name, 200) else { return Ok(Vec::new()) };
+    // Ctrl+clique: procura em todas as bibliotecas (o nome veio do SQL do usuário)
+    let all = SchemaFilter::parse("*");
+    let Some(sql) = catalog_sql(driver, &name, 200, &all) else { return Ok(Vec::new()) };
     let sess = state.session(id).await?;
     let r = {
         let mut s = sess.lock().await;
@@ -205,9 +229,14 @@ mod tests {
 
     #[test]
     fn like_escapes_and_quotes() {
-        assert_eq!(like("o'k_1%", false), r"'%o''k\_1\%%' ESCAPE '\'");
-        assert_eq!(like("cli", true), r"'%CLI%' ESCAPE '\'");
-        assert!(catalog_sql(DriverKind::Db2i, "x", 10).unwrap().contains("FETCH FIRST 10 ROWS ONLY"));
-        assert!(catalog_sql(DriverKind::ClickHouse, "x", 10).is_none());
+        assert_eq!(like("o'k_1%!", false), r"'%o''k!_1!%!!%' ESCAPE '!'");
+        assert_eq!(like("cli", true), r"'%CLI%' ESCAPE '!'");
+        assert!(!like("a\\b", false).contains("ESCAPE '\\'"));
+        let none = SchemaFilter::default();
+        let db2 = catalog_sql(DriverKind::Db2i, "x", 10, &none).unwrap();
+        assert!(db2.contains("FETCH FIRST 10 ROWS ONLY") && db2.contains("NOT LIKE 'Q%'"));
+        let f = catalog_sql(DriverKind::Db2i, "x", 10, &SchemaFilter::parse("APP*")).unwrap();
+        assert!(f.contains("UPPER(TABLE_SCHEMA) LIKE 'APP%'") && !f.contains("NOT LIKE 'Q%'"));
+        assert!(catalog_sql(DriverKind::ClickHouse, "x", 10, &none).is_none());
     }
 }
