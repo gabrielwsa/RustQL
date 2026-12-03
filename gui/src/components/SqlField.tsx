@@ -1,9 +1,20 @@
-import { forwardRef, useMemo, useRef, useState } from "react";
+import { forwardRef, useEffect, useImperativeHandle, useRef } from "react";
+import { EditorState, Prec } from "@codemirror/state";
+import { EditorView, drawSelection, keymap, placeholder as cmPlaceholder } from "@codemirror/view";
+import { defaultKeymap, history, historyKeymap, redo } from "@codemirror/commands";
+import { bracketMatching, syntaxHighlighting } from "@codemirror/language";
+import { autocompletion, closeBrackets, completionStatus, type Completion, type CompletionContext } from "@codemirror/autocomplete";
+import { sql } from "@codemirror/lang-sql";
+import type { DriverKind } from "../api";
+import { cmDialect } from "../editor/dialects";
+import { colors, selectBracketInside } from "./CodeEditor";
 
-// Campo de uma linha (WHERE / ORDER BY da aba de dados) com autocompletar de colunas.
-// Sugere as colunas da tabela e algumas palavras-chave para a palavra sob o cursor.
+// WHERE / ORDER BY da aba de dados: uma linha de SQL com o mesmo editor do editor SQL
+// (cores, parênteses, desfazer/refazer, duplo clique no parêntese seleciona o de dentro)
+// e autocompletar das colunas da tabela + palavras-chave.
 
 export interface FieldCol { name: string; type_name: string }
+export interface SqlFieldHandle { focus(): void }
 
 interface Props {
   className?: string;
@@ -11,101 +22,102 @@ interface Props {
   placeholder?: string;
   columns: FieldCol[];
   keywords: string[];
+  dialect?: DriverKind | null;
   onChange(v: string): void;
-  /** teclas que o autocompletar não usou (Enter para aplicar, Esc para limpar) */
-  onKeyDown?(e: React.KeyboardEvent<HTMLInputElement>): void;
+  /** Enter e Esc que a lista de sugestões não usou (aplicar / limpar) */
+  onKeyDown?(e: { key: string; preventDefault(): void }): void;
 }
 
-type Item = { label: string; detail: string; kw: boolean };
+const theme = EditorView.theme({
+  "&": { backgroundColor: "transparent", color: "var(--fg)", flex: "1", minWidth: "0" },
+  "&.cm-focused": { outline: "none" },
+  ".cm-scroller": { fontFamily: "inherit", lineHeight: "1.4", overflow: "hidden" },
+  ".cm-content": { padding: "3px 0", caretColor: "var(--fg)" },
+  ".cm-line": { padding: "0 8px" },
+  ".cm-placeholder": { color: "var(--muted)" },
+  "&.cm-focused .cm-selectionBackground, .cm-selectionBackground, ::selection": { backgroundColor: "#3a4a5e !important" },
+  ".cm-cursor": { borderLeft: "none", width: "1ch", background: "color-mix(in srgb, var(--accent) 65%, transparent)", mixBlendMode: "screen" },
+  "&:not(.cm-focused) .cm-cursor": { display: "none" },
+  ".cm-matchingBracket": { backgroundColor: "#ffffff18", outline: "1px solid var(--line)" },
+  ".cm-tooltip": { backgroundColor: "var(--panel)", border: "1px solid var(--accent)" },
+  ".cm-tooltip-autocomplete ul li[aria-selected]": { backgroundColor: "var(--sel)", color: "var(--fg)" },
+  ".cm-tooltip-autocomplete ul li": { fontFamily: "inherit" },
+  ".cm-completionDetail": { color: "var(--muted)", fontStyle: "normal", marginLeft: "1.5em" },
+  ".cm-completionMatchedText": { textDecoration: "none", color: "var(--accent)" },
+}, { dark: true });
 
-/** palavra sob o cursor (letras, números, _, $, #, @) */
-function wordAt(s: string, pos: number) {
-  let a = pos;
-  while (a > 0 && /[\w$#@]/.test(s[a - 1])) a--;
-  return { from: a, word: s.slice(a, pos) };
-}
+/** uma linha só: quebras de linha coladas viram espaço */
+const oneLine = EditorState.transactionFilter.of((tr) => {
+  if (!tr.docChanged || tr.newDoc.lines === 1) return tr;
+  return [tr, { changes: { from: 0, to: tr.newDoc.length, insert: tr.newDoc.toString().replace(/\s*\n\s*/g, " ") }, sequential: true }];
+});
 
-/** dentro de '...'? (conta aspas antes do cursor) */
-const inString = (s: string, pos: number) => (s.slice(0, pos).match(/'/g)?.length ?? 0) % 2 === 1;
+const SqlField = forwardRef<SqlFieldHandle, Props>(function SqlField(p, ref) {
+  const host = useRef<HTMLSpanElement>(null);
+  const view = useRef<EditorView | null>(null);
+  const cb = useRef(p);
+  cb.current = p;
 
-const SqlField = forwardRef<HTMLInputElement, Props>(function SqlField(p, ref) {
-  const own = useRef<HTMLInputElement | null>(null);
-  const [open, setOpen] = useState(false);
-  const [sel, setSel] = useState(0);
-  const [pos, setPos] = useState(0);
+  useImperativeHandle(ref, () => ({ focus: () => view.current?.focus() }), []);
 
-  const { from, word } = wordAt(p.value, pos);
-  const items = useMemo<Item[]>(() => {
-    if (!open || inString(p.value, pos)) return [];
-    const q = word.toLowerCase();
-    const cols = p.columns.map((c) => ({ label: c.name, detail: c.type_name.toLowerCase(), kw: false }));
-    const kws = q.length < 1 ? [] : p.keywords.filter((k) => k.toLowerCase() !== q).map((k) => ({ label: k, detail: "", kw: true }));
-    // começa com o texto (colunas, depois palavras-chave); "contém" só com 2+ letras
-    const starts = [...cols, ...kws].filter((x) => x.label.toLowerCase().startsWith(q));
-    const has = q.length < 2 ? [] : cols.filter((x) => !x.label.toLowerCase().startsWith(q) && x.label.toLowerCase().includes(q));
-    const all = [...starts, ...has];
-    // a palavra já completa e única: não precisa sugerir
-    if (all.length === 1 && all[0].label.toLowerCase() === q) return [];
-    return all.slice(0, 40);
-  }, [open, p.value, pos, word, p.columns, p.keywords]);
-  const shown = items.length > 0;
-  const cur = Math.min(sel, items.length - 1);
+  useEffect(() => {
+    const source = (cx: CompletionContext) => {
+      const w = cx.matchBefore(/[\w$#@]*/);
+      if (!w || (w.from === w.to && !cx.explicit)) return null;
+      // dentro de '...': não sugere
+      if (((cx.state.sliceDoc(0, w.from).match(/'/g)?.length ?? 0) % 2) === 1) return null;
+      const opts: Completion[] = [
+        ...cb.current.columns.map((c) => ({ label: c.name, type: "property", detail: c.type_name.toLowerCase(), boost: 2 })),
+        ...cb.current.keywords.map((k) => ({ label: k, type: "keyword", apply: k + " " })),
+      ];
+      return { from: w.from, options: opts, validFor: /^[\w$#@]*$/ };
+    };
+    const send = (key: string) => (v: EditorView) => {
+      if (completionStatus(v.state)) return false; // a lista de sugestões usa a tecla
+      let prevented = false;
+      cb.current.onKeyDown?.({ key, preventDefault: () => { prevented = true; } });
+      return prevented || key === "Enter"; // Enter nunca quebra a linha
+    };
+    const v = new EditorView({
+      parent: host.current!,
+      state: EditorState.create({
+        doc: p.value,
+        extensions: [
+          oneLine,
+          history(),
+          drawSelection(),
+          closeBrackets(),
+          bracketMatching(),
+          sql({ dialect: cmDialect(p.dialect ?? null), upperCaseKeywords: true }),
+          syntaxHighlighting(colors),
+          autocompletion({ icons: false, override: [source] }),
+          Prec.high(keymap.of([{ key: "Enter", run: send("Enter") }, { key: "Escape", run: send("Escape") }, { key: "Mod-y", run: redo }])),
+          keymap.of([...historyKeymap, ...defaultKeymap]),
+          cmPlaceholder(p.placeholder ?? ""),
+          theme,
+          EditorView.domEventHandlers({
+            mousedown: (e, vv) => selectBracketInside(e, vv),
+            // Ctrl+Z/Ctrl+Y do campo não sobem para o grid
+            keydown: (e) => { if ((e.ctrlKey || e.metaKey) && /^[zy]$/i.test(e.key)) e.stopPropagation(); return false; },
+          }),
+          EditorView.updateListener.of((u) => { if (u.docChanged) cb.current.onChange(u.state.doc.toString()); }),
+        ],
+      }),
+    });
+    view.current = v;
+    return () => { v.destroy(); view.current = null; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
-  const accept = (it: Item) => {
-    const el = own.current;
-    const before = p.value.slice(0, from), after = p.value.slice(pos);
-    const ins = it.label + (it.kw ? " " : "");
-    const v = before + ins + after;
-    p.onChange(v);
-    setOpen(false);
-    const caret = before.length + ins.length;
-    requestAnimationFrame(() => { el?.setSelectionRange(caret, caret); setPos(caret); });
-  };
-
-  const track = (el: HTMLInputElement) => setPos(el.selectionStart ?? el.value.length);
-
-  const onKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.ctrlKey && e.key === " ") { e.preventDefault(); setOpen(true); setSel(0); track(e.currentTarget); return; }
-    if (shown) {
-      if (e.key === "ArrowDown") { e.preventDefault(); setSel((cur + 1) % items.length); return; }
-      if (e.key === "ArrowUp") { e.preventDefault(); setSel((cur - 1 + items.length) % items.length); return; }
-      if (e.key === "Tab" || (e.key === "Enter" && word)) { e.preventDefault(); accept(items[cur]); return; }
-      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); setOpen(false); return; }
+  // valor trocado de fora (limpar, filtro do grid): entra no editor (e no desfazer)
+  useEffect(() => {
+    const v = view.current;
+    if (v && v.state.doc.toString() !== p.value) {
+      v.dispatch({ changes: { from: 0, to: v.state.doc.length, insert: p.value }, selection: { anchor: p.value.length } });
     }
-    p.onKeyDown?.(e);
-  };
+  }, [p.value]);
 
-  return (
-    <span className={"sql-field " + (p.className ? p.className + "-wrap" : "")}>
-      <input
-        ref={(el) => { own.current = el; if (typeof ref === "function") ref(el); else if (ref) ref.current = el; }}
-        className={p.className} value={p.value} spellCheck={false} placeholder={p.placeholder} autoComplete="off"
-        onChange={(e) => {
-          p.onChange(e.target.value);
-          track(e.target);
-          // abre ao digitar uma letra; fecha depois de espaço, vírgula, parêntese...
-          const c = e.target.value[(e.target.selectionStart ?? 1) - 1];
-          setOpen(!!c && /[\w$#@]/.test(c));
-          setSel(0);
-        }}
-        onKeyDown={onKeyDown}
-        onKeyUp={(e) => { if (e.key === "ArrowLeft" || e.key === "ArrowRight" || e.key === "Home" || e.key === "End") track(e.currentTarget); }}
-        onClick={(e) => track(e.currentTarget)}
-        onBlur={() => setOpen(false)}
-      />
-      {shown && (
-        <div className="sql-field-pop" onMouseDown={(e) => e.preventDefault()}>
-          {items.map((it, i) => (
-            <div key={it.label + i} className={"sfp-item" + (i === cur ? " on" : "")} onMouseEnter={() => setSel(i)} onClick={() => accept(it)}>
-              <span className={"sfp-ic" + (it.kw ? " kw" : "")}>{it.kw ? "\uf1de" : "\uf0db"}</span>
-              <span className="sfp-name">{it.label}</span>
-              <span className="sfp-type">{it.detail}</span>
-            </div>
-          ))}
-        </div>
-      )}
-    </span>
-  );
+  return <span ref={host} className={"sql-field sql-line " + (p.className ? p.className + "-wrap" : "")} />;
 });
 
 export default SqlField;

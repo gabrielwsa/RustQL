@@ -113,6 +113,25 @@ export default function App() {
     setStatus("");
   };
 
+  // trocou de aba: o foco vai para o conteúdo dela (grid na aba de dados, texto no editor)
+  useEffect(() => {
+    if (active < 0) return;
+    let tries = 0, h = 0;
+    const go = () => {
+      const a = document.activeElement as HTMLElement | null;
+      // já está num campo/diálogo de propósito: não mexe
+      if (a && a !== document.body && (a.closest(".overlay") || a.closest(".main .editor"))) return;
+      const pane = document.querySelector(".main");
+      const data = pane?.querySelector(".data-tab");
+      // aba de dados: o grid (espera a consulta chegar); editor: o texto
+      const el = data ? data.querySelector<HTMLElement>(".grid-wrap") : pane?.querySelector<HTMLElement>(".editor .cm-content") ?? pane?.querySelector<HTMLElement>(".grid-wrap");
+      if (el) el.focus({ preventScroll: true });
+      else if (tries++ < 60) h = requestAnimationFrame(go);
+    };
+    h = requestAnimationFrame(() => { h = requestAnimationFrame(go); });
+    return () => cancelAnimationFrame(h);
+  }, [active]);
+
   // grava a sessão a cada mudança (com atraso) e ao fechar a janela
   const sessRef = useRef({ tabs, active, connected });
   sessRef.current = { tabs, active, connected };

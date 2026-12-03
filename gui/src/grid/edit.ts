@@ -19,8 +19,8 @@ export const editApi = {
   script: (req: { dialect: DriverKind; table: EditTable; system_naming: boolean; changes: RowChange[] }) =>
     invoke<EditStatement[]>("edit_script", { req }),
   lookup: (connId: string, sql: string) => invoke<Value[]>("edit_lookup", { connId, sql }),
-  apply: (connId: string, statements: EditStatement[]) =>
-    invoke<{ applied: number; transactional: boolean }>("apply_changes", { connId, statements }),
+  apply: (connId: string, statements: EditStatement[], noTx = false) =>
+    invoke<{ applied: number; transactional: boolean }>("apply_changes", { connId, statements, noTx }),
 };
 
 export const scriptText = (s: EditStatement[]) => s.map((x) => x.sql + ";\n").join("");

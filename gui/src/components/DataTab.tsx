@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { friendlyError } from "../errors";
 import { api, ConnectionConfig, QueryResult, qualifiedName } from "../api";
 import { t } from "../i18n";
 import { settings } from "../settings";
@@ -7,7 +8,7 @@ import { colIdent } from "../grid/sqlfilter";
 import type { SortDir } from "../grid/view";
 import Spinner from "./Spinner";
 import { RunOverlay } from "./RunIndicator";
-import SqlField, { type FieldCol } from "./SqlField";
+import SqlField, { type FieldCol, type SqlFieldHandle } from "./SqlField";
 
 const WHERE_KW = ["AND", "OR", "NOT", "LIKE", "IN", "IS NULL", "IS NOT NULL", "BETWEEN", "EXISTS", "UPPER", "LOWER", "TRIM", "CURRENT_DATE", "CURRENT_TIMESTAMP"];
 const ORDER_KW = ["ASC", "DESC", "NULLS FIRST", "NULLS LAST"];
@@ -49,7 +50,7 @@ export default function DataTab({ conn, path, isConnected, where, orderBy, onFil
   const [closed, setClosed] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const fetchRef = useRef<number | null>(null);
-  const whereInput = useRef<HTMLInputElement>(null);
+  const whereInput = useRef<SqlFieldHandle>(null);
   // colunas para o autocompletar (ficam mesmo se a próxima consulta der erro)
   const [cols, setCols] = useState<FieldCol[]>([]);
   useEffect(() => { if (r?.columns.length) setCols(r.columns.map((c) => ({ name: c.name, type_name: c.type_name }))); }, [r]);
@@ -74,7 +75,7 @@ export default function DataTab({ conn, path, isConnected, where, orderBy, onFil
       setSql(q);
       onFilter(wh, ob);
     } catch (e) {
-      setErr(String(e));
+      setErr(friendlyError(String(e)));
     } finally {
       setBusy(false);
     }
@@ -86,7 +87,7 @@ export default function DataTab({ conn, path, isConnected, where, orderBy, onFil
 
   const apply = () => run(w, o);
   const clear = () => { setW(""); setO(""); run("", ""); whereInput.current?.focus(); };
-  const key = (e: React.KeyboardEvent) => {
+  const key = (e: { key: string; preventDefault(): void }) => {
     if (e.key === "Enter") { e.preventDefault(); apply(); }
     else if (e.key === "Escape" && (w || o)) { e.preventDefault(); clear(); }
   };
@@ -120,10 +121,10 @@ export default function DataTab({ conn, path, isConnected, where, orderBy, onFil
       <div className="data-filter">
         <span className="df-label">WHERE</span>
         <SqlField ref={whereInput} className="df-where" value={w} placeholder={t.dfWherePh}
-          columns={cols} keywords={WHERE_KW} onChange={setW} onKeyDown={key} />
+          columns={cols} keywords={WHERE_KW} dialect={conn.driver} onChange={setW} onKeyDown={key} />
         <span className="df-label">ORDER BY</span>
         <SqlField className="df-order" value={o} placeholder={t.dfOrderPh}
-          columns={cols} keywords={ORDER_KW} onChange={setO} onKeyDown={key} />
+          columns={cols} keywords={ORDER_KW} dialect={conn.driver} onChange={setO} onKeyDown={key} />
         <button className={"df-apply" + (dirty ? " primary" : "")} disabled={busy} onClick={apply} title={t.dfApplyHint}>
           {busy ? <Spinner size={11} /> : "\uf0b0"} {t.dfApply}
         </button>

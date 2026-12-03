@@ -285,10 +285,16 @@ pub struct ApplyReport {
     pub transactional: bool,
 }
 
-/// Roda tudo numa transação (ou em sequência, sem transação no Db2 for i).
-/// Qualquer erro ou contagem diferente de 1 desfaz tudo quando há transação.
-pub async fn apply(s: &mut dyn Session, d: DriverKind, stmts: &[EditStatement]) -> Result<ApplyReport> {
-    let Some((begin, commit, rollback)) = transaction(d) else {
+/// Roda tudo numa transação: SQL (BEGIN/COMMIT) ou a do driver (Db2 for i, pelo
+/// protocolo). Qualquer erro ou contagem diferente de 1 desfaz tudo.
+/// `no_tx`: o usuário aceitou gravar sem transação (tabela sem journal no IBM i).
+pub async fn apply(s: &mut dyn Session, d: DriverKind, stmts: &[EditStatement], no_tx: bool) -> Result<ApplyReport> {
+    let sql_tx = if no_tx { None } else { transaction(d) };
+    let driver_tx = !no_tx && sql_tx.is_none() && s.tx_begin().await?;
+    if let Some((begin, _, _)) = sql_tx {
+        s.execute(begin, None).await?;
+    }
+    if sql_tx.is_none() && !driver_tx {
         // sem transação: para no primeiro erro e diz quantas já foram gravadas
         for (i, st) in stmts.iter().enumerate() {
             let r = s.execute(&st.sql, None).await.and_then(|r| check_affected(st, r.affected));
@@ -302,19 +308,30 @@ pub async fn apply(s: &mut dyn Session, d: DriverKind, stmts: &[EditStatement]) 
             }
         }
         return Ok(ApplyReport { applied: stmts.len(), transactional: false });
-    };
-    s.execute(begin, None).await?;
+    }
+    let mut failed = None;
     for (i, st) in stmts.iter().enumerate() {
-        let r = s.execute(&st.sql, None).await.and_then(|r| check_affected(st, r.affected));
-        if let Err(e) = r {
-            let rb = s.execute(rollback, None).await;
-            let note = if rb.is_ok() { "nada foi gravado" } else { "ROLLBACK falhou" };
-            return Err(Error::Database(format!("instrução {} de {}: {e} ({note})", i + 1, stmts.len())));
+        if let Err(e) = s.execute(&st.sql, None).await.and_then(|r| check_affected(st, r.affected)) {
+            failed = Some(format!("instrução {} de {}: {e}", i + 1, stmts.len()));
+            break;
         }
     }
-    if let Err(e) = s.execute(commit, None).await {
-        s.execute(rollback, None).await.ok();
-        return Err(e);
+    match (failed, sql_tx) {
+        (None, Some((_, commit, rollback))) => {
+            if let Err(e) = s.execute(commit, None).await {
+                s.execute(rollback, None).await.ok();
+                return Err(e);
+            }
+        }
+        (None, None) => s.tx_end(true).await?,
+        (Some(msg), Some((_, _, rollback))) => {
+            let note = if s.execute(rollback, None).await.is_ok() { "nada foi gravado" } else { "ROLLBACK falhou" };
+            return Err(Error::Database(format!("{msg} ({note})")));
+        }
+        (Some(msg), None) => {
+            let note = if s.tx_end(false).await.is_ok() { "nada foi gravado" } else { "ROLLBACK falhou" };
+            return Err(Error::Database(format!("{msg} ({note})")));
+        }
     }
     Ok(ApplyReport { applied: stmts.len(), transactional: true })
 }

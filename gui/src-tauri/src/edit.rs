@@ -25,7 +25,12 @@ pub async fn edit_lookup(state: tauri::State<'_, AppState>, conn_id: Uuid, sql: 
 
 /// Grava tudo de uma vez na sessão aberta; recusa conexão somente leitura.
 #[tauri::command]
-pub async fn apply_changes(state: tauri::State<'_, AppState>, conn_id: Uuid, statements: Vec<EditStatement>) -> Result<ApplyReport> {
+pub async fn apply_changes(
+    state: tauri::State<'_, AppState>,
+    conn_id: Uuid,
+    statements: Vec<EditStatement>,
+    no_tx: Option<bool>,
+) -> Result<ApplyReport> {
     let cfg = state.store.lock().await.get(conn_id)?.clone();
     if cfg.read_only {
         return Err(Error::Database("conexão somente leitura: alterações não permitidas".into()));
@@ -34,7 +39,7 @@ pub async fn apply_changes(state: tauri::State<'_, AppState>, conn_id: Uuid, sta
     let s = state.session(conn_id).await?;
     let mut s = s.lock().await;
     let t0 = Instant::now();
-    let r = edit::apply(s.as_mut(), cfg.driver, &statements).await;
+    let r = edit::apply(s.as_mut(), cfg.driver, &statements, no_tx.unwrap_or(false)).await;
     applog::result("apply_changes", t0, &r, |x| x.applied);
     r
 }

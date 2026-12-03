@@ -210,6 +210,8 @@ impl Session for MySession {
                 comment: r[4].clone().filter(|c| !c.is_empty()),
                 position: col(&r, 5).parse().unwrap_or(0),
                 pk: col(&r, 6) == "PRI",
+                // VIRTUAL/STORED GENERATED; auto_increment continua gravável
+                generated: col(&r, 7).to_uppercase().contains("GENERATED"),
             });
         }
         for r in self.texts(ENT_IDX_SQL, dt()).await? {
@@ -289,7 +291,8 @@ const ENT_HEAD_SQL: &str = "SELECT CAST(table_type AS CHAR), CAST(engine AS CHAR
      CAST(update_time AS CHAR), CAST(table_collation AS CHAR) \
      FROM information_schema.tables WHERE table_schema = ? AND table_name = ?";
 const ENT_COLS_SQL: &str = "SELECT CAST(column_name AS CHAR), CAST(column_type AS CHAR), CAST(is_nullable AS CHAR), \
-     CAST(column_default AS CHAR), CAST(column_comment AS CHAR), CAST(ordinal_position AS CHAR), CAST(column_key AS CHAR) \
+     CAST(column_default AS CHAR), CAST(column_comment AS CHAR), CAST(ordinal_position AS CHAR), CAST(column_key AS CHAR), \
+     CAST(extra AS CHAR) \
      FROM information_schema.columns WHERE table_schema = ? AND table_name = ? ORDER BY ordinal_position";
 const ENT_IDX_SQL: &str = "SELECT CAST(index_name AS CHAR), CAST(MAX(non_unique) AS CHAR), \
      CAST(GROUP_CONCAT(column_name ORDER BY seq_in_index SEPARATOR '\t') AS CHAR), CAST(MAX(index_type) AS CHAR) \

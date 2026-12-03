@@ -10,6 +10,8 @@ export interface EntityColumn {
   comment: string | null;
   position: number;
   pk: boolean;
+  /** gerada pelo banco (IDENTITY ALWAYS, calculada): não entra no INSERT/UPDATE */
+  generated?: boolean;
 }
 
 export interface EntityIndex { name: string; unique: boolean; columns: string[]; kind: string | null }

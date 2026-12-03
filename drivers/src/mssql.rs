@@ -426,6 +426,7 @@ impl Session for MsSession {
                 comment: txt(&r[4]),
                 position: match r[5] { Value::Int(n) => n as u32, _ => 0 },
                 pk: r[6] == Value::Int(1),
+                generated: r.get(7) == Some(&Value::Int(1)),
             });
         }
         let idx = self.rows(ENT_IDX_SQL, &[oid]).await?;
@@ -632,7 +633,8 @@ static ENT_COLS_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
            CAST((SELECT value FROM sys.extended_properties WHERE major_id = c.object_id AND minor_id = c.column_id \
               AND class = 1 AND name = 'MS_Description') AS nvarchar(4000)), c.column_id, \
            (SELECT COUNT(*) FROM sys.indexes i JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id \
-              WHERE i.object_id = c.object_id AND i.is_primary_key = 1 AND ic.column_id = c.column_id) \
+              WHERE i.object_id = c.object_id AND i.is_primary_key = 1 AND ic.column_id = c.column_id), \
+           CAST(CASE WHEN c.is_identity = 1 OR c.is_computed = 1 THEN 1 ELSE 0 END AS int) \
          {} LEFT JOIN sys.default_constraints d ON d.object_id = c.default_object_id \
          LEFT JOIN sys.computed_columns cc ON cc.object_id = c.object_id AND cc.column_id = c.column_id \
          WHERE c.object_id = CAST(@P1 AS int) ORDER BY c.column_id",

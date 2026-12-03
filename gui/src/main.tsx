@@ -3,8 +3,10 @@ import { createRoot } from "react-dom/client";
 import App from "./App";
 import "./styles.css";
 import { apply } from "./settings";
+import { installUi } from "./ui";
 
 apply();
+installUi();
 
 // erro de JS nunca deixa a janela em branco: mostra a mensagem
 function showFatal(msg: string) {

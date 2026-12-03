@@ -50,7 +50,7 @@ async fn scenario(s: &mut Box<dyn Session>, d: DriverKind, schema: Option<&str>,
     ]);
     let stmts = edit::statements(&ok).unwrap();
     println!("{}", edit::script(&stmts));
-    let rep = edit::apply(s.as_mut(), d, &stmts).await.unwrap();
+    let rep = edit::apply(s.as_mut(), d, &stmts, false).await.unwrap();
     assert_eq!((rep.applied, rep.transactional), (4, true));
     let r = rows(s).await;
     assert_eq!(r.len(), 3);
@@ -64,7 +64,7 @@ async fn scenario(s: &mut Box<dyn Session>, d: DriverKind, schema: Option<&str>,
         RowChange::Update { key: vec![kv("id", Value::Int(2))], set: vec![kv("nome", text("zz"))] },
         RowChange::Update { key: vec![kv("id", Value::Int(99))], set: vec![kv("nome", text("x"))] },
     ]);
-    let err = edit::apply(s.as_mut(), d, &edit::statements(&bad).unwrap()).await.unwrap_err().to_string();
+    let err = edit::apply(s.as_mut(), d, &edit::statements(&bad).unwrap(), false).await.unwrap_err().to_string();
     assert!(err.contains("afetou 0") && err.contains("nada foi gravado"), "{err}");
     assert_eq!(rows(s).await[1][1], text("b"));
 
@@ -73,7 +73,7 @@ async fn scenario(s: &mut Box<dyn Session>, d: DriverKind, schema: Option<&str>,
         RowChange::Delete { key: vec![kv("id", Value::Int(4))] },
         RowChange::Insert { values: vec![kv("id", Value::Int(1)), kv("nome", text("dup"))] },
     ]);
-    assert!(edit::apply(s.as_mut(), d, &edit::statements(&dup).unwrap()).await.is_err());
+    assert!(edit::apply(s.as_mut(), d, &edit::statements(&dup).unwrap(), false).await.is_err());
     assert_eq!(rows(s).await.len(), 3);
 
     specials(s, d, &req).await;
@@ -96,7 +96,7 @@ async fn specials(s: &mut Box<dyn Session>, d: DriverKind, req: &dyn Fn(Vec<RowC
     ]);
     let stmts = edit::statements(&r).unwrap();
     println!("{}", edit::script(&stmts));
-    edit::apply(s.as_mut(), d, &stmts).await.unwrap();
+    edit::apply(s.as_mut(), d, &stmts, false).await.unwrap();
     let r = s.execute("select id, obs, cnt, quando from dbv_edit where id in (1, 10) order by id", None).await.unwrap().rows;
     assert_eq!(r.len(), 2);
     assert_eq!(r[0][1], Value::Null);

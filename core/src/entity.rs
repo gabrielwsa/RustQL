@@ -15,6 +15,10 @@ pub struct EntityColumn {
     /// posição 1..n
     pub position: u32,
     pub pk: bool,
+    /// gerada sempre pelo banco (IDENTITY ALWAYS, coluna calculada, row change
+    /// timestamp): não entra no INSERT nem no UPDATE do grid
+    #[serde(default)]
+    pub generated: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

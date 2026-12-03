@@ -211,7 +211,8 @@ fn lite_entity(c: &Connection, name: &str) -> rusqlite::Result<Option<Entity>> {
 
     // colunas e PK (pk = posição na chave, 0 = fora)
     let mut pk: Vec<(i64, String)> = Vec::new();
-    let mut st = c.prepare("SELECT cid, name, type, \"notnull\", dflt_value, pk FROM pragma_table_info(?1) ORDER BY cid")?;
+    // table_xinfo: hidden 2/3 = coluna gerada (1 = oculta de tabela virtual, fica de fora)
+    let mut st = c.prepare("SELECT cid, name, type, \"notnull\", dflt_value, pk, hidden FROM pragma_table_xinfo(?1) WHERE hidden <> 1 ORDER BY cid")?;
     let mut rows = st.query(params![name])?;
     while let Some(r) = rows.next()? {
         let (cid, col, pkpos): (i64, String, i64) = (r.get(0)?, r.get(1)?, r.get(5)?);
@@ -226,6 +227,7 @@ fn lite_entity(c: &Connection, name: &str) -> rusqlite::Result<Option<Entity>> {
             comment: None,
             position: cid as u32 + 1,
             pk: pkpos > 0,
+            generated: r.get::<_, i64>(6)? >= 2,
         });
     }
     pk.sort();

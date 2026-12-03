@@ -49,7 +49,8 @@ pub(super) fn cols_sql(s: &str, t: &str) -> String {
               ELSE '' END CONCAT \
          CASE WHEN CCSID IS NOT NULL AND DATA_TYPE IN ('CHAR', 'VARCHAR', 'CLOB', 'GRAPHIC', 'VARGRAPHIC', 'DBCLOB') \
               THEN ' CCSID ' CONCAT TRIM(CHAR(CCSID)) ELSE '' END, \
-         IS_NULLABLE, COLUMN_DEFAULT, COLUMN_TEXT, LONG_COMMENT, COLUMN_HEADING, ORDINAL_POSITION, SYSTEM_COLUMN_NAME \
+         IS_NULLABLE, COLUMN_DEFAULT, COLUMN_TEXT, LONG_COMMENT, COLUMN_HEADING, ORDINAL_POSITION, SYSTEM_COLUMN_NAME, \
+         CASE WHEN IDENTITY_GENERATION = 'ALWAYS' OR HAS_DEFAULT = 'E' THEN 'Y' ELSE 'N' END \
          FROM QSYS2.SYSCOLUMNS WHERE {} ORDER BY ORDINAL_POSITION",
         wh(s, t, "TABLE_SCHEMA", "TABLE_NAME")
     )
@@ -141,6 +142,8 @@ pub(super) fn columns(rows: &Rows, pk: &[String]) -> Vec<EntityColumn> {
                 default: g(r, 3),
                 comment,
                 position: gs(r, 7).parse().unwrap_or(0),
+                // IDENTITY GENERATED ALWAYS (I) ou ROW CHANGE TIMESTAMP (HAS_DEFAULT E)
+                generated: gs(r, 9) == "Y",
             }
         })
         .collect()

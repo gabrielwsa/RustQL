@@ -1,4 +1,5 @@
 import { RunInline, RunOverlay } from "./RunIndicator";
+import { friendlyError } from "../errors";
 import Select from "./Select";
 import { invoke } from "@tauri-apps/api/core";
 import { tablePath } from "../grid/edit";
@@ -6,7 +7,8 @@ import { scriptsChanged } from "./ScriptsPanel";
 import { settings } from "../settings";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { api, byteOffset, ConnectionConfig, isReadOnlySql, QueryResult } from "../api";
-import CodeEditor, { EditorHandle } from "./CodeEditor";
+import CodeEditor, { EditorHandle, markError } from "./CodeEditor";
+import { errorSpan, stmtOffset } from "../editor/errspan";
 import ResultGrid, { fmtMs } from "./ResultGrid";
 import { ask, policyCheck } from "./Confirm";
 import { t } from "../i18n";
@@ -115,7 +117,7 @@ export default function SqlEditor(p: Props) {
   cur.current = p;
 
   const addLog = (sql: string, msg: string, ok: boolean) =>
-    set((x) => ({ log: [{ at: new Date().toLocaleTimeString(), sql, msg, ok }, ...x.log].slice(0, 500), logClosed: ok ? x.logClosed : false }));
+    set((x) => ({ log: [{ at: new Date().toLocaleTimeString(), sql, msg: ok ? msg : friendlyError(msg), ok }, ...x.log].slice(0, 500), logClosed: ok ? x.logClosed : false }));
   /** fecha a aba Log: mostra o último resultado, ou recolhe o painel */
   const closeLog = () => set((x) => ({ logClosed: true, panel: x.panel === "log" ? (x.results[x.results.length - 1]?.id ?? "none") : x.panel }));
 
@@ -157,6 +159,16 @@ export default function SqlEditor(p: Props) {
   // trocou de conexão: o pedido antigo não vale mais
   useEffect(() => { pending.current = null; }, [p.conn?.id]);
 
+  /** sublinha no editor o nome citado no erro (dentro da instrução que falhou) */
+  const showErrorAt = (sql: string, msg: string) => {
+    const v = handle.view;
+    if (!v) return;
+    const doc = v.state.doc.toString();
+    const at = stmtOffset(doc, sql, v.state.selection.main.head);
+    const sp = at == null ? null : errorSpan(msg, sql.trim());
+    if (at != null && sp) markError(v, { from: at + sp.from, to: at + sp.to });
+  };
+
   const run = async (raw: string[], mode: Mode, fetch: number | null = page()) => {
     const conn = cur.current.conn;
     if (!conn || raw.length === 0 || store.s.busy) return;
@@ -185,6 +197,7 @@ export default function SqlEditor(p: Props) {
         } catch (e) {
           addLog(sql, String(e), false);
           set(() => ({ panel: "log", logClosed: false }));
+          showErrorAt(sql, String(e));
           failed = true;
           break;
         }

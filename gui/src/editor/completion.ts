@@ -5,7 +5,8 @@ import type { DriverKind } from "../api";
 import { editorApi, type MetaName } from "./api";
 import { foldCase, quoteIdent } from "./dialects";
 import { t } from "../i18n";
-import { cursorContext, type NamePart, qualifiers, statementTokens, tableRefs, tokenize } from "./sqlparse";
+import { cursorContext, type NamePart, qualifiers, statementTokens, tableRefs, tokenize, type TableRef } from "./sqlparse";
+import { entityApi, type Entity } from "../entity/api";
 
 export interface CompletionEnv {
   connId: string | null;
@@ -109,6 +110,53 @@ async function columns(env: CompletionEnv, m: Meta, schema: string, table: strin
   return c;
 }
 
+// JOIN ... ON: condição pronta pelas chaves estrangeiras entre a tabela do JOIN e as anteriores
+const entities = new Map<string, Promise<Entity | null>>();
+function entityOf(env: CompletionEnv, schema: string, table: string): Promise<Entity | null> {
+  const key = `${env.connId}\u0000${schema}\u0000${table}`;
+  let p = entities.get(key);
+  if (!p) {
+    const path = env.driver === "sqlite" ? ["tables", table] : [schema, "tables", table];
+    p = entityApi.get(env.connId!, path).catch(() => null);
+    entities.set(key, p);
+  }
+  return p;
+}
+const JOIN_ON = /\bjoin\s+((?:[\w$#@"`[\]]+[./])*[\w$#@"`[\]]+)(?:\s+(?:as\s+)?([\w$#@]+))?\s+on\s+[\w$#@]*$/i;
+
+async function joinConditions(env: CompletionEnv, m: Meta, before: string, refs: TableRef[]): Promise<Completion[]> {
+  const j = JOIN_ON.exec(before);
+  if (!j) return [];
+  const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+  const strip = (s: string) => s.replace(/^["`[]|["`\]]$/g, "");
+  const jParts = j[1].split(/[./]/).map(strip);
+  const jAlias = j[2] && !/^on$/i.test(j[2]) ? j[2] : null;
+  const jRef = refs.find((r) => r.alias && jAlias ? same(r.alias.name, jAlias) : same(r.parts[r.parts.length - 1]?.name ?? "", jParts[jParts.length - 1]));
+  if (!jRef) return [];
+  const jt = await resolveTable(env, m, jRef.parts);
+  if (!jt) return [];
+  const je = await entityOf(env, jt.schema, jt.table);
+  if (!je) return [];
+  const q = (n: string) => quoteIdent(env.driver, n);
+  const nameOf = (r: TableRef) => r.alias?.name ?? r.parts.map((p) => p.name).join(".");
+  const jn = nameOf(jRef);
+  const out: Completion[] = [];
+  for (const r of refs) {
+    if (r === jRef || r.subquery) continue;
+    const rt = await resolveTable(env, m, r.parts);
+    if (!rt) continue;
+    const rn = nameOf(r);
+    // JOIN -> anterior (FK da tabela do JOIN) e anterior -> JOIN (FK que aponta para ela)
+    for (const fk of je.foreign_keys) if (same(fk.ref_table, rt.table)) {
+      out.push({ label: fk.columns.map((c, i) => `${jn}.${q(c)} = ${rn}.${q(fk.ref_columns[i] ?? c)}`).join(" AND "), type: "keyword", detail: `FK ${fk.name}`, boost: 20 });
+    }
+    for (const fk of je.references) if (same(fk.table, rt.table)) {
+      out.push({ label: fk.columns.map((c, i) => `${jn}.${q(fk.ref_columns[i] ?? c)} = ${rn}.${q(c)}`).join(" AND "), type: "keyword", detail: `FK ${fk.name}`, boost: 20 });
+    }
+  }
+  return out;
+}
+
 const KIND_LABEL: Record<string, string> = { table: t.edKindTable, view: t.edKindView, column: "" };
 
 function opt(env: CompletionEnv, n: MetaName, boost = 0): Completion {
@@ -128,7 +176,8 @@ export function metaCompletion(getEnv: () => CompletionEnv): CompletionSource {
     const lexOpt = { hashComments: env.driver === "mysql" || env.driver === "mariadb", systemNaming: env.systemNaming };
     const c = cursorContext(doc, cx.pos, lexOpt);
     if (c.inert) return null;
-    if (c.parts.length === 0 && c.typed === "" && !cx.explicit) return null;
+    // depois de "JOIN t ON " já sugere a condição pela FK
+    if (c.parts.length === 0 && c.typed === "" && !cx.explicit && !JOIN_ON.test(doc.slice(Math.max(0, cx.pos - 4000), cx.pos))) return null;
 
     let m: Meta;
     try { m = await ensureMeta(env, doc); } catch { return null; }
@@ -140,6 +189,7 @@ export function metaCompletion(getEnv: () => CompletionEnv): CompletionSource {
 
     try {
       if (c.parts.length === 0) {
+        options.push(...await joinConditions(env, m, doc.slice(Math.max(0, cx.pos - 4000), cx.pos), refs));
         for (const s of m.defaults) for (const t of m.tables.get(s) ?? []) options.push(opt(env, t, 1));
         for (const s of m.schemas) options.push({ label: quoteIdent(env.driver, s), type: "namespace", detail: "schema" });
         for (const r of refs) if (r.alias) options.push({ label: r.alias.name, type: "variable", detail: "alias", boost: 3 });

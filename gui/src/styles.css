@@ -567,3 +567,15 @@ button.sel.open .sel-caret { color: var(--accent); }
 .tl-row button.icon { visibility: hidden; flex: none; }
 .tl-row:hover button.icon, .tl-row.hi button.icon { visibility: visible; }
 .tl-empty { padding: 12px 14px; }
+
+/* toast: aviso curto no canto */
+.toast-host { position: fixed; right: 16px; bottom: 34px; z-index: 5000; display: flex; flex-direction: column; gap: 6px; align-items: flex-end; pointer-events: none; }
+.toast { background: var(--panel); color: var(--fg); border: 1px solid var(--line); border-left: 3px solid var(--accent); border-radius: var(--radius-sm); padding: 7px 14px; box-shadow: 0 6px 20px rgba(0,0,0,.4); font-size: calc(var(--ui-font, 14px) - 1px); max-width: 420px; opacity: 0; }
+
+/* trecho do erro no editor SQL */
+.cm-err-mark { text-decoration: underline wavy var(--err); text-decoration-skip-ink: none; text-underline-offset: 3px; background: color-mix(in srgb, var(--err) 14%, transparent); }
+
+/* WHERE / ORDER BY como mini editor SQL: com cara de campo */
+.sql-line { align-items: center; min-height: 28px; background: var(--field); border: 1px solid var(--field-line); border-radius: var(--radius-sm); font-size: var(--editor-font, 15px); cursor: text; }
+.sql-line:focus-within { border-color: var(--accent); }
+.sql-line .cm-editor { width: 100%; }

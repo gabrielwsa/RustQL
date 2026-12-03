@@ -257,6 +257,7 @@ impl Session for PgSession {
                 comment: r.get(4),
                 position: r.get::<_, i16>(5) as u32,
                 pk: r.get(6),
+                generated: r.get(7),
             });
         }
         for r in c.query(ENT_IDX_SQL, &[&oid]).await.map_err(pg_err)? {
@@ -351,7 +352,8 @@ const ENT_HEAD_SQL: &str = "select c.oid, c.relkind::text, pg_get_userbyid(c.rel
 
 const ENT_COLS_SQL: &str = "select a.attname::text, format_type(a.atttypid, a.atttypmod), not a.attnotnull, \
      pg_get_expr(d.adbin, d.adrelid), col_description(a.attrelid, a.attnum), a.attnum, \
-     exists (select 1 from pg_index x where x.indrelid = a.attrelid and x.indisprimary and a.attnum = any(x.indkey)) \
+     exists (select 1 from pg_index x where x.indrelid = a.attrelid and x.indisprimary and a.attnum = any(x.indkey)), \
+     (a.attidentity = 'a' or a.attgenerated = 's') \
      from pg_attribute a left join pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum \
      where a.attrelid = $1 and a.attnum > 0 and not a.attisdropped order by a.attnum";
 

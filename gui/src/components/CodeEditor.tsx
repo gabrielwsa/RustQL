@@ -8,7 +8,7 @@ import { autocompletion, startCompletion, type CompletionSource } from "@codemir
 import { openSearchPanel } from "@codemirror/search";
 import type { Command, KeyBinding } from "@codemirror/view";
 import { ACTIONS, binding, normalize, toCodeMirror, useKeymap } from "../keymap";
-import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
+import { HighlightStyle, matchBrackets, syntaxHighlighting } from "@codemirror/language";
 import { keywordCompletionSource, sql } from "@codemirror/lang-sql";
 import { tags } from "@lezer/highlight";
 import type { DriverKind } from "../api";
@@ -44,7 +44,7 @@ const theme = EditorView.theme(
 );
 
 // cores do SQL: palavras-chave em azul forte (como no DBeaver), textos verdes, números laranja
-const colors = HighlightStyle.define([
+export const colors = HighlightStyle.define([
   { tag: [tags.keyword, tags.operatorKeyword, tags.controlKeyword, tags.definitionKeyword, tags.modifier], color: "#4f9cf0", fontWeight: "700" },
   { tag: [tags.string, tags.special(tags.string)], color: "#7fc77a" },
   { tag: [tags.number, tags.integer, tags.float], color: "#e5a25a" },
@@ -97,6 +97,51 @@ export function parseRef(s: string): { schema: string | null; name: string } | n
   const name = parts[parts.length - 1];
   return { schema: parts.length >= 2 ? parts[parts.length - 2] : null, name };
 }
+// trecho do erro sublinhado em vermelho (some ao editar)
+const setErrMark = StateEffect.define<{ from: number; to: number } | null>();
+const errField = StateField.define<DecorationSet>({
+  create: () => Decoration.none,
+  update(d, tr) {
+    for (const e of tr.effects) if (e.is(setErrMark)) {
+      return e.value && e.value.to > e.value.from ? Decoration.set([Decoration.mark({ class: "cm-err-mark" }).range(e.value.from, e.value.to)]) : Decoration.none;
+    }
+    return tr.docChanged ? Decoration.none : d;
+  },
+  provide: (f) => EditorView.decorations.from(f),
+});
+/** sublinha o trecho do erro e rola até ele (null limpa) */
+export function markError(v: EditorView, span: { from: number; to: number } | null) {
+  const len = v.state.doc.length;
+  const s = span && { from: Math.min(span.from, len), to: Math.min(span.to, len) };
+  v.dispatch({ effects: [setErrMark.of(s), ...(s ? [EditorView.scrollIntoView(s.from, { y: "nearest" })] : [])] });
+}
+
+/** duplo clique junto de um parêntese/colchete/chave: seleciona o que tem dentro (como no DBeaver) */
+export function selectBracketInside(e: MouseEvent, v: EditorView): boolean {
+  if (e.detail !== 2 || e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return false;
+  const pos = v.posAtCoords({ x: e.clientX, y: e.clientY });
+  if (pos == null) return false;
+  const st = v.state;
+  // bracket no índice i: abre procura para frente, fecha para trás
+  const at = (i: number) => {
+    const ch = st.sliceDoc(i, i + 1);
+    if (i < 0 || !/[()[\]{}]/.test(ch)) return null;
+    const m = /[([{]/.test(ch) ? matchBrackets(st, i, 1) : matchBrackets(st, i + 1, -1);
+    return m && m.matched && m.end ? m : null;
+  };
+  // primeiro o caractere sob o ponteiro, depois os vizinhos do ponto clicado
+  const c = v.coordsAtPos(pos);
+  const under = c && e.clientX < c.left ? pos - 1 : pos;
+  const m = at(under) ?? at(pos - 1) ?? at(pos);
+  if (!m) return false;
+  const a = m.start.from < m.end!.from ? m.start : m.end!;
+  const b = a === m.start ? m.end! : m.start;
+  e.preventDefault();
+  v.dispatch({ selection: { anchor: a.to, head: b.from }, scrollIntoView: true, userEvent: "select.pointer" });
+  v.focus();
+  return true;
+}
+
 const setLink = StateEffect.define<{ from: number; to: number } | null>();
 const linkField = StateField.define<DecorationSet>({
   create: () => Decoration.none,
@@ -170,6 +215,7 @@ export default function CodeEditor(p: Props) {
           theme,
           syntaxHighlighting(colors),
           linkField,
+          errField,
           EditorView.domEventHandlers({
             mousemove: (e, v) => {
               const pos = e.ctrlKey || e.metaKey ? v.posAtCoords({ x: e.clientX, y: e.clientY }) : null;
@@ -181,6 +227,7 @@ export default function CodeEditor(p: Props) {
             mouseleave: (_e, v) => { if (v.state.field(linkField).size) v.dispatch({ effects: setLink.of(null) }); return false; },
             keyup: (e, v) => { if (!e.ctrlKey && !e.metaKey && v.state.field(linkField).size) v.dispatch({ effects: setLink.of(null) }); return false; },
             mousedown: (e, v) => {
+              if (selectBracketInside(e, v)) return true;
               if (!(e.ctrlKey || e.metaKey) || e.button !== 0 || e.shiftKey || e.altKey || !cb.current.onCtrlClick) return false;
               const pos = v.posAtCoords({ x: e.clientX, y: e.clientY });
               if (pos == null) return false;

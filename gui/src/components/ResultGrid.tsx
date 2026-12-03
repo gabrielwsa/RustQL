@@ -1,4 +1,6 @@
 import type { ResultFk } from "../grid/edit";
+import { friendlyError } from "../errors";
+import { toast } from "./Toast";
 import VirtualKeyDialog from "../grid/VirtualKeyDialog";
 import { save, settings, subscribe } from "../settings";
 import { useContext, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
@@ -153,6 +155,21 @@ const textW = (() => {
   };
 })();
 
+// largura e ordem das colunas por conexão + tabela (localStorage), pelo nome da coluna
+const LAYOUT_KEY = "gridLayout";
+type ColLayout = { w?: Record<string, number>; order?: string[] };
+function loadLayout(key: string | null): ColLayout {
+  if (!key) return {};
+  try { return (JSON.parse(localStorage.getItem(LAYOUT_KEY) ?? "{}") as Record<string, ColLayout>)[key] ?? {}; } catch { return {}; }
+}
+function saveLayout(key: string | null, patch: ColLayout) {
+  if (!key) return;
+  let all: Record<string, ColLayout> = {};
+  try { all = JSON.parse(localStorage.getItem(LAYOUT_KEY) ?? "{}"); } catch { /* novo */ }
+  all[key] = { ...all[key], ...patch };
+  try { localStorage.setItem(LAYOUT_KEY, JSON.stringify(all)); } catch { /* cheio */ }
+}
+
 export default function ResultGrid(props: Props) {
   const { r: base, busy, onFetchMore, onFetchAll, sql, connId, dialect, onServerSort, onServerFilter, serverSort, serverFiltered, onRefresh } = props;
   useKeymap(); // dicas dos menus seguem os atalhos configurados
@@ -205,11 +222,21 @@ export default function ResultGrid(props: Props) {
   const focusNew = useRef<number | null>(null);
 
   const server = !!onServerSort;
+  const layoutKey = useMemo(() => { const tb = sql ? sourceTable(sql) : null; return tb && connId ? `${connId}|${tb}` : null; }, [sql, connId]);
+  const [order, setOrder] = useState<string[] | null>(null);
   const ncols = r.columns.length;
   const colKey = r.columns.map((c) => c.name).join("\u0001");
 
   // outras colunas: zera ordenação, filtros e colunas ocultas; o mesmo resultado ampliado (buscar mais) mantém
-  useEffect(() => { setSort(null); setFilters([]); setQuick(""); setHidden(new Set()); setWidths({}); }, [colKey]);
+  useEffect(() => {
+    setSort(null); setFilters([]); setQuick(""); setHidden(new Set());
+    const lay = loadLayout(layoutKey);
+    const w: Record<number, number> = {};
+    r.columns.forEach((c, i) => { const v = lay.w?.[c.name]; if (v) w[i] = v; });
+    setWidths(w);
+    setOrder(lay.order ?? null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [colKey]);
   useEffect(() => { setCount(null); setNote(null); }, [sql, colKey]);
   useEffect(() => { setOver(null); }, [base]);
   // resultado novo: mudanças pendentes não valem mais
@@ -285,12 +312,18 @@ export default function ResultGrid(props: Props) {
     return out;
   }, [view, added]);
   const nRows = layout.length;
-  const visCols = useMemo(() => r.columns.map((_, i) => i).filter((i) => !hidden.has(i)), [r.columns, hidden]);
+  const visCols = useMemo(() => {
+    const all = r.columns.map((_, i) => i).filter((i) => !hidden.has(i));
+    if (!order) return all;
+    const pos = (i: number) => { const k = order.indexOf(r.columns[i].name); return k < 0 ? order.length + i : k; };
+    return all.sort((a, b) => pos(a) - pos(b));
+  }, [r.columns, hidden, order]);
 
   // índices da seleção são da visão: visão nova, seleção nova
   useEffect(() => { setRects([]); setAnchor(null); setActive(null); setMenu(null); setEditing(null); }, [view]);
 
-  const flash = (text: string, err = false) => { setNote({ text, err }); setErrOpen(false); };
+  // erro: faixa acima do rodapé; aviso comum: toast que some sozinho
+  const flash = (text: string, err = false) => { if (err) { setNote({ text: friendlyError(text), err }); setErrOpen(false); } else toast(text); };
   const [errOpen, setErrOpen] = useState(false);
 
   /** valor exibido: o editado, senão o original */
@@ -421,7 +454,8 @@ export default function ResultGrid(props: Props) {
   // ---- edição ----
 
   const isDeleted = (vr: number) => { const s = layout[vr]; return !!s && "ri" in s && deleted.has(s.ri); };
-  const editableCol = (c: number) => !!meta?.colNames[c];
+  // coluna gerada pelo banco (IDENTITY ALWAYS, calculada): só leitura
+  const editableCol = (c: number) => !!meta?.colNames[c] && !meta?.cols[c]?.generated;
 
   /** `typed`: tecla digitada sobre a célula substitui o conteúdo (como no DBeaver) */
   const startEdit = (cell: Cell, typed?: string) => {
@@ -602,8 +636,10 @@ export default function ResultGrid(props: Props) {
     const vr = layout.findIndex((s) => "nr" in s && s.nr.id === id);
     if (vr < 0) return;
     focusNew.current = null;
-    pick({ r: vr, c: active?.c ?? visCols[0] ?? 0 }, PLAIN);
-    scrollTo(vr, active?.c ?? visCols[0]);
+    // coluna gerada (IDENTITY) não se digita: vai para a primeira que aceita valor
+    const c0 = active && editableCol(active.c) ? active.c : (visCols.find(editableCol) ?? visCols[0] ?? 0);
+    pick({ r: vr, c: c0 }, PLAIN);
+    scrollTo(vr, c0);
     wrap.current?.focus();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [layout]);
@@ -635,10 +671,12 @@ export default function ResultGrid(props: Props) {
     for (const [k, row] of Object.entries(edits)) {
       const ri = Number(k);
       if (deleted.has(ri)) continue;
-      out.push({ op: "update", key: key(ri), set: Object.entries(row).map(([c, v]) => [m.colNames[Number(c)]!, v]) });
+      const set = Object.entries(row).filter(([c]) => !m.cols[Number(c)]?.generated).map(([c, v]) => [m.colNames[Number(c)]!, v] as [string, CellValue]);
+      if (set.length) out.push({ op: "update", key: key(ri), set });
     }
     for (const a of added) {
-      out.push({ op: "insert", values: a.vals.flatMap((v, c) => (v && m.colNames[c] ? [[m.colNames[c]!, v] as [string, CellValue]] : [])) });
+      // coluna gerada (IDENTITY ALWAYS...) fica de fora: o banco preenche
+      out.push({ op: "insert", values: a.vals.flatMap((v, c) => (v && m.colNames[c] && !m.cols[c]?.generated ? [[m.colNames[c]!, v] as [string, CellValue]] : [])) });
     }
     return out;
   };
@@ -670,13 +708,41 @@ export default function ResultGrid(props: Props) {
     if (!s) return;
     if (!(await policyCheck(meta.conn, `${t.geProdAsk} (${pending})`))) return;
     setSaving(true);
+    // o que mudou, para piscar em verde depois de reler: chave final das linhas alteradas
+    const keyStr = (vals: (CellValue | undefined)[]) => JSON.stringify(meta.keyIdx.map((c) => vals[c] ?? null));
+    const touched = new Map<string, Set<number>>();
+    for (const [k, row] of Object.entries(edits)) {
+      const ri = Number(k);
+      if (deleted.has(ri)) continue;
+      const vals: (CellValue | undefined)[] = r.rows[ri].slice();
+      for (const [c, v] of Object.entries(row)) vals[Number(c)] = v;
+      touched.set(keyStr(vals), new Set(Object.keys(row).map(Number)));
+    }
+    const oldKeys = new Set(r.rows.map((row) => keyStr(row)));
+    const nDeleted = deleted.size;
     try {
-      const rep = await editApi.apply(connId, s);
+      let rep;
+      try {
+        rep = await editApi.apply(connId, s);
+      } catch (e) {
+        // IBM i: tabela sem journal não entra em transação (SQL7008); só grava sem se o usuário aceitar
+        if (!/7008|journal/i.test(String(e)) || !(await ask(t.geNoJournalAsk, true))) throw e;
+        rep = await editApi.apply(connId, s, true);
+      }
       discard();
-      flash(`${rep.applied} ${t.geSaved}`);
+      toast(`${rep.applied} ${t.geSaved}${nDeleted ? ` - ${nDeleted} ${t.geDeletedN}` : ""}${rep.transactional ? "" : ` (${t.trWasNoTx})`}`);
       // relê a consulta para mostrar o que ficou no banco
       try {
-        setOver(await api.execute(connId, sql, r.has_more ? Math.max(r.rows.length, 200) : null));
+        const fresh = await api.execute(connId, sql, r.has_more ? Math.max(r.rows.length, 200) : null);
+        setOver(fresh);
+        const fl = new Map<number, Set<number> | "row">();
+        fresh.rows.forEach((row, i) => {
+          const k = keyStr(row);
+          const t0 = touched.get(k);
+          if (t0) fl.set(i, t0);
+          else if (!oldKeys.has(k)) fl.set(i, "row"); // linha nova
+        });
+        if (fl.size) flashSaved(fl);
       } catch (e) {
         flash(String(e), true);
       }
@@ -685,6 +751,14 @@ export default function ResultGrid(props: Props) {
     } finally {
       setSaving(false);
     }
+  };
+
+  // células gravadas piscam em verde (forte, depois fraco, depois some)
+  const [saved, setSaved] = useState<{ map: Map<number, Set<number> | "row">; step: number } | null>(null);
+  const flashSaved = (map: Map<number, Set<number> | "row">) => {
+    setSaved({ map, step: 1 });
+    setTimeout(() => setSaved((s) => (s && s.map === map ? { map, step: 2 } : s)), 450);
+    setTimeout(() => setSaved((s) => (s && s.map === map ? null : s)), 1100);
   };
 
   // Ctrl+S com o foco no grid (ou na aba de dados) grava as mudanças; antes do Ctrl+S do editor de SQL
@@ -782,10 +856,13 @@ export default function ResultGrid(props: Props) {
       document.body.classList.remove("resizing");
       window.removeEventListener("mousemove", move);
       window.removeEventListener("mouseup", up);
+      setWidths((w) => { persistWidths(w); return w; });
     };
     window.addEventListener("mousemove", move);
     window.addEventListener("mouseup", up);
   };
+  const persistWidths = (w: Record<number, number>) =>
+    saveLayout(layoutKey, { w: Object.fromEntries(Object.entries(w).map(([i, v]) => [r.columns[Number(i)]?.name, v]).filter(([n]) => n)) });
 
   /** largura pelo maior texto da coluna (até 5000 linhas) */
   const fitCols = (cols: number[]) => {
@@ -809,6 +886,7 @@ export default function ResultGrid(props: Props) {
         max = Math.max(max, ctx.measureText(longest).width);
         next[c] = Math.min(1200, Math.ceil(max + 18));
       }
+      persistWidths(next);
       return next;
     });
   };
@@ -920,8 +998,51 @@ export default function ResultGrid(props: Props) {
     if (editing) commitEdit();
     e.preventDefault();
     wrap.current?.focus();
-    if (e.button === 0) pickCol(c, e);
+    if (e.button === 0) { pickCol(c, e); startColDrag(e, c); }
     else if (e.button === 2 && !colSelected(c)) pickCol(c, PLAIN);
+  };
+
+  // arrastar o cabeçalho muda a ordem das colunas (guardada por tabela)
+  const startColDrag = (e: React.MouseEvent, c: number) => {
+    if (e.shiftKey || e.ctrlKey || e.metaKey) return;
+    const x0 = e.clientX;
+    let on = false, target = -1;
+    const line = document.createElement("div");
+    line.className = "col-drop";
+    const ths = () => [...(wrap.current?.querySelectorAll<HTMLElement>("thead th[data-c]") ?? [])];
+    const move = (ev: MouseEvent) => {
+      if (!on && Math.abs(ev.clientX - x0) < 6) return;
+      if (!on) { on = true; document.body.classList.add("col-dragging"); document.body.appendChild(line); }
+      const list = ths();
+      // posição de inserção: antes da coluna cujo meio está à direita do ponteiro
+      target = list.findIndex((th) => { const b = th.getBoundingClientRect(); return ev.clientX < b.left + b.width / 2; });
+      if (target < 0) target = list.length;
+      const ref = list[Math.min(target, list.length - 1)]?.getBoundingClientRect();
+      const head = wrap.current?.getBoundingClientRect();
+      if (ref && head) {
+        line.style.left = `${Math.round(target >= list.length ? ref.right : ref.left) - 1}px`;
+        line.style.top = `${Math.round(head.top)}px`;
+        line.style.height = `${Math.round(head.height)}px`;
+      }
+    };
+    const up = () => {
+      window.removeEventListener("mousemove", move);
+      window.removeEventListener("mouseup", up);
+      line.remove();
+      document.body.classList.remove("col-dragging");
+      if (!on || target < 0) return;
+      const cur = visCols.slice();
+      const from = cur.indexOf(c);
+      if (from < 0 || target === from || target === from + 1) return;
+      cur.splice(from, 1);
+      cur.splice(target > from ? target - 1 : target, 0, c);
+      // ocultas ficam no fim, na ordem original
+      const names = [...cur, ...r.columns.map((_, i) => i).filter((i) => !cur.includes(i))].map((i) => r.columns[i].name);
+      setOrder(names);
+      saveLayout(layoutKey, { order: names });
+    };
+    window.addEventListener("mousemove", move);
+    window.addEventListener("mouseup", up);
   };
   const onHeadContext = (e: React.MouseEvent) => {
     const c = headCol(e);
@@ -989,6 +1110,17 @@ export default function ResultGrid(props: Props) {
       if (id === "grid.addRow") return run(addRow);
       // tecla imprimível começa a editar trocando o conteúdo
       if (active && !id && !ctrl && !e.altKey && e.key.length === 1 && !e.nativeEvent.isComposing) return run(() => startEdit(active, e.key));
+    }
+    // Home/End: começo/fim da linha; Ctrl+Home/Ctrl+End: primeira/última célula
+    if ((e.key === "Home" || e.key === "End") && nRows > 0 && visCols.length) {
+      e.preventDefault();
+      const cur = active ?? { r: 0, c: visCols[0] };
+      const end = e.key === "End";
+      const next = { r: ctrl ? (end ? nRows - 1 : 0) : cur.r, c: end ? visCols[visCols.length - 1] : visCols[0] };
+      if (e.shiftKey && anchor) { setRects((rs) => [...rs.slice(0, -1), norm(anchor, next)]); setActive(next); }
+      else pick(next, PLAIN);
+      scrollTo(next.r, next.c);
+      return;
     }
     const page = Math.max(1, Math.floor(height / ROW_H) - 1);
     const moves: Record<string, [number, number]> = {
@@ -1174,6 +1306,7 @@ export default function ResultGrid(props: Props) {
           let cls: string = !v || special ? "def" : v.t;
           if (rects.length && inRects(rects, vr, j)) cls += " sel";
           if (active && active.r === vr && active.c === j) cls += " act";
+          if (saved && !isNew) { const f = saved.map.get(ri); if (f && (f === "row" || f.has(j))) cls += saved.step === 1 ? " saved" : " saved2"; }
           if ((rowEdits && j in rowEdits) || (isNew && v !== undefined)) cls += " dirty";
           if (fkCols.has(j)) cls += " fk";
           if (editing && editing.cell.r === vr && editing.cell.c === j) {
@@ -1235,8 +1368,15 @@ export default function ResultGrid(props: Props) {
           </button>
         )}
         {meta?.virtual && (
-          <button className="ro-hint vk-btn on" title={t.vkChange} onClick={() => setVkOpen(true)}>
-            {"\uf084"} {t.vkActive}: {meta.keyIdx.map((i) => meta.colNames[i]).join(", ")}
+          <button className="ro-hint vk-btn on" onClick={() => setVkOpen(true)}
+            title={`${t.vkChange}\n\n${meta.keyIdx.map((i) => meta.colNames[i]).join(", ")}`}>
+            {"\uf084"} {t.vkActive}: {(() => {
+              // resumo curto: todas as colunas, ou as 2 primeiras + quantas faltam (lista inteira na dica)
+              const names = meta.keyIdx.map((i) => meta.colNames[i]);
+              const total = meta.needKey?.columns.length ?? 0;
+              if (names.length > 2 && names.length === total) return t.vkAllShort;
+              return names.length <= 2 ? names.join(", ") : `${names.slice(0, 2).join(", ")} +${names.length - 2}`;
+            })()}
           </button>
         )}
         {vkOpen && (needKey ?? meta?.needKey) && (
