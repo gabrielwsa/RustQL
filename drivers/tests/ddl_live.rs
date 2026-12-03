@@ -41,6 +41,7 @@ fn col(name: &str, ty: &str, params: &str, pk: bool, comment: Option<&str>) -> C
         default: None,
         pk,
         comment: comment.map(Into::into),
+        suffix: None,
     }
 }
 
