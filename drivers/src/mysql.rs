@@ -211,7 +211,9 @@ impl Session for MySession {
                 position: col(&r, 5).parse().unwrap_or(0),
                 pk: col(&r, 6) == "PRI",
                 // VIRTUAL/STORED GENERATED; auto_increment continua gravável
-                generated: col(&r, 7).to_uppercase().contains("GENERATED"),
+                // (DEFAULT_GENERATED do MySQL 8 é só padrão por expressão, coluna gravável)
+                generated: { let x = col(&r, 7).to_uppercase(); x.contains("VIRTUAL GENERATED") || x.contains("STORED GENERATED") },
+                extra: r[7].clone().filter(|x| !x.is_empty()),
             });
         }
         for r in self.texts(ENT_IDX_SQL, dt()).await? {

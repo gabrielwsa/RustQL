@@ -21,11 +21,11 @@ function F({ label, children }: { label?: string; children: React.ReactNode }) {
 
 const blankCol = (types: TypeInfo[], pk = false): ColumnDef => {
   const ty = types[0];
-  return { name: "", data_type: ty?.name ?? "", params: ty?.default_params ?? "", nullable: !pk, default: null, pk, comment: null };
+  return { name: "", data_type: ty?.name ?? "", params: ty?.default_params ?? "", suffix: null, nullable: !pk, default: null, pk, comment: null };
 };
 
 /** Tipo: lista do dialeto + parâmetros (n / p,s). */
-function TypeField({ types, col, onChange }: { types: TypeInfo[]; col: ColumnDef; onChange(p: Partial<ColumnDef>): void }) {
+export function TypeField({ types, col, onChange }: { types: TypeInfo[]; col: ColumnDef; onChange(p: Partial<ColumnDef>): void }) {
   const ty = types.find((x) => x.name.toLowerCase() === col.data_type.toLowerCase());
   return (
     <>
@@ -37,7 +37,7 @@ function TypeField({ types, col, onChange }: { types: TypeInfo[]; col: ColumnDef
         {!ty && col.data_type && <option value={col.data_type}>{col.data_type}</option>}
         {types.map((x) => <option key={x.name} value={x.name}>{x.name}{x.suffix ? ` ${x.suffix}` : ""}</option>)}
       </Select>
-      <input className="obj-params" value={col.params} disabled={!ty?.params} placeholder={ty?.params ?? ""}
+      <input className="obj-params" value={col.params} disabled={ty ? !ty.params : false} placeholder={ty?.params ?? ""}
         title={ty?.params ?? ""} spellCheck={false} onChange={(e) => onChange({ params: e.target.value })} />
     </>
   );
@@ -69,7 +69,7 @@ export default function ObjectDialog({ target, onClose, onDone, onOpenScript }: 
   const [cascade, setCascade] = useState(false);
   const [unique, setUnique] = useState(false);
   const [cols, setCols] = useState<ColumnDef[]>([]);
-  const [one, setOne] = useState<ColumnDef>({ name: "", data_type: "", params: "", nullable: true, default: null, pk: false, comment: null });
+  const [one, setOne] = useState<ColumnDef>({ name: "", data_type: "", params: "", suffix: null, nullable: true, default: null, pk: false, comment: null });
   // índice: colunas da tabela e as escolhidas, na ordem do clique
   const [tableCols, setTableCols] = useState<string[] | null>(null);
   const [picked, setPicked] = useState<string[]>([]);

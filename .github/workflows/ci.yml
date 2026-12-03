@@ -1,0 +1,41 @@
+# CI da main: testes e build de release do app (sem empacotar).
+#
+# Além de pegar erro antes da tag, deixa o cache do Cargo salvo na branch padrão; o
+# workflow de release (que roda numa tag nova) só consegue ler cache daqui. Com isso o
+# release recompila só os nossos crates em vez de todas as dependências.
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['docs/**', '**.md']
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup
+        with:
+          cache-key: test-linux
+      - name: Testes
+        run: cargo test --workspace
+
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup
+        with:
+          cache-key: release-linux
+      # mesmo comando do release, sem gerar pacotes: compila com as mesmas features
+      - name: App gráfico (sem pacotes)
+        working-directory: gui
+        run: npx tauri build --no-bundle

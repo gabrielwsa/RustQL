@@ -427,6 +427,7 @@ impl Session for MsSession {
                 position: match r[5] { Value::Int(n) => n as u32, _ => 0 },
                 pk: r[6] == Value::Int(1),
                 generated: r.get(7) == Some(&Value::Int(1)),
+                extra: None,
             });
         }
         let idx = self.rows(ENT_IDX_SQL, &[oid]).await?;

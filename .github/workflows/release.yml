@@ -13,6 +13,10 @@
 #
 # Compila no Ubuntu 22.04 (glibc 2.35) para rodar também em distros mais antigas.
 # O release só é criado no fim, com todos os arquivos: um build que falha não publica nada.
+#
+# Tempo: testes e build rodam em paralelo; o cache do Cargo vem do CI da main (uma tag
+# nova não enxerga cache de outra tag), então só os nossos crates recompilam. Os pacotes
+# do sistema também ficam em cache.
 name: Release
 
 on:
@@ -33,6 +37,19 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  test:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup
+        with:
+          cache-key: test-linux
+          # cache de tag não serve para ninguém: só lê o da main
+          save-cache: 'false'
+      - name: Testes
+        run: cargo test --workspace
+
   linux:
     runs-on: ubuntu-22.04
     # um build travado não pode gastar horas
@@ -49,28 +66,14 @@ jobs:
             || { echo "::error::Versão inválida: $VERSION (use X.Y.Z)"; exit 1; }
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
 
-      - name: Dependências do sistema
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libxdo-dev libssl-dev \
-            patchelf file build-essential \
-            ruby ruby-dev libarchive-tools zstd
-          # fpm monta o pacote do Arch a partir do conteúdo do .deb
-          sudo gem install --no-document fpm
-
-      - uses: actions/setup-node@v5
+      - uses: ./.github/actions/setup
         with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: gui/package-lock.json
+          cache-key: release-linux
+          save-cache: 'false'
 
-      - uses: dtolnay/rust-toolchain@stable
-
-      # guarda as dependências Rust compiladas entre os builds: só os nossos crates recompilam
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: release-linux
+      # fpm monta o pacote do Arch a partir do conteúdo do .deb
+      - name: fpm
+        run: sudo gem install --no-document fpm
 
       # a versão do app vem da tag; os arquivos do repositório continuam como estão
       - name: Versão nos manifestos
@@ -82,20 +85,6 @@ jobs:
           mv tauri.conf.tmp gui/src-tauri/tauri.conf.json
           (cd gui && npm pkg set version="$VERSION")
           grep -m1 '^version' Cargo.toml
-
-      # o registro do npm às vezes derruba a conexão nos runners: tenta de novo
-      - name: npm ci
-        working-directory: gui
-        run: |
-          for i in 1 2 3; do
-            npm ci && exit 0
-            echo "npm ci falhou (tentativa $i), tentando de novo…"
-            sleep $((i * 15))
-          done
-          exit 1
-
-      - name: Testes
-        run: cargo test --workspace
 
       - name: App gráfico (deb, rpm, AppImage)
         working-directory: gui
@@ -127,6 +116,33 @@ jobs:
           sha256sum * > SHA256SUMS
           cat SHA256SUMS
 
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+          retention-days: 3
+      - run: echo "VERSION=$VERSION" > version.env
+      - uses: actions/upload-artifact@v4
+        with:
+          name: version
+          path: version.env
+          retention-days: 3
+
+  # só publica com testes e build ok
+  publish:
+    needs: [test, linux]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: version
+      - run: cat version.env >> "$GITHUB_ENV"
+
       - name: Notas da versão
         run: |
           {
@@ -153,9 +169,10 @@ jobs:
             *-*) KIND=--prerelease ;;
             *) KIND=--latest ;;
           esac
-          gh release delete "$TAG" --yes 2>/dev/null || true
+          gh release delete "$TAG" --yes --repo "$GITHUB_REPOSITORY" 2>/dev/null || true
           gh release create "$TAG" dist/* \
             --title "RustQL $VERSION" \
             --notes-file notes.md \
+            --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
             "$KIND"

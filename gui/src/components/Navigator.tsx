@@ -56,6 +56,8 @@ const nodeKey = (connId: string, path: string[]) => [connId, ...path].join(SEP);
 type Loaded = DbObject[] | "loading" | { error: string };
 
 interface Tree {
+  /** nó que pisca (revelado pela aba) */
+  flash: string | null;
   cache: Map<string, Loaded>;
   open: Set<string>;
   load(conn: ConnectionConfig, path: string[]): void;
@@ -147,6 +149,12 @@ export default function Navigator(p: Props) {
     setCache((m) => new Map([...m].filter(([k]) => !mine(k))));
     if (!keepOpen) setOpen((s) => new Set([...s].filter((k) => !mine(k))));
   }, []);
+  // estrutura mudou fora da árvore (renomear tabela nos detalhes): recarrega mantendo aberto
+  useEffect(() => {
+    const h = (e: Event) => reset((e as CustomEvent<string>).detail, true);
+    window.addEventListener("rustql:refresh-tree", h);
+    return () => window.removeEventListener("rustql:refresh-tree", h);
+  }, [reset]);
 
   // nós que têm descendente carregado casando com o filtro
   const hits = useMemo(() => {
@@ -189,6 +197,46 @@ export default function Navigator(p: Props) {
     prevConnected.current = now;
     if (fresh.length) setCollapsed((s) => new Set([...s, ...fresh]));
   }, [p.connected]);
+  // duplo clique na aba: abre a árvore até o objeto da aba, rola até ele e pisca
+  const [reveal, setReveal] = useState<string | null>(null);
+  const [flash, setFlash] = useState<string | null>(null);
+  useEffect(() => {
+    const h = (e: Event) => {
+      const d = (e as CustomEvent<{ connId: string; path: string[] | null }>).detail;
+      const c = p.conns.find((x) => x.id === d.connId);
+      if (!c) return;
+      p.onSelect(c.id);
+      setFilter("");
+      const path = d.path && p.connected.has(c.id) ? d.path : null;
+      if (path) {
+        setCollapsed((s) => { const n = new Set(s); n.delete(c.id); return n; });
+        setOpen((s) => {
+          const n = new Set(s);
+          for (let k = 1; k < path.length; k++) n.add(nodeKey(c.id, path.slice(0, k)));
+          return n;
+        });
+      }
+      setReveal(path ? nodeKey(c.id, path) : c.id);
+    };
+    window.addEventListener("rustql:reveal", h);
+    return () => window.removeEventListener("rustql:reveal", h);
+  });
+  useEffect(() => {
+    if (!reveal) return;
+    let tries = 0;
+    const iv = setInterval(() => {
+      // a chave tem \u0000 (CSS.escape troca por U+FFFD): compara direto
+      const el = [...document.querySelectorAll<HTMLElement>(".navigator [data-key]")].find((n) => n.dataset.key === reveal);
+      if (el) {
+        clearInterval(iv);
+        el.scrollIntoView({ block: "center" });
+        setFlash(reveal);
+        setReveal(null);
+        setTimeout(() => setFlash((f) => (f === reveal ? null : f)), 1600);
+      } else if (++tries > 50) { clearInterval(iv); setReveal(null); }
+    }, 100);
+    return () => clearInterval(iv);
+  }, [reveal]);
   const collapseAll = () => setCollapsed(new Set(p.conns.filter((c) => p.connected.has(c.id)).map((c) => c.id)));
   // achados no catálogo: carrega os nós até cada um (schema > Tabelas), e o filtro abre o caminho na árvore
   useEffect(() => {
@@ -210,7 +258,7 @@ export default function Navigator(p: Props) {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dbHits]);
-  const tree: Tree = { cache, open, load, toggle, filter, hits, actions: p, openObj: setObjDlg, collapsed, toggleConn, copyTable: (conn, path) => setCopySrc({ conn, path }) };
+  const tree: Tree = { cache, open, load, toggle, filter, hits, actions: p, openObj: setObjDlg, collapsed, toggleConn, copyTable: (conn, path) => setCopySrc({ conn, path }), flash };
 
   // depois de executar: recarrega só os nós afetados que já foram carregados
   const objDone = (o: ObjTarget) => {
@@ -318,7 +366,8 @@ function ConnNode({ c, onReset, onFilterEdit, ...p }: Props & {
   return (
     <div className={"conn-block" + tn.cls} style={tn.style}>
       <div
-        className={"node conn" + (p.selected === c.id ? " sel" : "")}
+        className={"node conn" + (p.selected === c.id ? " sel" : "") + (tree.flash === c.id ? " reveal" : "")}
+        data-key={c.id}
         onClick={() => { p.onSelect(c.id); if (on) tree.toggleConn(c.id); }}
         onDoubleClick={() => { if (!on && !busy) p.onToggleConnect(c); }}
         onContextMenu={(e) => { e.preventDefault(); p.onSelect(c.id); setMenu({ x: e.clientX, y: e.clientY }); }}
@@ -428,7 +477,8 @@ function ObjectTree({ conn, path, depth, shown }: { conn: ConnectionConfig; path
         return (
           <div key={o.name}>
             <div
-              className={"node" + (menu?.key === ok ? " sel" : "")}
+              className={"node" + (menu?.key === ok ? " sel" : "") + (tree.flash === ok ? " reveal" : "")}
+              data-key={ok}
               style={{ paddingLeft: depth * 14 }}
               onClick={() => {
                 // tabela/view: um clique abre os dados numa aba; o resto expande. Expandir tabela só pelo ">"

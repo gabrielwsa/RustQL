@@ -486,6 +486,7 @@ export default function App() {
       o && "sep",
       o && !x.data && { label: t.viewData, icon: "\uf0ce", onClick: () => viewData(o.c, o.path) },
       o && !x.entity && { label: t.navOpen, icon: "\uf2d0", onClick: () => openEntity(o.c, o.path) },
+      o && o.path[o.path.length - 2] === "tables" && { label: t.erdMenu, icon: "\uf1e0", onClick: () => window.dispatchEvent(new CustomEvent("rustql:erd", { detail: { connId: o.c.id, base: o.c.driver === "sqlite" ? [] : o.path.slice(0, 1), focus: o.path } })) },
       o && { label: t.showDdl, icon: "\uf121", onClick: () => showDdl(o.c, o.path) },
       o && { label: t.trMenu, icon: "\uf019", onClick: () => window.dispatchEvent(new CustomEvent("rustql:export", { detail: { connId: o.c.id, path: o.path } })) },
       "sep",
@@ -534,6 +535,8 @@ export default function App() {
           after={<button className="icon" title={withKey(t.newScript, "app.newScript")} onClick={() => openTab(newTab(selected ?? tab?.connId ?? null))}>{"\uf067"}</button>}>
           {tabs.map((x) => (
             <div key={x.id} className={"tab" + (x.id === active ? " active" : "")} onClick={() => setActive(x.id)}
+              onDoubleClick={() => x.connId && window.dispatchEvent(new CustomEvent("rustql:reveal", { detail: { connId: x.connId, path: x.data?.path ?? x.entity ?? x.erd?.focus ?? (x.erd?.base.length ? x.erd.base : null) } }))}
+              title={x.connId ? t.tabRevealHint : undefined}
               onAuxClick={(e) => e.button === 1 && closeTab(x.id)}
               onContextMenu={(e) => { e.preventDefault(); setTabMenu({ x: e.clientX, y: e.clientY, id: x.id }); }}>
               <span title={(() => {
@@ -569,7 +572,8 @@ export default function App() {
           <ErdView key={tab.id} conn={tabConn} base={tab.erd.base} focus={tab.erd.focus} isConnected={connected.has(tabConn.id)} />
         ) : tab.entity ? tabConn && (
           <EntityEditor key={tab.id} conn={tabConn} path={tab.entity}
-            isConnected={connected.has(tabConn.id)} onViewData={viewData} />
+            isConnected={connected.has(tabConn.id)} onViewData={viewData}
+            onRenamed={(p) => { patchTab(tab.id, { entity: p, title: p[p.length - 1] }); window.dispatchEvent(new CustomEvent("rustql:refresh-tree", { detail: tabConn.id })); }} />
         ) : <SqlEditor
           key={tab.id}
           text={tab.text}

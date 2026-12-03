@@ -659,3 +659,6 @@ body.erd-dragging, body.erd-dragging * { cursor: grabbing !important; user-selec
 .status .st-conn .st-where { color: var(--fg); }
 .status .st-conn .st-name { color: var(--muted); overflow: hidden; text-overflow: ellipsis; }
 .status .st-conn:hover .st-name { color: var(--fg); }
+
+/* nó revelado pelo duplo clique na aba */
+.navigator .node.reveal { background: color-mix(in srgb, var(--accent) 35%, transparent) !important; box-shadow: inset 3px 0 var(--accent); transition: background .6s; }

@@ -12,6 +12,8 @@ export interface ColumnDef {
   default: string | null;
   pk: boolean;
   comment: string | null;
+  /** complemento do tipo vindo do catálogo (CCSID 37, unsigned); null = o da lista */
+  suffix?: string | null;
 }
 
 type S = string | null;
@@ -20,7 +22,9 @@ export type DdlOp =
   | { op: "add_column"; schema: S; table: string; column: ColumnDef }
   | { op: "drop_column"; schema: S; table: string; column: string; cascade: boolean }
   | { op: "rename_column"; schema: S; table: string; column: string; new_name: string }
+  | { op: "alter_column"; schema: S; table: string; from: ColumnDef; to: ColumnDef; from_type: S; extra: S }
   | { op: "rename_table"; schema: S; table: string; new_name: string }
+  | { op: "set_table_prop"; schema: S; table: string; prop: string; value: S }
   | { op: "drop_table"; schema: S; name: string; view: boolean; cascade: boolean }
   | { op: "create_index"; schema: S; table: string; name: string; columns: string[]; unique: boolean }
   | { op: "drop_index"; schema: S; table: string; name: string }

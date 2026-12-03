@@ -208,7 +208,7 @@ pub fn split_type(full: &str) -> (String, String) {
 /// Definição da coluna para o CREATE TABLE do destino.
 pub fn column_def(c: &MapCol) -> ColumnDef {
     let (data_type, params) = split_type(&c.dst_type);
-    ColumnDef { name: c.dst_name.clone(), data_type, params, nullable: c.nullable, default: None, pk: c.pk, comment: None }
+    ColumnDef { name: c.dst_name.clone(), data_type, params, nullable: c.nullable, default: None, pk: c.pk, comment: None, suffix: None }
 }
 
 fn is_number(s: &str) -> bool {

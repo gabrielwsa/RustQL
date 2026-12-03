@@ -3,19 +3,25 @@ import { api, ConnectionConfig } from "../api";
 import { t } from "../i18n";
 import { Entity, entityApi, EntityForeignKey, humanSize } from "../entity/api";
 import "../entity/entity.css";
+import ColumnsEditor from "./ColumnsEditor";
+import ErdView from "./ErdView";
+import PropsEditor from "./PropsEditor";
+import { ddlSupported } from "../objects/api";
 import { tint, useProfiles } from "../profiles";
 
-type Sub = "props" | "columns" | "indexes" | "constraints" | "fks" | "refs" | "triggers" | "ddl";
+type Sub = "props" | "columns" | "indexes" | "constraints" | "fks" | "refs" | "triggers" | "ddl" | "erd";
 
 interface Props {
   conn: ConnectionConfig;
   path: string[];
   isConnected: boolean;
   onViewData(c: ConnectionConfig, path: string[]): void;
+  /** tabela renomeada nos detalhes: a aba passa a apontar para o nome novo */
+  onRenamed?(path: string[]): void;
 }
 
 // editor de entidade (somente leitura): estrutura lida do catálogo do banco
-export default function EntityEditor({ conn, path, isConnected, onViewData }: Props) {
+export default function EntityEditor({ conn, path, isConnected, onViewData, onRenamed }: Props) {
   const [ent, setEnt] = useState<Entity | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [sub, setSub] = useState<Sub>("props");
@@ -56,6 +62,7 @@ export default function EntityEditor({ conn, path, isConnected, onViewData }: Pr
     ["refs", t.entRefs, ent?.references.length ?? null],
     ["triggers", t.entTriggers, ent?.triggers.length ?? null],
     ["ddl", t.entDdl, null],
+    ...(ent?.kind !== "view" ? [["erd", t.erdMenu, null] as [Sub, string, number | null]] : []),
   ];
 
   const tn = tint(conn, profs);
@@ -79,8 +86,13 @@ export default function EntityEditor({ conn, path, isConnected, onViewData }: Pr
       </div>
       <div className="ent-body">
         {error ? <div className="msg err">{error}</div>
+          : sub === "erd" ? <div className="ent-erd"><ErdView conn={conn} base={conn.driver === "sqlite" ? [] : path.slice(0, 1)} focus={path} isConnected={isConnected} /></div>
           : sub === "ddl" ? <pre className="ent-ddl">{ddl ?? ""}</pre>
           : !ent ? <div className="muted pad">{t.entLoading}</div>
+          : sub === "props" && ddlSupported(conn.driver)
+            ? <PropsEditor conn={conn} ent={ent} path={path} onApplied={() => setGen((g) => g + 1)} onRenamed={(p) => onRenamed?.(p)} />
+          : sub === "columns" && ent.kind !== "view" && ddlSupported(conn.driver) && !conn.read_only
+            ? <ColumnsEditor conn={conn} ent={ent} onApplied={() => setGen((g) => g + 1)} />
           : <Section ent={ent} sub={sub} />}
       </div>
     </div>

@@ -132,6 +132,10 @@ pub struct ColumnDef {
     pub pk: bool,
     #[serde(default)]
     pub comment: Option<String>,
+    /// texto depois dos parâmetros vindo do catálogo (ex.: `CCSID 37`, `unsigned`);
+    /// ausente = o da lista de tipos
+    #[serde(default)]
+    pub suffix: Option<String>,
 }
 
 fn yes() -> bool {
@@ -162,7 +166,30 @@ pub enum DdlOp {
         cascade: bool,
     },
     RenameColumn { schema: Option<String>, table: String, column: String, new_name: String },
+    /// Alterar coluna existente: `from` como está no catálogo, `to` como ficou no editor.
+    /// Só o que mudou vira instrução.
+    AlterColumn {
+        schema: Option<String>,
+        table: String,
+        from: ColumnDef,
+        to: ColumnDef,
+        /// tipo exatamente como veio do catálogo (MySQL reescreve a definição inteira)
+        #[serde(default)]
+        from_type: Option<String>,
+        /// MySQL: coluna `extra` (auto_increment, on update ...), mantida no MODIFY
+        #[serde(default)]
+        extra: Option<String>,
+    },
     RenameTable { schema: Option<String>, table: String, new_name: String },
+    /// Propriedade da tabela editada nos detalhes: `comment`, `long_comment` (IBM i),
+    /// `engine` / `collation` (MySQL), `owner` (PostgreSQL). `value` vazio = remover.
+    SetTableProp {
+        schema: Option<String>,
+        table: String,
+        prop: String,
+        #[serde(default)]
+        value: Option<String>,
+    },
     DropTable {
         schema: Option<String>,
         name: String,
@@ -316,8 +343,18 @@ impl Ddl {
         if !p.is_empty() {
             out = format!("{out}({})", p.replace(' ', ""));
         }
-        if let Some(sfx) = known.and_then(|t| t.suffix) {
-            out = format!("{out} {sfx}");
+        match opt(&c.suffix) {
+            Some(sfx) => {
+                if !sfx.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, ' ' | '_')) {
+                    return Err(bad(format!("complemento inválido no tipo {name}: {sfx}")));
+                }
+                out = format!("{out} {sfx}");
+            }
+            None => {
+                if let Some(sfx) = known.and_then(|t| t.suffix) {
+                    out = format!("{out} {sfx}");
+                }
+            }
         }
         Ok(out)
     }
@@ -435,6 +472,38 @@ impl Ddl {
                     self.new_name(new_name)?
                 )]
             }
+            DdlOp::AlterColumn { schema, table, from, to, from_type, extra } => self.alter_column(schema, table, from, to, from_type.as_deref(), extra.as_deref())?,
+            DdlOp::SetTableProp { schema, table, prop, value } => {
+                let full = self.table_opt(schema, table);
+                let v = opt(value);
+                let word = |v: Option<&str>| -> Result<String> {
+                    match v {
+                        Some(w) if w.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') => Ok(w.to_string()),
+                        Some(w) => Err(bad(format!("valor inválido: {w}"))),
+                        None => Err(bad("informe o valor")),
+                    }
+                };
+                vec![match (prop.as_str(), d) {
+                    ("comment", Dialect::Postgres) => format!("COMMENT ON TABLE {full} IS {}", v.map_or("NULL".into(), |t| self.literal(t))),
+                    ("comment", Dialect::MySql) => format!("ALTER TABLE {full} COMMENT = {}", self.literal(v.unwrap_or(""))),
+                    ("comment", Dialect::Db2i) => {
+                        if let Some(t) = v {
+                            self.check_text("tabela", t)?;
+                        }
+                        format!("LABEL ON TABLE {full} IS {}", self.literal(v.unwrap_or("")))
+                    }
+                    ("long_comment", Dialect::Db2i) => {
+                        if v.is_some_and(|t| t.chars().count() > 2000) {
+                            return Err(bad("comentário passa de 2000 caracteres"));
+                        }
+                        format!("COMMENT ON TABLE {full} IS {}", self.literal(v.unwrap_or("")))
+                    }
+                    ("engine", Dialect::MySql) => format!("ALTER TABLE {full} ENGINE = {}", word(v)?),
+                    ("collation", Dialect::MySql) => format!("ALTER TABLE {full} COLLATE = {}", word(v)?),
+                    ("owner", Dialect::Postgres) => format!("ALTER TABLE {full} OWNER TO {}", self.quote(&word(v)?)),
+                    (p, _) => return Err(bad(format!("a propriedade {p} não pode ser alterada neste banco"))),
+                }]
+            }
             DdlOp::RenameTable { schema, table, new_name } => {
                 let from = self.table_opt(schema, table);
                 let to = self.new_name(new_name)?;
@@ -506,6 +575,120 @@ impl Ddl {
                 }]
             }
         })
+    }
+
+    /// ALTER de uma coluna: só o que mudou entre `from` e `to`.
+    fn alter_column(&self, schema: &Option<String>, table: &str, from: &ColumnDef, to: &ColumnDef, from_type: Option<&str>, extra: Option<&str>) -> Result<Vec<String>> {
+        let d = self.dialect;
+        let full = self.table_opt(schema, table);
+        let norm = |c: &ColumnDef| {
+            let s = format!("{}({}){}", c.data_type.trim(), c.params.replace(' ', ""), opt(&c.suffix).unwrap_or(""));
+            s.to_ascii_lowercase()
+        };
+        let renamed = to.name.trim() != from.name;
+        let typed = norm(from) != norm(to);
+        let nulled = from.nullable != to.nullable;
+        let defaulted = opt(&from.default) != opt(&to.default);
+        let commented = opt(&from.comment) != opt(&to.comment);
+        if !(renamed || typed || nulled || defaulted || commented) {
+            return Ok(vec![]);
+        }
+        if let Some(dv) = opt(&to.default) {
+            if dv.contains(';') {
+                return Err(bad(format!("coluna {}: valor padrão não pode ter ';'", to.name.trim())));
+            }
+        }
+        if commented {
+            if let Some(t) = opt(&to.comment) {
+                if d != Dialect::Sqlite {
+                    self.check_text("coluna", t)?;
+                }
+            }
+        }
+        let old = self.quote(&from.name);
+        let mut out = Vec::new();
+        match d {
+            Dialect::MySql => {
+                // CHANGE reescreve a definição inteira (tipo, nulo, padrão, comentário)
+                let mut def = to.clone();
+                def.pk = false;
+                let mut s = if typed {
+                    self.column(&def)?
+                } else {
+                    let raw = from_type.map(str::trim).filter(|s| !s.is_empty()).map_or_else(|| self.column_type(&def), |s| {
+                        if s.contains(';') { Err(bad("tipo inválido")) } else { Ok(s.to_string()) }
+                    })?;
+                    let mut s = format!("{} {raw}", self.new_name(&def.name)?);
+                    if !def.nullable {
+                        s.push_str(" NOT NULL");
+                    }
+                    if let Some(dv) = opt(&def.default) {
+                        s.push_str(" DEFAULT ");
+                        s.push_str(dv);
+                    }
+                    if let Some(t) = opt(&def.comment) {
+                        s.push_str(" COMMENT ");
+                        s.push_str(&self.literal(t));
+                    }
+                    s
+                };
+                if let Some(x) = extra.map(str::to_ascii_lowercase) {
+                    if x.contains("auto_increment") {
+                        s.push_str(" AUTO_INCREMENT");
+                    }
+                    if let Some(i) = x.find("on update ") {
+                        let rest = extra.unwrap()[i + 10..].split_whitespace().next().unwrap_or("");
+                        if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphanumeric() || "_()".contains(c)) {
+                            s.push_str(&format!(" ON UPDATE {rest}"));
+                        }
+                    }
+                }
+                out.push(format!("ALTER TABLE {full} CHANGE COLUMN {old} {s}"));
+            }
+            Dialect::Sqlite => {
+                if typed || nulled || defaulted {
+                    return Err(bad("o SQLite não altera tipo, nulo ou padrão de coluna existente (só renomeia); recrie a tabela"));
+                }
+                if commented {
+                    return Err(bad("o SQLite não guarda comentários de coluna"));
+                }
+                out.push(format!("ALTER TABLE {full} RENAME COLUMN {old} TO {}", self.new_name(&to.name)?));
+            }
+            Dialect::Postgres | Dialect::Db2i => {
+                let mut col = old.clone();
+                if renamed {
+                    if d == Dialect::Db2i {
+                        return Err(bad("o Db2 for i não tem RENAME COLUMN; crie a coluna nova, copie os dados e exclua a antiga"));
+                    }
+                    let nn = self.new_name(&to.name)?;
+                    out.push(format!("ALTER TABLE {full} RENAME COLUMN {old} TO {nn}"));
+                    col = nn;
+                }
+                let alter = |what: String| format!("ALTER TABLE {full} ALTER COLUMN {col} {what}");
+                if typed {
+                    let ty = self.column_type(to)?;
+                    out.push(alter(if d == Dialect::Postgres { format!("TYPE {ty} USING {col}::{ty}") } else { format!("SET DATA TYPE {ty}") }));
+                }
+                if nulled {
+                    out.push(alter(if to.nullable { "DROP NOT NULL".into() } else { "SET NOT NULL".into() }));
+                }
+                if defaulted {
+                    out.push(alter(match opt(&to.default) {
+                        Some(dv) => format!("SET DEFAULT {dv}"),
+                        None => "DROP DEFAULT".into(),
+                    }));
+                }
+                if commented {
+                    let t = opt(&to.comment);
+                    out.push(if d == Dialect::Postgres {
+                        format!("COMMENT ON COLUMN {full}.{col} IS {}", t.map_or("NULL".into(), |t| self.literal(t)))
+                    } else {
+                        format!("LABEL ON COLUMN {full} ({col} TEXT IS {})", self.literal(t.unwrap_or("")))
+                    });
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Textos de tabela/coluna fora do CREATE (PG: COMMENT ON; IBM i: LABEL ON).
@@ -698,6 +881,83 @@ mod tests {
         assert_eq!(ren(&LITE).unwrap()[0], "ALTER TABLE t RENAME COLUMN a TO b");
         assert_eq!(ren(&MY).unwrap()[0], "ALTER TABLE `t` RENAME COLUMN `a` TO `b`");
         assert!(ren(&DB2).is_err());
+    }
+
+    #[test]
+    fn alter_column() {
+        let alt = |d: &Ddl, from: &ColumnDef, to: &ColumnDef| {
+            d.script(&DdlOp::AlterColumn { schema: s("S"), table: "T".into(), from: from.clone(), to: to.clone(), from_type: None, extra: None })
+        };
+        let mut a = col("NOME", "VARCHAR", "50");
+        a.suffix = s("CCSID 37");
+        // nada mudou: nenhuma instrução
+        assert!(alt(&DB2, &a, &a).unwrap().is_empty());
+        let mut b = a.clone();
+        b.params = "100".into();
+        b.nullable = false;
+        b.default = s("''");
+        b.comment = s("Nome do cliente");
+        assert_eq!(alt(&DB2, &a, &b).unwrap(), vec![
+            "ALTER TABLE S.T ALTER COLUMN NOME SET DATA TYPE VARCHAR(100) CCSID 37".to_string(),
+            "ALTER TABLE S.T ALTER COLUMN NOME SET NOT NULL".to_string(),
+            "ALTER TABLE S.T ALTER COLUMN NOME SET DEFAULT ''".to_string(),
+            "LABEL ON COLUMN S.T (NOME TEXT IS 'Nome do cliente')".to_string(),
+        ]);
+        let mut r = a.clone();
+        r.name = "NOME2".into();
+        assert!(alt(&DB2, &a, &r).is_err());
+
+        let p = col("nome", "varchar", "50");
+        let mut q = p.clone();
+        q.name = "nome_cli".into();
+        q.params = "80".into();
+        q.default = s("'x'");
+        assert_eq!(alt(&PG, &p, &q).unwrap(), vec![
+            "ALTER TABLE \"S\".\"T\" RENAME COLUMN nome TO nome_cli".to_string(),
+            "ALTER TABLE \"S\".\"T\" ALTER COLUMN nome_cli TYPE varchar(80) USING nome_cli::varchar(80)".to_string(),
+            "ALTER TABLE \"S\".\"T\" ALTER COLUMN nome_cli SET DEFAULT 'x'".to_string(),
+        ]);
+        let mut d = p.clone();
+        d.default = s("1");
+        let mut e = d.clone();
+        e.default = None;
+        e.nullable = false;
+        assert_eq!(alt(&PG, &d, &e).unwrap(), vec![
+            "ALTER TABLE \"S\".\"T\" ALTER COLUMN nome SET NOT NULL".to_string(),
+            "ALTER TABLE \"S\".\"T\" ALTER COLUMN nome DROP DEFAULT".to_string(),
+        ]);
+
+        // MySQL: CHANGE com a definição inteira; tipo original mantido; auto_increment preservado
+        let m = col("id", "int", "");
+        let mut m2 = m.clone();
+        m2.comment = s("chave");
+        m2.nullable = false;
+        let v = MY.script(&DdlOp::AlterColumn { schema: s("app"), table: "t".into(), from: m.clone(), to: m2, from_type: s("int unsigned"), extra: s("auto_increment") }).unwrap();
+        assert_eq!(v, vec!["ALTER TABLE `app`.`t` CHANGE COLUMN `id` `id` int unsigned NOT NULL COMMENT 'chave' AUTO_INCREMENT".to_string()]);
+
+        // SQLite: só renomeia
+        let mut l = m.clone();
+        l.name = "codigo".into();
+        assert_eq!(alt(&LITE, &m, &l).unwrap(), vec!["ALTER TABLE S.T RENAME COLUMN id TO codigo".to_string()]);
+        let mut l2 = m.clone();
+        l2.params = "5".into();
+        assert!(alt(&LITE, &m, &l2).is_err());
+    }
+
+    #[test]
+    fn table_props() {
+        let p = |d: &Ddl, prop: &str, v: Option<&str>| d.script(&DdlOp::SetTableProp { schema: s("S"), table: "T".into(), prop: prop.into(), value: v.map(String::from) });
+        assert_eq!(p(&DB2, "comment", Some("Agenda")).unwrap(), vec!["LABEL ON TABLE S.T IS 'Agenda'".to_string()]);
+        assert_eq!(p(&DB2, "comment", None).unwrap(), vec!["LABEL ON TABLE S.T IS ''".to_string()]);
+        assert!(p(&DB2, "comment", Some(&"x".repeat(51))).is_err());
+        assert_eq!(p(&DB2, "long_comment", Some("texto")).unwrap(), vec!["COMMENT ON TABLE S.T IS 'texto'".to_string()]);
+        assert_eq!(p(&PG, "comment", None).unwrap(), vec!["COMMENT ON TABLE \"S\".\"T\" IS NULL".to_string()]);
+        assert_eq!(p(&PG, "owner", Some("app")).unwrap(), vec!["ALTER TABLE \"S\".\"T\" OWNER TO app".to_string()]);
+        assert_eq!(p(&MY, "engine", Some("InnoDB")).unwrap(), vec!["ALTER TABLE `S`.`T` ENGINE = InnoDB".to_string()]);
+        assert!(p(&MY, "engine", Some("x; drop")).is_err());
+        assert_eq!(p(&MY, "comment", Some("c")).unwrap(), vec!["ALTER TABLE `S`.`T` COMMENT = 'c'".to_string()]);
+        assert!(p(&LITE, "comment", Some("c")).is_err());
+        assert!(p(&DB2, "engine", Some("x")).is_err());
     }
 
     #[test]

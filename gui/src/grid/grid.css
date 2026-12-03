@@ -249,12 +249,12 @@ body.col-dragging, body.col-dragging * { cursor: grabbing !important; }
 button.vk-btn { flex: 0 1 auto; min-width: 0; max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* cores pelo tipo (Configurações > Aparência; ligado por padrão) */
-.type-colors .grid td.int, .type-colors .grid td.float, .type-colors .grid td.num { color: #5cb8ff; }
+.type-colors .grid td.int, .type-colors .grid td.float, .type-colors .grid td.num, .type-colors .grid td.text.num { color: #5cb8ff; }
 .grid td.num { text-align: right; }
 .type-colors .grid td.b-t { color: #3da5ff; font-weight: 700; }
 .type-colors .grid td.b-f { color: #ff5f6d; font-weight: 700; }
 .type-colors .grid td.text { color: #8ee07a; }
-.type-colors .grid td.dt { color: #d38cff; }
+.type-colors .grid td.dt, .type-colors .grid td.text.dt { color: #d38cff; }
 .type-colors .grid td.bytes { color: #ffab4a; }
 .type-colors .grid td.null { color: var(--muted); font-style: italic; }
 /* coluna fixada à esquerda: fica parada ao rolar para o lado */

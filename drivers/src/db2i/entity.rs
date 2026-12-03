@@ -144,6 +144,7 @@ pub(super) fn columns(rows: &Rows, pk: &[String]) -> Vec<EntityColumn> {
                 position: gs(r, 7).parse().unwrap_or(0),
                 // IDENTITY GENERATED ALWAYS (I) ou ROW CHANGE TIMESTAMP (HAS_DEFAULT E)
                 generated: gs(r, 9) == "Y",
+                extra: None,
             }
         })
         .collect()

@@ -228,6 +228,7 @@ fn lite_entity(c: &Connection, name: &str) -> rusqlite::Result<Option<Entity>> {
             position: cid as u32 + 1,
             pk: pkpos > 0,
             generated: r.get::<_, i64>(6)? >= 2,
+            extra: None,
         });
     }
     pk.sort();

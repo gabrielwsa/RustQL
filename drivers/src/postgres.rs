@@ -258,6 +258,7 @@ impl Session for PgSession {
                 position: r.get::<_, i16>(5) as u32,
                 pk: r.get(6),
                 generated: r.get(7),
+                extra: None,
             });
         }
         for r in c.query(ENT_IDX_SQL, &[&oid]).await.map_err(pg_err)? {
