@@ -24,6 +24,7 @@ export const ACTIONS: KeyAction[] = [
   { id: "app.nextTab", area: "general", label: () => t.kNextTab, def: "Ctrl+Tab" },
   { id: "app.prevTab", area: "general", label: () => t.kPrevTab, def: "Ctrl+Shift+Tab" },
   { id: "app.tabList", area: "general", label: () => t.tabList, def: "Ctrl+Shift+A" },
+  { id: "app.reopenTab", area: "general", label: () => t.kReopenTab, def: "Ctrl+Shift+T" },
   // editor SQL
   { id: "editor.run", area: "editor", label: () => t.execStatement, def: "Ctrl+Enter" },
   { id: "editor.runNewTab", area: "editor", label: () => t.edRunNewTab, def: "Ctrl+\\" },

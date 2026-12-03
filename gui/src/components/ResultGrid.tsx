@@ -881,6 +881,17 @@ export default function ResultGrid(props: Props) {
       return next ?? w;
     });
   }, [r, colKey]);
+  // FKs chegam depois da largura inicial: abre espaço para o selo FK (uma vez por coluna)
+  const fkBumped = useRef(new Set<number>());
+  useEffect(() => { fkBumped.current = new Set(); }, [colKey]);
+  useEffect(() => {
+    const saved = loadLayout(layoutKey).w ?? {};
+    const add = [...fkCols].filter((c) => !fkBumped.current.has(c) && !saved[r.columns[c]?.name]);
+    if (!add.length) return;
+    add.forEach((c) => fkBumped.current.add(c));
+    setWidths((w) => { const n = { ...w }; for (const c of add) if (n[c]) n[c] = Math.min(460, n[c] + 30); return n; });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [fkCols, widths]);
 
   // arrastar a borda direita do cabeçalho muda a largura; duplo clique ajusta ao conteúdo
   const startColResize = (e: React.MouseEvent, c: number) => {
@@ -914,7 +925,7 @@ export default function ResultGrid(props: Props) {
     setWidths((w) => {
       const next = { ...w };
       for (const c of cols) {
-        let max = ctx.measureText(r.columns[c].name).width + 22; // + botão de ordenar
+        let max = ctx.measureText(r.columns[c].name).width + 22 + (fkCols.has(c) ? 30 : 0); // + botão de ordenar
         let longest = "";
         for (let vr = 0; vr < lim; vr++) {
           const v = valueAt(vr, c);
@@ -1477,6 +1488,7 @@ export default function ResultGrid(props: Props) {
                                 : <span className="th-ic" title={c.type_name}>{typeIcon(c.type_name)}</span>;
                           })()}
                           <span className="th-name">{c.name}</span>
+                          {fkOf(i) && <span className="th-tag fk" title={`${fkOf(i)!.refTable}(${fkOf(i)!.refCols.join(", ")})`}>FK</span>}
                           {(() => {
                             // tipo por extenso só se couber na largura da coluna
                             const w = widths[i], font = gridFont();

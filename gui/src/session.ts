@@ -6,6 +6,7 @@ import { settings } from "./settings";
 export interface SessionTab {
   id: number; title: string; connId: string | null; text: string; savedText: string; path?: string;
   entity?: string[]; dataOf?: string; data?: { path: string[]; where: string; orderBy: string };
+  erd?: { base: string[]; focus: string[] | null };
 }
 export interface Session { v: 1; tabs: SessionTab[]; active: number; connected: string[]; cursors: Record<string, number> }
 
@@ -31,7 +32,7 @@ export function saveSession(tabs: SessionTab[], active: number, connected: strin
   for (const [k, v] of cursors) if (ids.has(k)) cur[k] = v;
   const s: Session = {
     v: 1,
-    tabs: tabs.map(({ id, title, connId, text, savedText, path, entity, dataOf, data }) => ({ id, title, connId, text, savedText, path, entity, dataOf, data })),
+    tabs: tabs.map(({ id, title, connId, text, savedText, path, entity, dataOf, data, erd }) => ({ id, title, connId, text, savedText, path, entity, dataOf, data, erd })),
     active, connected, cursors: cur,
   };
   try { localStorage.setItem(KEY, JSON.stringify(s)); } catch { /* cheio: fica a sessão anterior */ }

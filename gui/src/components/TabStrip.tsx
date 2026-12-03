@@ -15,16 +15,22 @@ interface Props {
   onClose(id: number): void;
   /** abre a lista por atalho (contador muda a cada pedido) */
   listReq: number;
+  /** abas fechadas (mais recente primeiro) */
+  closed: StripItem[];
+  onReopen(id?: number): void;
+  /** tira da lista de fechadas (sem id: limpa tudo) */
+  onForget(id?: number): void;
   children: ReactNode; // as abas
   after?: ReactNode;   // botão de nova aba
 }
 
 const norm = (s: string) => s.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
 
-export default function TabStrip({ items, active, onPick, onClose, listReq, children, after }: Props) {
+export default function TabStrip({ items, active, onPick, onClose, listReq, closed, onReopen, onForget, children, after }: Props) {
   const box = useRef<HTMLDivElement>(null);
   const [edge, setEdge] = useState({ left: false, right: false });
   const [list, setList] = useState(false);
+  const [hist, setHist] = useState(false);
 
   const measure = () => {
     const el = box.current;
@@ -69,13 +75,23 @@ export default function TabStrip({ items, active, onPick, onClose, listReq, chil
           {"\uf0c9"}{overflow && <span className="tabs-count">{items.length}</span>}
         </button>
       )}
+      {closed.length > 0 && (
+        <button className={"icon tabs-list-btn" + (hist ? " open" : "")} title={withKey(t.tabReopen, "app.reopenTab")} onClick={() => setHist((v) => !v)}>
+          {"\uf1da"}
+        </button>
+      )}
       {after}
+      {hist && closed.length > 0 && <TabList title={t.tabClosedList} items={closed} active={-1} onPick={(id) => { setHist(false); onReopen(id); }}
+        onClose={(id) => onForget(id)} closeTitle={t.tabForget} onClear={() => { onForget(); setHist(false); }} onDone={() => setHist(false)} />}
       {list && <TabList items={items} active={active} onPick={(id) => { setList(false); onPick(id); }} onClose={onClose} onDone={() => setList(false)} />}
     </div>
   );
 }
 
-function TabList({ items, active, onPick, onClose, onDone }: { items: StripItem[]; active: number; onPick(id: number): void; onClose(id: number): void; onDone(): void }) {
+function TabList({ items, active, onPick, onClose, onDone, title, closeTitle, onClear }: {
+  items: StripItem[]; active: number; onPick(id: number): void; onClose(id: number): void; onDone(): void;
+  title?: string; closeTitle?: string; onClear?(): void;
+}) {
   const [q, setQ] = useState("");
   const words = norm(q).split(/\s+/).filter(Boolean);
   const shown = items.filter((x) => words.every((w) => norm(x.label + " " + (x.hint ?? "")).includes(w)));
@@ -98,13 +114,19 @@ function TabList({ items, active, onPick, onClose, onDone }: { items: StripItem[
           <input autoFocus value={q} spellCheck={false} placeholder={t.tabListSearch} onChange={(e) => setQ(e.target.value)} />
           <span className="muted small">{shown.length}/{items.length}</span>
         </div>
+        {title && (
+          <div className="tl-title muted small">
+            <span>{"\uf1da"} {title}</span>
+            {onClear && <button className="link small" onClick={onClear}>{t.tabClearClosed}</button>}
+          </div>
+        )}
         <div className="tl-list" ref={ul}>
           {shown.map((x, i) => (
             <div key={x.id} className={"tl-row" + (i === hi ? " hi" : "") + (x.id === active ? " cur" : "")}
               title={x.hint} onMouseEnter={() => setHi(i)} onClick={() => onPick(x.id)}>
               <span className="tl-name">{x.label}{x.dirty && <span className="tab-dirty"> *</span>}</span>
               {x.hint && <span className="tl-hint muted">{x.hint.split("\n")[0]}</span>}
-              <button className="icon" title={t.tabClose} onClick={(e) => { e.stopPropagation(); onClose(x.id); }}>{"\uf00d"}</button>
+              <button className="icon" title={closeTitle ?? t.tabClose} onClick={(e) => { e.stopPropagation(); onClose(x.id); }}>{"\uf00d"}</button>
             </div>
           ))}
           {shown.length === 0 && <div className="tl-empty muted">{t.tabListNone}</div>}

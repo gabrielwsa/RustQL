@@ -374,6 +374,9 @@ function ObjectTree({ conn, path, depth, shown }: { conn: ConnectionConfig; path
       ...(isData ? [{ label: t.viewData, icon: "\uf0ce", run: () => actions.onViewData(conn, p) }] : []),
       ...(hasDdl ? [{ label: t.showDdl, icon: "\uf121", run: () => actions.onDdl(conn, p) }] : []),
       ...(isData && (kind === "table" || kind === "view") ? [{ label: t.trMenu, icon: "\uf019", run: () => tree.copyTable(conn, p) }] : []),
+      ...(kind === "table" && isEntityPath(p) ? [{ label: t.erdMenu, icon: "\uf1e0", run: () => window.dispatchEvent(new CustomEvent("rustql:erd", { detail: { connId: conn.id, base: conn.driver === "sqlite" ? [] : p.slice(0, 1), focus: p } })) }] : []),
+      ...(kind === "schema" || kind === "database" || (conn.driver === "sqlite" && kind === "folder" && p[p.length - 1] === "tables")
+        ? [{ label: t.erdMenuSchema, icon: "\uf1e0", run: () => window.dispatchEvent(new CustomEvent("rustql:erd", { detail: { connId: conn.id, base: conn.driver === "sqlite" ? [] : p.slice(0, 1), focus: null } })) }] : []),
       ...obj.create.map((it, i) => ({ ...it, sep: i === 0 && (isData || hasDdl) })),
       ...(isData || hasDdl || kind === "schema" || kind === "database" ? [{
         label: t.copyName, icon: "\uf0c5", sep: true,

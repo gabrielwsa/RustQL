@@ -94,7 +94,7 @@ Formatos de exportação no DBeaver: CSV, XML, DbUnit, JSON, HTML, Markdown, SQL
 
 ## 7. Outros módulos do DBeaver (fase 3+ ou fora de escopo)
 - [x] Atualização pelo app (releases do GitHub; AppImage, pacman, apt, dnf/zypper/rpm) e Configurações > Sobre
-- [ ] ERD (`ui.editors.erd`) — diagrama a partir de FKs
+- [x] ERD — diagrama a partir de FKs (tabela + vizinhas ou schema inteiro, até 60 tabelas)
 - [ ] Comparação simples de estrutura (`cmp.simple`)
 - [ ] Sessões e locks do servidor (`ui.editors.session`, `ui.editors.locks`)
 - [ ] Dashboards de métricas (`ui.dashboard`)

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import ErdView from "./components/ErdView";
 import { moveScriptConn, scriptConn, setScriptConn } from "./scriptConn";
 import TabStrip from "./components/TabStrip";
 import { api, ConnectionConfig, DriverInfo, PASSWORD_REQUIRED, qualifiedName, UNREACHABLE } from "./api";
@@ -22,10 +23,11 @@ import { fmt, gridPendingTotal, pendingTabs, updateApi, UpdatePill, useUpdate } 
 import { TabIdContext } from "./tabctx";
 import CtxMenu, { type MenuEntry } from "./grid/CtxMenu";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
+import { ProfileDot } from "./components/ProfileEditor";
 import { splitPath } from "./objects/api";
 import { loadSession, saveSession } from "./session";
 
-interface ScriptTab { id: number; title: string; connId: string | null; text: string; savedText: string; path?: string; autorun: boolean; entity?: string[]; dataOf?: string; data?: { path: string[]; where: string; orderBy: string } }
+interface ScriptTab { id: number; title: string; connId: string | null; text: string; savedText: string; path?: string; autorun: boolean; entity?: string[]; dataOf?: string; data?: { path: string[]; where: string; orderBy: string }; erd?: { base: string[]; focus: string[] | null } }
 
 // id único mesmo após hot-reload (o contador do módulo reinicia, o timestamp não)
 let tabSeq = 0;
@@ -93,7 +95,7 @@ export default function App() {
     const list = await api.listConnections();
     const ids = new Set(list.map((c) => c.id));
     const ts: ScriptTab[] = s.tabs
-      .filter((x) => !(x.data || x.entity) || (x.connId && ids.has(x.connId)))
+      .filter((x) => !(x.data || x.entity || x.erd) || (x.connId && ids.has(x.connId)))
       .map((x) => ({ ...x, connId: x.connId && ids.has(x.connId) ? x.connId : null, autorun: false }));
     for (const x of ts) { const n = /^Script-(\d+)$/.exec(x.title); if (n) tabSeq = Math.max(tabSeq, Number(n[1])); }
     if (ts.length) {
@@ -215,6 +217,22 @@ export default function App() {
     return () => window.removeEventListener("rustql:new-script", h);
   });
 
+  // diagrama ER (menu da árvore): de uma tabela ou do schema inteiro
+  useEffect(() => {
+    const h = (e: Event) => {
+      const d = (e as CustomEvent<{ connId: string; base: string[]; focus: string[] | null }>).detail;
+      const c = conns.find((x) => x.id === d.connId);
+      if (!c) return;
+      const key = `${c.id}|${d.base.join(".")}|${d.focus?.join(".") ?? ""}`;
+      const same = tabs.find((x) => x.erd && `${x.connId}|${x.erd.base.join(".")}|${x.erd.focus?.join(".") ?? ""}` === key);
+      if (same) return setActive(same.id);
+      const name = d.focus ? d.focus[d.focus.length - 1] : d.base[0] ?? c.name;
+      openTab({ ...newTab(c.id, `\uf1e0 ${name}`), erd: { base: d.base, focus: d.focus } });
+    };
+    window.addEventListener("rustql:erd", h);
+    return () => window.removeEventListener("rustql:erd", h);
+  });
+
   // pedido de conexão vindo do editor/aba de dados (executar com a conexão fechada)
   useEffect(() => {
     const h = (e: Event) => {
@@ -307,6 +325,7 @@ export default function App() {
     else if (id === "app.scripts") setPicker((v) => !v);
     else if (id === "app.newScript") openTab(newTab(selected ?? tab?.connId ?? null));
     else if (id === "app.closeTab") closeTab(active);
+    else if (id === "app.reopenTab") reopenTab();
     else if (id === "app.tabList") setListReq((n) => n + 1);
     else if ((id === "app.nextTab" || id === "app.prevTab") && tabs.length > 1) {
       const k = tabs.findIndex((x) => x.id === active);
@@ -318,7 +337,7 @@ export default function App() {
       const el = document.activeElement as HTMLElement | null;
       // diálogo aberto (menos a própria busca rápida): atalhos gerais não valem
       const dlg = el?.closest(".overlay");
-      const id = ["app.quickOpen", "app.scripts", "app.newScript", "app.closeTab", "app.tabList", "app.nextTab", "app.prevTab"].find((x) => match(e, x));
+      const id = ["app.quickOpen", "app.scripts", "app.newScript", "app.closeTab", "app.reopenTab", "app.tabList", "app.nextTab", "app.prevTab"].find((x) => match(e, x));
       // F3 de novo fecha a busca de scripts; Ctrl+K a de tabelas
       const own = dlg && ((id === "app.quickOpen" && dlg.classList.contains("qo-overlay") && !dlg.classList.contains("sp-overlay"))
         || (id === "app.scripts" && dlg.classList.contains("sp-overlay")));
@@ -360,14 +379,35 @@ export default function App() {
     } catch (e) { fail(e); }
   };
 
+  // ordem de uso das abas: ao fechar a ativa, volta para a última que estava aberta
+  const mru = useRef<number[]>([]);
+  useEffect(() => { if (active >= 0) mru.current = [...mru.current.filter((k) => k !== active), active].slice(-50); }, [active]);
+  // abas fechadas (mais recente primeiro) para reabrir
+  const [closed, setClosed] = useState<ScriptTab[]>([]);
   const closeTab = (id: number) => {
     dropEditorState(id);
     setTabs((ts) => {
+      const gone = ts.find((x) => x.id === id);
+      if (gone) setClosed((c) => [gone, ...c.filter((k) => k.id !== id)].slice(0, 30));
       const rest = ts.filter((x) => x.id !== id);
+      mru.current = mru.current.filter((k) => k !== id);
       // sem abas: mostra a tela inicial com o logo
-      if (id === active && rest.length) setActive(rest[rest.length - 1].id);
+      if (id === active && rest.length) {
+        const prev = [...mru.current].reverse().find((k) => rest.some((x) => x.id === k));
+        setActive(prev ?? rest[rest.length - 1].id);
+      }
       return rest;
     });
+  };
+  /** reabre uma aba fechada (a última, sem id); se o mesmo objeto/script já estiver aberto, só ativa */
+  const reopenTab = (id?: number) => {
+    const x = id == null ? closed[0] : closed.find((k) => k.id === id);
+    if (!x) return;
+    setClosed((c) => c.filter((k) => k.id !== x.id));
+    const sig = (k: ScriptTab) => JSON.stringify([k.connId, k.path ?? null, k.entity ?? null, k.data?.path ?? null, k.erd ?? null]);
+    const same = (x.path || x.entity || x.data || x.erd) ? tabs.find((k) => sig(k) === sig(x)) : undefined;
+    if (same) return setActive(same.id);
+    openTab({ ...newTab(x.connId), ...x, id: newTab(null).id, autorun: false });
   };
 
   const patchTab = (id: number, p: Partial<ScriptTab>) =>
@@ -489,6 +529,8 @@ export default function App() {
       <div className="splitter" title={t.resizeHint} onMouseDown={startResize} onDoubleClick={() => saveSideW(SIDE_DEFAULT)} />
       <main className="main">
         <TabStrip items={stripItems} active={active} onPick={setActive} onClose={closeTab} listReq={listReq}
+          closed={closed.map((x) => { const c = conns.find((k) => k.id === x.connId); return { id: x.id, label: x.title, hint: c?.name, dirty: isDirty(x) }; })}
+          onReopen={reopenTab} onForget={(id) => setClosed((c) => (id == null ? [] : c.filter((k) => k.id !== id)))}
           after={<button className="icon" title={withKey(t.newScript, "app.newScript")} onClick={() => openTab(newTab(selected ?? tab?.connId ?? null))}>{"\uf067"}</button>}>
           {tabs.map((x) => (
             <div key={x.id} className={"tab" + (x.id === active ? " active" : "")} onClick={() => setActive(x.id)}
@@ -523,6 +565,8 @@ export default function App() {
             where={tab.data.where} orderBy={tab.data.orderBy}
             onFilter={(where, orderBy) => patchTab(tab.id, { data: { ...tab.data!, where, orderBy } })}
             onOpenScript={(title, text) => openTab(newTab(tab.connId, title, text))} />
+        ) : tab.erd ? tabConn && (
+          <ErdView key={tab.id} conn={tabConn} base={tab.erd.base} focus={tab.erd.focus} isConnected={connected.has(tabConn.id)} />
         ) : tab.entity ? tabConn && (
           <EntityEditor key={tab.id} conn={tabConn} path={tab.entity}
             isConnected={connected.has(tabConn.id)} onViewData={viewData} />
@@ -545,7 +589,10 @@ export default function App() {
         />}
         </TabIdContext.Provider>
         <footer className="status">
-          <span className={connecting.size ? "connecting" : "err"}>{status}</span>
+          <span className="status-left">
+            {tabConn && <ConnInfo c={tabConn} on={connected.has(tabConn.id)} />}
+            <span className={connecting.size ? "connecting" : "err"}>{status}</span>
+          </span>
           <span className="status-right">
             <span className="muted">{tabConn && connected.get(tabConn.id)?.split(" on ")[0]}</span>
             <UpdatePill s={update} onRestart={restartToUpdate} />
@@ -585,5 +632,24 @@ export default function App() {
         />
       )}
     </div>
+  );
+}
+
+/** Rodapé: conexão da aba ativa (perfil, nome, usuário@host:porta/banco, SSH, só leitura).
+ *  Clique copia o host. */
+function ConnInfo({ c, on }: { c: ConnectionConfig; on: boolean }) {
+  const port = c.port ? `:${c.port}` : "";
+  const where = c.driver === "sqlite" ? c.database : `${c.user ? c.user + "@" : ""}${c.host}${port}${c.database ? "/" + c.database : ""}`;
+  const full = [c.name, where, c.ssh ? `SSH ${c.ssh.user}@${c.ssh.host}:${c.ssh.port}` : "", c.read_only ? t.readOnly : "", on ? t.connected : t.disconnected].filter(Boolean).join("\n");
+  return (
+    <span className={"st-conn" + (on ? "" : " off")} title={`${full}\n\n${t.stCopyHost}`}
+      onClick={() => writeText(c.driver === "sqlite" ? c.database : c.host).catch(() => {})}>
+      <ProfileDot conn={c} />
+      <span className={"st-dot" + (on ? " on" : "")} />
+      <b className="st-where">{where}</b>
+      <span className="st-name">{c.name}</span>
+      {c.ssh && <span className="st-tag" title={`SSH ${c.ssh.user}@${c.ssh.host}`}>SSH</span>}
+      {c.read_only && <span className="st-tag">{"\uf023"}</span>}
+    </span>
   );
 }

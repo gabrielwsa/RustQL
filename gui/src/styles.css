@@ -596,3 +596,66 @@ button.sel.open .sel-caret { color: var(--accent); }
 .prof-row.clickable:hover { background: color-mix(in srgb, var(--accent) 10%, transparent); }
 .prof-edit { position: relative; }
 .prof-edit .prof-close { position: absolute; top: 6px; right: 6px; z-index: 1; }
+
+/* diagrama ER */
+.erd { display: flex; flex-direction: column; flex: 1; min-height: 0; background: var(--bg); }
+.erd-bar { display: flex; align-items: center; gap: 10px; padding: 6px 10px; border-bottom: 1px solid var(--line); background: var(--panel); }
+.erd-bar .spacer { flex: 1; }
+.erd-title { font-weight: 700; }
+.erd-note { color: var(--test); }
+.erd-zoom { width: 3.2em; text-align: center; }
+.erd-canvas { position: relative; flex: 1; min-height: 0; overflow: hidden; cursor: grab;
+  background-image: radial-gradient(color-mix(in srgb, var(--fg) 10%, transparent) 1px, transparent 1px); background-size: 22px 22px; }
+body.erd-dragging, body.erd-dragging * { cursor: grabbing !important; user-select: none; }
+.erd-world { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
+.erd-lines { position: absolute; left: 0; top: 0; overflow: visible; pointer-events: none; }
+.erd-edge { fill: none; stroke: color-mix(in srgb, var(--accent) 70%, transparent); stroke-width: 1.6; pointer-events: stroke; }
+.erd-edge.hot { stroke: var(--accent); stroke-width: 2.4; }
+.erd-edge.dim { stroke: color-mix(in srgb, var(--fg) 12%, transparent); }
+.erd-arrow { fill: var(--accent); }
+.erd-box { position: absolute; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius-sm); box-shadow: 0 6px 18px rgba(0,0,0,.35); font-size: 13px; overflow: hidden; }
+.erd-box.focus { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent), 0 6px 18px rgba(0,0,0,.35); }
+.erd-box.dim { opacity: .35; }
+.erd-head { display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 4px 0 10px; cursor: move; font-weight: 700;
+  background: color-mix(in srgb, var(--accent) 22%, var(--panel)); border-bottom: 1px solid var(--line); }
+.erd-head .erd-ic { color: var(--accent); }
+.erd-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.erd-open { flex: none; opacity: .7; }
+.erd-col { display: flex; align-items: center; gap: 6px; height: 22px; padding: 0 10px 0 6px; white-space: nowrap; }
+.erd-col:nth-child(odd) { background: color-mix(in srgb, var(--fg) 3%, transparent); }
+.erd-key { width: 1.2em; flex: none; text-align: center; font-size: 0.85em; }
+.erd-col.pk .erd-key { color: #e8c46a; }
+.erd-col.fk .erd-key { color: var(--accent); }
+.erd-col.pk .erd-cname { font-weight: 700; }
+.erd-cname { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.erd-type { flex: none; color: var(--muted); font-size: 0.85em; max-width: 45%; overflow: hidden; text-overflow: ellipsis; }
+.erd-more { height: 22px; padding: 0 10px; font-size: 0.85em; display: flex; align-items: center; }
+.erd-empty { position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%); padding: 6px 12px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius-sm); }
+
+/* busca da árvore fica presa no topo ao rolar a lista de conexões */
+.navigator > .nav-filter { position: sticky; top: 0; z-index: 5; background: var(--panel); border-bottom: 1px solid var(--line); }
+
+/* lista de abas fechadas */
+.tl-title { display: flex; justify-content: space-between; align-items: center; padding: 4px 10px; border-bottom: 1px solid var(--line); }
+.tl-title .link { background: none; border: none; color: var(--accent); cursor: pointer; padding: 0; }
+
+.erd-more-bar { display: inline-flex; align-items: center; gap: 6px; }
+.erd-limit { display: inline-flex; align-items: center; gap: 6px; }
+.erd-bar { flex-wrap: wrap; row-gap: 4px; }
+.erd-bar > *, .erd-bar button, .erd-bar label, .erd-more-bar > * { white-space: nowrap; flex: none; }
+
+/* rodapé: conexão da aba ativa */
+.status .st-conn { display: inline-flex; align-items: center; gap: 6px; min-width: 0; cursor: pointer; white-space: nowrap; }
+.status .st-conn:hover .st-where { color: var(--fg); }
+.status .st-conn.off { opacity: .6; }
+.status .st-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--muted); }
+.status .st-dot.on { background: #4caf6a; }
+.status .st-where { color: var(--muted); overflow: hidden; text-overflow: ellipsis; }
+.status .st-tag { font-size: 0.85em; padding: 0 4px; border: 1px solid var(--line); border-radius: 3px; color: var(--muted); }
+.status .status-right { min-width: 0; flex-shrink: 1; }
+.status .status-left { display: flex; align-items: center; gap: 14px; min-width: 0; flex: 1; }
+.status .status-left .err, .status .status-left .connecting { min-width: 0; }
+.status .status-right { flex-shrink: 0; }
+.status .st-conn .st-where { color: var(--fg); }
+.status .st-conn .st-name { color: var(--muted); overflow: hidden; text-overflow: ellipsis; }
+.status .st-conn:hover .st-name { color: var(--fg); }

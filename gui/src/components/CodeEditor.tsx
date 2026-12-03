@@ -8,7 +8,7 @@ import { autocompletion, startCompletion, type CompletionSource } from "@codemir
 import { openSearchPanel } from "@codemirror/search";
 import type { Command, KeyBinding } from "@codemirror/view";
 import { ACTIONS, binding, normalize, toCodeMirror, useKeymap } from "../keymap";
-import { HighlightStyle, matchBrackets, syntaxHighlighting } from "@codemirror/language";
+import { HighlightStyle, matchBrackets, syntaxHighlighting, syntaxTree } from "@codemirror/language";
 import { keywordCompletionSource, sql } from "@codemirror/lang-sql";
 import { tags } from "@lezer/highlight";
 import type { DriverKind } from "../api";
@@ -142,6 +142,13 @@ export function selectBracketInside(e: MouseEvent, v: EditorView): boolean {
   return true;
 }
 
+/** Ctrl+clique só em nomes: palavra-chave (FROM, JOIN...), texto, número e comentário não abrem tabela */
+function isNameAt(st: EditorState, pos: number): boolean {
+  const tree = syntaxTree(st);
+  const n = [tree.resolveInner(pos, 1), tree.resolveInner(pos, -1)].find((x) => x.from <= pos && x.to >= pos && x.to > x.from);
+  return !!n && /^(Identifier|QuotedIdentifier|SpecialVar)$/.test(n.name);
+}
+
 const setLink = StateEffect.define<{ from: number; to: number } | null>();
 const linkField = StateField.define<DecorationSet>({
   create: () => Decoration.none,
@@ -219,7 +226,7 @@ export default function CodeEditor(p: Props) {
           EditorView.domEventHandlers({
             mousemove: (e, v) => {
               const pos = e.ctrlKey || e.metaKey ? v.posAtCoords({ x: e.clientX, y: e.clientY }) : null;
-              const r = pos == null || !cb.current.onCtrlClick ? null : identAt(v.state.doc.toString(), pos);
+              const r = pos == null || !cb.current.onCtrlClick || !isNameAt(v.state, pos) ? null : identAt(v.state.doc.toString(), pos);
               const cur = v.state.field(linkField).size ? v.state.field(linkField).iter() : null;
               if ((r?.from ?? -1) !== (cur?.from ?? -1) || (r?.to ?? -1) !== (cur?.to ?? -1)) v.dispatch({ effects: setLink.of(r) });
               return false;
@@ -231,9 +238,10 @@ export default function CodeEditor(p: Props) {
               if (!(e.ctrlKey || e.metaKey) || e.button !== 0 || e.shiftKey || e.altKey || !cb.current.onCtrlClick) return false;
               const pos = v.posAtCoords({ x: e.clientX, y: e.clientY });
               if (pos == null) return false;
-              const r = identAt(v.state.doc.toString(), pos);
+              // Ctrl+clique fora de um nome: não abre nada nem cria multicursor
+              const r = isNameAt(v.state, pos) ? identAt(v.state.doc.toString(), pos) : null;
               const ref = r && parseRef(v.state.sliceDoc(r.from, r.to));
-              if (!ref) return false;
+              if (!ref) { e.preventDefault(); return true; }
               e.preventDefault();
               cb.current.onCtrlClick(ref);
               return true;

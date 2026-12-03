@@ -266,3 +266,9 @@ button.vk-btn { flex: 0 1 auto; min-width: 0; max-width: 340px; overflow: hidden
 
 /* divisória depois do nº da linha e da última coluna fixada */
 .grid .pin-last { box-shadow: none; border-right: 2px solid color-mix(in srgb, var(--accent) 45%, var(--line)); }
+
+/* chave estrangeira: selo FK no cabeçalho e elo antes do valor (Ctrl+clique / F4 abre) */
+.grid th .th-tag { flex: none; font-size: 0.7em; font-weight: 700; padding: 0 4px; border-radius: 3px; line-height: 1.4; }
+.grid th .th-tag.fk { color: var(--accent); border: 1px solid color-mix(in srgb, var(--accent) 60%, transparent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
+.grid td.fk:not(.null):not(.def)::before { content: "\f0c1"; font-size: 0.75em; color: color-mix(in srgb, var(--accent) 75%, transparent); margin-right: 6px; }
+.grid td.fk:not(.null):not(.def) { text-decoration: underline dotted color-mix(in srgb, var(--accent) 55%, transparent); text-underline-offset: 3px; }
