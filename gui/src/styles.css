@@ -91,8 +91,10 @@ body.resizing { cursor: col-resize; user-select: none; -webkit-user-select: none
 .panel-tabs button.on { color: var(--fg); box-shadow: inset 0 -2px var(--accent); }
 .grid-box { flex: 1; display: flex; flex-direction: column; min-height: 0; }
 .grid-wrap { flex: 1; overflow: auto; min-height: 0; }
-table.grid { border-collapse: collapse; font-size: var(--grid-font, 14px); }
-.grid th, .grid td { border: 1px solid var(--line); padding: 2px 8px; white-space: nowrap; max-width: 400px; overflow: hidden; text-overflow: ellipsis; text-align: left; }
+/* separate (não collapse): com collapse a borda das células fixas (cabeçalho, nº da
+   linha, colunas fixadas) fica parada e o conteúdo rolado aparece pela fresta */
+table.grid { border-collapse: separate; border-spacing: 0; border-left: 1px solid var(--line); border-top: 1px solid var(--line); font-size: var(--grid-font, 14px); }
+.grid th, .grid td { border: 0; border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); padding: 2px 8px; white-space: nowrap; max-width: 400px; overflow: hidden; text-overflow: ellipsis; text-align: left; }
 .grid th { position: sticky; top: 0; background: var(--panel); font-weight: normal; color: var(--accent); }
 .grid td.int, .grid td.float { text-align: right; }
 .grid td.null { color: var(--muted); }
@@ -579,3 +581,18 @@ button.sel.open .sel-caret { color: var(--accent); }
 .sql-line { align-items: center; min-height: 28px; background: var(--field); border: 1px solid var(--field-line); border-radius: var(--radius-sm); font-size: var(--editor-font, 15px); cursor: text; }
 .sql-line:focus-within { border-color: var(--accent); }
 .sql-line .cm-editor { width: 100%; }
+
+/* tecla do botão nos avisos: OK (Enter), Cancelar (Esc) */
+.key-hint { opacity: .6; font-size: .85em; margin-left: 2px; }
+
+/* intensidade do fundo do perfil */
+.tint-range { display: flex; align-items: center; gap: 10px; flex: 1; }
+.tint-range input[type="range"] { flex: 1; min-width: 120px; accent-color: var(--accent); }
+.tint-val { width: 3.2em; text-align: right; font-variant-numeric: tabular-nums; }
+.tint-sample { padding: 3px 10px; border: 1px solid var(--line); border-radius: var(--radius-sm); font-size: calc(var(--ui-font, 14px) - 1px); }
+
+/* perfis: clicar na linha abre a edição (grava sozinho) */
+.prof-row.clickable { cursor: pointer; }
+.prof-row.clickable:hover { background: color-mix(in srgb, var(--accent) 10%, transparent); }
+.prof-edit { position: relative; }
+.prof-edit .prof-close { position: absolute; top: 6px; right: 6px; z-index: 1; }

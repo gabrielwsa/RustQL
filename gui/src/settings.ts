@@ -16,9 +16,11 @@ export interface Settings {
   tableClick: TableClick; // clique simples na tabela
   radius: number;      // px dos cantos (0 = retos)
   tintOn: boolean;     // pintar fundo pela cor do perfil da conexão
-  tintStrength: number; // % da cor misturada no fundo
+  tintStrength: number; // antigo (Fraca/Média/Forte); só para migrar
+  tintPct: number;      // % da cor do perfil misturada no fundo (5–60)
   keys: Record<string, string>; // atalhos alterados (keymap.ts); "" = sem atalho
   restoreSession: boolean; // reabrir abas, textos e conexões de onde parou
+  typeColors: boolean; // dados do grid coloridos pelo tipo (número, booleano, data...)
 }
 
 export const DEFAULTS: Settings = {
@@ -34,8 +36,10 @@ export const DEFAULTS: Settings = {
   radius: 6,
   tintOn: true,
   tintStrength: 10,
+  tintPct: 20,
   keys: {},
   restoreSession: true,
+  typeColors: true,
 };
 
 /** cores sugeridas para perfis */
@@ -59,6 +63,8 @@ export function load(): Settings {
   try {
     const o = { ...DEFAULTS, ...JSON.parse(localStorage.getItem(KEY) ?? "{}") };
     if (typeof o.keys !== "object" || !o.keys) o.keys = {};
+    // antes era Fraca/Média/Forte (6/10/16, usado em dobro): vira a porcentagem
+    if (typeof o.tintPct !== "number") o.tintPct = typeof o.tintStrength === "number" ? o.tintStrength * 2 : 20;
     return o;
   } catch {
     return { ...DEFAULTS };
@@ -94,7 +100,8 @@ export function apply(s: Settings = current) {
   r.setProperty("--radius", `${s.radius}px`);
   r.setProperty("--radius-sm", `${Math.round(s.radius * 0.67)}px`);
   // quanto da cor do perfil entra no fundo (.tinted em styles.css)
-  r.setProperty("--tint-pct", s.tintOn ? `${s.tintStrength}%` : "0%");
+  r.setProperty("--tint-pct", s.tintOn ? `${Math.min(60, Math.max(5, s.tintPct))}%` : "0%");
+  document.documentElement.classList.toggle("type-colors", s.typeColors);
 }
 
 /** idioma efetivo (lido antes do i18n montar o dicionário) */

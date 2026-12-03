@@ -3,7 +3,7 @@ import { friendlyError } from "../errors";
 import { toast } from "./Toast";
 import VirtualKeyDialog from "../grid/VirtualKeyDialog";
 import { save, settings, subscribe } from "../settings";
-import { useContext, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import { useContext, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { TabIdContext } from "../tabctx";
 import { api, DriverKind, QueryResult, Value } from "../api";
 import { t } from "../i18n";
@@ -157,7 +157,7 @@ const textW = (() => {
 
 // largura e ordem das colunas por conexão + tabela (localStorage), pelo nome da coluna
 const LAYOUT_KEY = "gridLayout";
-type ColLayout = { w?: Record<string, number>; order?: string[] };
+type ColLayout = { w?: Record<string, number>; order?: string[]; pinned?: string[]; hidden?: string[] };
 function loadLayout(key: string | null): ColLayout {
   if (!key) return {};
   try { return (JSON.parse(localStorage.getItem(LAYOUT_KEY) ?? "{}") as Record<string, ColLayout>)[key] ?? {}; } catch { return {}; }
@@ -224,6 +224,8 @@ export default function ResultGrid(props: Props) {
   const server = !!onServerSort;
   const layoutKey = useMemo(() => { const tb = sql ? sourceTable(sql) : null; return tb && connId ? `${connId}|${tb}` : null; }, [sql, connId]);
   const [order, setOrder] = useState<string[] | null>(null);
+  // colunas fixadas à esquerda (por nome no layout guardado; aqui por índice)
+  const [pinned, setPinned] = useState<Set<number>>(() => new Set());
   const ncols = r.columns.length;
   const colKey = r.columns.map((c) => c.name).join("\u0001");
 
@@ -235,6 +237,10 @@ export default function ResultGrid(props: Props) {
     r.columns.forEach((c, i) => { const v = lay.w?.[c.name]; if (v) w[i] = v; });
     setWidths(w);
     setOrder(lay.order ?? null);
+    const idx = (names?: string[]) => new Set((names ?? []).map((n) => r.columns.findIndex((c) => c.name === n)).filter((i) => i >= 0));
+    setPinned(idx(lay.pinned));
+    const hid = idx(lay.hidden);
+    if (hid.size < r.columns.length) setHidden(hid);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [colKey]);
   useEffect(() => { setCount(null); setNote(null); }, [sql, colKey]);
@@ -314,10 +320,35 @@ export default function ResultGrid(props: Props) {
   const nRows = layout.length;
   const visCols = useMemo(() => {
     const all = r.columns.map((_, i) => i).filter((i) => !hidden.has(i));
-    if (!order) return all;
-    const pos = (i: number) => { const k = order.indexOf(r.columns[i].name); return k < 0 ? order.length + i : k; };
-    return all.sort((a, b) => pos(a) - pos(b));
-  }, [r.columns, hidden, order]);
+    const pos = (i: number) => { const k = order ? order.indexOf(r.columns[i].name) : -1; return k < 0 ? (order?.length ?? 0) + i : k; };
+    // fixadas primeiro, cada grupo na ordem escolhida
+    return all.sort((a, b) => (pinned.has(b) ? 1 : 0) - (pinned.has(a) ? 1 : 0) || pos(a) - pos(b));
+  }, [r.columns, hidden, order, pinned]);
+  const lastPin = useMemo(() => { const p = visCols.filter((c) => pinned.has(c)); return p.length ? p[p.length - 1] : -1; }, [visCols, pinned]);
+  const numericCols = useMemo(() => new Set(r.columns.flatMap((c, i) => (/numeric|decimal|^dec\b|number|money|zoned|packed/i.test(c.type_name) ? [i] : []))), [r.columns]);
+  const temporalCols = useMemo(() => new Set(r.columns.flatMap((c, i) => (/date|time/i.test(c.type_name) ? [i] : []))), [r.columns]);
+  // distância de cada fixada até a esquerda, medida no cabeçalho
+  const [pinLeft, setPinLeft] = useState<Record<number, number>>({});
+  useLayoutEffect(() => {
+    const el = wrap.current;
+    const next: Record<number, number> = {};
+    if (el && pinned.size) {
+      let x = (el.querySelector("thead th.rownum") as HTMLElement | null)?.getBoundingClientRect().width ?? 0;
+      for (const c of visCols) {
+        if (!pinned.has(c)) break;
+        next[c] = Math.floor(x); // arredonda para baixo: sem fresta de 1px por onde o conteúdo vaza
+        x += (el.querySelector(`thead th[data-c="${c}"]`) as HTMLElement | null)?.getBoundingClientRect().width ?? widths[c] ?? 100;
+      }
+    }
+    setPinLeft((p) => (JSON.stringify(p) === JSON.stringify(next) ? p : next));
+  });
+  const togglePin = (cols: number[]) => {
+    const on = !cols.every((c) => pinned.has(c));
+    const n = new Set(pinned);
+    cols.forEach((c) => (on ? n.add(c) : n.delete(c)));
+    setPinned(n);
+    saveLayout(layoutKey, { pinned: [...n].map((i) => r.columns[i].name) });
+  };
 
   // índices da seleção são da visão: visão nova, seleção nova
   useEffect(() => { setRects([]); setAnchor(null); setActive(null); setMenu(null); setEditing(null); }, [view]);
@@ -807,6 +838,13 @@ export default function ResultGrid(props: Props) {
   };
   const anyFilter = server ? !!serverFiltered || !!quick : filters.length > 0 || !!quick || !!sort;
 
+  // colunas escondidas ficam guardadas por tabela
+  const hidRef = useRef(false);
+  useEffect(() => {
+    if (!hidRef.current) { hidRef.current = true; return; }
+    saveLayout(layoutKey, { hidden: [...hidden].map((i) => r.columns[i]?.name).filter(Boolean) as string[] });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hidden]);
   const hideCols = (cols: number[]) => {
     setHidden((h) => {
       const n = new Set(h);
@@ -1198,6 +1236,8 @@ export default function ResultGrid(props: Props) {
   };
 
   const columnItems = (cols: number[]): MenuEntry[] => [
+    { label: cols.length && cols.every((x) => pinned.has(x)) ? t.gmUnpin : t.gmPin, icon: "\uf08d", disabled: cols.length === 0, onClick: () => togglePin(cols) },
+    pinned.size > 0 && { label: t.gmUnpinAll, onClick: () => { setPinned(new Set()); saveLayout(layoutKey, { pinned: [] }); } },
     { label: t.gmHideCols, icon: "\uf070", disabled: cols.length === 0 || cols.length >= visCols.length, onClick: () => hideCols(cols) },
     { label: t.gmShowAll, icon: "\uf06e", disabled: hidden.size === 0, onClick: () => setHidden(new Set()) },
     { label: t.gmHideEmpty, onClick: hideEmpty },
@@ -1277,6 +1317,7 @@ export default function ResultGrid(props: Props) {
       { label: `${r.columns[c].name} IS NOT NULL`, icon: "\uf0b0", onClick: () => applyFilter(c, "notnull", NULLV) },
       anyFilter && { label: t.gmClearAll, icon: "\uf00d", onClick: clearAll },
       "sep",
+      { label: cols.every((x) => pinned.has(x)) ? t.gmUnpin : t.gmPin, icon: "\uf08d", onClick: () => togglePin(cols) },
       { label: t.gmHideCols, icon: "\uf070", disabled: cols.length >= visCols.length, onClick: () => hideCols(cols) },
       hidden.size > 0 && { label: t.gmShowAll, icon: "\uf06e", onClick: () => setHidden(new Set()) },
       { label: t.gmFit, icon: "\uf07e", onClick: () => fitCols(cols) },
@@ -1288,6 +1329,11 @@ export default function ResultGrid(props: Props) {
 
   const gridFont = () => { const tbl = wrap.current?.querySelector("table"); if (!tbl) return null; const cs = getComputedStyle(tbl); return `${cs.fontSize} ${cs.fontFamily}`; };
   const wstyle = (c: number) => { const w = widths[c]; return w ? { width: w, minWidth: w, maxWidth: w } : undefined; };
+  // coluna fixada: largura + distância da esquerda (depois do nº da linha e das fixadas antes dela)
+  const pstyle = (c: number): React.CSSProperties | undefined => {
+    const left = pinLeft[c];
+    return left == null ? wstyle(c) : { ...wstyle(c), left };
+  };
 
   const renderRow = (vr: number) => {
     const s = layout[vr];
@@ -1304,6 +1350,10 @@ export default function ResultGrid(props: Props) {
           const v = valueAt(vr, j);
           const special = v?.t === "default" || v?.t === "expr";
           let cls: string = !v || special ? "def" : v.t;
+          if (v?.t === "bool") cls += v.v ? " b-t" : " b-f";
+          else if (v?.t === "text" && temporalCols.has(j)) cls += " dt";
+          else if (v?.t === "text" && numericCols.has(j)) cls += " num"; // DECIMAL/NUMERIC chegam como texto (sem perder precisão)
+          if (pinned.has(j)) cls += " pin" + (j === lastPin ? " pin-last" : "");
           if (rects.length && inRects(rects, vr, j)) cls += " sel";
           if (active && active.r === vr && active.c === j) cls += " act";
           if (saved && !isNew) { const f = saved.map.get(ri); if (f && (f === "row" || f.has(j))) cls += saved.step === 1 ? " saved" : " saved2"; }
@@ -1311,7 +1361,7 @@ export default function ResultGrid(props: Props) {
           if (fkCols.has(j)) cls += " fk";
           if (editing && editing.cell.r === vr && editing.cell.c === j) {
             return (
-              <td key={j} data-c={j} className="editing" style={wstyle(j)}>
+              <td key={j} data-c={j} className={"editing" + (pinned.has(j) ? " pin" : "")} style={pstyle(j)}>
                 <input className="cell-edit" autoFocus spellCheck={false} value={editing.text}
                   onFocus={(e) => { const n = e.currentTarget.value.length; e.currentTarget.setSelectionRange(n, n); }}
                   onChange={(e) => setEditing({ ...editing, text: e.target.value })}
@@ -1321,7 +1371,7 @@ export default function ResultGrid(props: Props) {
           }
           const text = !v || v.t === "default" ? t.geDefault : v.t === "expr" ? exprSql(dialect, v.v) : cellText(v);
           return (
-            <td key={j} data-c={j} className={cls} style={wstyle(j)}
+            <td key={j} data-c={j} className={cls} style={pstyle(j)}
               title={v?.t === "text" && v.v.length > 60 ? v.v.slice(0, 2000) : undefined}>{text}</td>
           );
         })}
@@ -1414,8 +1464,8 @@ export default function ResultGrid(props: Props) {
                     const c = r.columns[i];
                     const d = sortOf(i);
                     return (
-                      <th key={i} data-c={i} title={`${c.type_name}\n${t.gmColHint}`} style={wstyle(i)}
-                        className={(colSelected(i) ? "sel" : "") + (d ? " sorted" : "")}>
+                      <th key={i} data-c={i} title={`${c.type_name}\n${t.gmColHint}`} style={pstyle(i)}
+                        className={(colSelected(i) ? "sel" : "") + (d ? " sorted" : "") + (pinned.has(i) ? " pin" + (i === lastPin ? " pin-last" : "") : "")}>
                         <span className="th-in">
                           {(() => {
                             const fk = fkOf(i);

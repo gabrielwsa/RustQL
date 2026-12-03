@@ -45,19 +45,22 @@ function ProfilesPane({ conns, onConnsChanged }: { conns: ConnectionConfig[]; on
     <div className="prof-list">
       {list.length === 0 && edit !== "new" && <div className="muted prof-empty">{t.profNone}</div>}
       {list.map((p) => (edit !== "new" && edit?.id === p.id ? (
-        <div key={p.id} className="prof-edit"><ProfileForm initial={p} onDone={() => setEdit(null)} /></div>
+        <div key={p.id} className="prof-edit">
+          <ProfileForm auto initial={p} onDone={() => setEdit(null)} />
+        </div>
       ) : (
-        <div key={p.id} className="prof-row">
+        <div key={p.id} className="prof-row clickable" title={t.edit} onClick={() => setEdit(p)}>
           <span className="prof-sw" style={{ background: p.color || "transparent" }} />
           <span className="prof-name">{p.name}</span>
           <span className="muted prof-pol">{policyLabel(p.policy)}</span>
           <span className="muted prof-used">{used(p.id)} {t.profConns}</span>
-          <button type="button" className="icon" title={t.edit} onClick={() => setEdit(p)}>{"\uf044"}</button>
-          <button type="button" className="icon danger" title={t.remove} onClick={() => remove(p)}>{"\uf1f8"}</button>
+          <button type="button" className="icon danger" title={t.remove} onClick={(e) => { e.stopPropagation(); remove(p); }}>{"\uf1f8"}</button>
         </div>
       )))}
       {edit === "new"
-        ? <div className="prof-edit"><ProfileForm initial={null} onDone={() => setEdit(null)} /></div>
+        ? <div className="prof-edit">
+              <ProfileForm auto initial={null} onDone={() => setEdit(null)} />
+          </div>
         : <div className="prof-add"><button type="button" onClick={() => setEdit("new")}>{"\uf067"} {t.profNew}</button></div>}
       {err && <div className="err small">{err}</div>}
     </div>
@@ -220,12 +223,19 @@ export default function SettingsDialog({ onClose, conns = [], onConnsChanged }: 
               {t.setTintOn}
             </label>
           </F>
+          <F>
+            <label className="check" title={t.setTypeColorsHint}>
+              <input type="checkbox" checked={s.typeColors} onChange={(e) => set({ typeColors: e.target.checked })} />
+              {t.setTypeColors}
+            </label>
+          </F>
           <F label={t.setTintStrength}>
-            <Select className="type" value={s.tintStrength} disabled={!s.tintOn} onChange={(e) => set({ tintStrength: Number(e.target.value) })}>
-              <option value={6}>{t.setWeak}</option>
-              <option value={10}>{t.setMedium}</option>
-              <option value={16}>{t.setStrong}</option>
-            </Select>
+            <div className="tint-range">
+              <input type="range" min={5} max={60} step={1} value={s.tintPct} disabled={!s.tintOn}
+                onChange={(e) => set({ tintPct: Number(e.target.value) })} />
+              <span className="tint-val">{s.tintPct}%</span>
+              <span className="tint-sample" style={{ background: `color-mix(in srgb, #d05050 ${s.tintOn ? s.tintPct : 0}%, #1b1e23)` }} title={t.setTintSample}>Produção</span>
+            </div>
           </F>
                 <div className="f-section">{t.profList}</div>
                 <div className="prof-wrap"><ProfilesPane conns={conns} onConnsChanged={onConnsChanged} /></div>

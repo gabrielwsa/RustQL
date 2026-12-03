@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Select from "./Select";
 import type { ConnectionConfig, EditPolicy, Profile } from "../api";
 import { t } from "../i18n";
@@ -33,11 +33,22 @@ export function ColorField({ value, onChange }: { value: string; onChange(c: str
 export const policyLabel = (p: EditPolicy) => (p === "confirm" ? t.polConfirm : p === "block" ? t.polBlock : t.polAllow);
 
 /** Formulário de perfil (sem <form>: vive dentro de outros formulários). */
-export function ProfileForm({ initial, onDone }: { initial: Profile | null; onDone(p: Profile | null): void }) {
+/** `auto`: grava sozinho a cada mudança (Configurações), sem botão Salvar. */
+export function ProfileForm({ initial, onDone, auto }: { initial: Profile | null; onDone(p: Profile | null): void; auto?: boolean }) {
   const [p, setP] = useState<Profile>(initial ?? { id: crypto.randomUUID(), name: "", color: TYPE_COLORS[0], policy: "confirm" });
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const set = (x: Partial<Profile>) => { setP({ ...p, ...x }); setErr(null); };
+  // gravação automática (com nome); digitação no nome espera um pouco
+  const first = useRef(true);
+  useEffect(() => {
+    if (!auto) return;
+    if (first.current) { first.current = false; return; }
+    const v = { ...p, name: p.name.trim() };
+    if (!v.name) return;
+    const h = setTimeout(() => { saveProfile(v).catch((e) => setErr(String(e))); }, 350);
+    return () => clearTimeout(h);
+  }, [auto, p]);
   const ok = async () => {
     const v = { ...p, name: p.name.trim() };
     if (!v.name) { setErr(t.profNameReq); return; }
@@ -47,7 +58,7 @@ export function ProfileForm({ initial, onDone }: { initial: Profile | null; onDo
   return (
     <div className="form labels-wide prof-form"
       onKeyDown={(e) => {
-        if (e.key === "Enter" && (e.target as HTMLElement).tagName === "INPUT") { e.preventDefault(); ok(); }
+        if (e.key === "Enter" && (e.target as HTMLElement).tagName === "INPUT") { e.preventDefault(); if (auto) { if (p.name.trim()) saveProfile({ ...p, name: p.name.trim() }).then(() => onDone(p)).catch((x) => setErr(String(x))); } else ok(); }
         else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); onDone(null); }
       }}>
       <span className="f-label">{t.name}</span>
@@ -74,9 +85,10 @@ export function ProfileForm({ initial, onDone }: { initial: Profile | null; onDo
       </div>
       <span className="f-label" />
       <div className="f-field">
-        <span className="muted small grow">{err ? <span className="err">{err}</span> : t.profPolicyNote}</span>
-        <button type="button" onClick={() => onDone(null)}>{t.cancel}</button>
-        <button type="button" className="primary" disabled={busy} onClick={ok}>{t.save}</button>
+        <span className="muted small grow">{err ? <span className="err">{err}</span> : auto ? t.profAutoNote : t.profPolicyNote}</span>
+        {auto && <button type="button" onClick={() => onDone(p)}>{"\uf077"} {t.close}</button>}
+        {!auto && <button type="button" onClick={() => onDone(null)}>{t.cancel}</button>}
+        {!auto && <button type="button" className="primary" disabled={busy} onClick={ok}>{t.save}</button>}
       </div>
     </div>
   );

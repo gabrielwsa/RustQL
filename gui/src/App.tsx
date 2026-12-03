@@ -202,6 +202,19 @@ export default function App() {
     }
   };
 
+  // clique direito na conexão > Novo script SQL: aba nova já nela (conecta se estiver fechada)
+  useEffect(() => {
+    const h = (e: Event) => {
+      const c = conns.find((x) => x.id === (e as CustomEvent<string>).detail);
+      if (!c) return;
+      setSelected(c.id);
+      openTab(newTab(c.id));
+      if (!connected.has(c.id) && !connecting.has(c.id)) doConnect(c);
+    };
+    window.addEventListener("rustql:new-script", h);
+    return () => window.removeEventListener("rustql:new-script", h);
+  });
+
   // pedido de conexão vindo do editor/aba de dados (executar com a conexão fechada)
   useEffect(() => {
     const h = (e: Event) => {

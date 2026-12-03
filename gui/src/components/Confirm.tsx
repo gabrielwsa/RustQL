@@ -33,18 +33,31 @@ export async function policyCheck(conn: ConnectionConfig | null | undefined, con
 export function ConfirmHost() {
   const [p, setP] = useState<Pending | null>(null);
   useEffect(() => { g.__dbvConfirm = setP; return () => { if (g.__dbvConfirm === setP) g.__dbvConfirm = null; }; }, []);
+  // Enter confirma e Esc cancela, onde quer que esteja o foco (captura: antes do grid/editor)
+  useEffect(() => {
+    if (!p) return;
+    const k = (e: KeyboardEvent) => {
+      if (e.key !== "Enter" && e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation();
+      p.resolve(e.key === "Enter" || !!p.info);
+      setP(null);
+    };
+    window.addEventListener("keydown", k, true);
+    return () => window.removeEventListener("keydown", k, true);
+  }, [p]);
   if (!p) return null;
   const done = (ok: boolean) => { p.resolve(ok); setP(null); };
   return (
     <div className="overlay" onMouseDown={() => done(false)}>
       <div className="dialog narrow" onMouseDown={(e) => e.stopPropagation()}
-        onKeyDown={(e) => { if (e.key === "Escape") done(false); }}>
+>
         {p.title && <h3 className="alert-title">{"\uf071"} {p.title}</h3>}
         <p className={p.danger && !p.title ? "confirm-text err" : "confirm-text"}>{p.message}</p>
         {p.detail && <pre className="alert-detail">{p.detail}</pre>}
         <div className="buttons">
-          {!p.info && <button onClick={() => done(false)}>{t.cancel}</button>}
-          <button className={p.danger && !p.info ? "danger" : "primary"} autoFocus onClick={() => done(true)}>OK</button>
+          {!p.info && <button onClick={() => done(false)}>{t.cancel} <span className="key-hint">(Esc)</span></button>}
+          <button className={p.danger && !p.info ? "danger" : "primary"} autoFocus onClick={() => done(true)}>OK <span className="key-hint">(Enter)</span></button>
         </div>
       </div>
     </div>

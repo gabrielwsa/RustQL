@@ -247,3 +247,22 @@ button.vk-btn.on { border-style: solid; color: var(--fg); }
 body.col-dragging, body.col-dragging * { cursor: grabbing !important; }
 .col-drop { position: fixed; width: 2px; background: var(--accent); z-index: 3000; pointer-events: none; }
 button.vk-btn { flex: 0 1 auto; min-width: 0; max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* cores pelo tipo (Configurações > Aparência; ligado por padrão) */
+.type-colors .grid td.int, .type-colors .grid td.float, .type-colors .grid td.num { color: #5cb8ff; }
+.grid td.num { text-align: right; }
+.type-colors .grid td.b-t { color: #3da5ff; font-weight: 700; }
+.type-colors .grid td.b-f { color: #ff5f6d; font-weight: 700; }
+.type-colors .grid td.text { color: #8ee07a; }
+.type-colors .grid td.dt { color: #d38cff; }
+.type-colors .grid td.bytes { color: #ffab4a; }
+.type-colors .grid td.null { color: var(--muted); font-style: italic; }
+/* coluna fixada à esquerda: fica parada ao rolar para o lado */
+.grid td.pin { position: sticky; z-index: 1; background-color: var(--bg); }
+.grid thead th.pin { position: sticky; z-index: 4; }
+.grid .pin-last { box-shadow: inset -2px 0 0 color-mix(in srgb, var(--accent) 45%, var(--line)); }
+.grid tbody tr.cross-row td.pin:not(.sel):not(.act) { background: color-mix(in srgb, var(--accent) 17%, var(--bg)); }
+.grid tbody tr:hover td.pin:not(.sel) { background-color: color-mix(in srgb, var(--fg) 4%, var(--bg)); }
+
+/* divisória depois do nº da linha e da última coluna fixada */
+.grid .pin-last { box-shadow: none; border-right: 2px solid color-mix(in srgb, var(--accent) 45%, var(--line)); }

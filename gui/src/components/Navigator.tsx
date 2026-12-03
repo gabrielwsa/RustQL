@@ -347,7 +347,8 @@ function ConnNode({ c, onReset, onFilterEdit, ...p }: Props & {
       </div>
       {menu && (
         <ConnMenu at={menu} onClose={() => setMenu(null)} items={[
-          { label: busy ? t.connectingShort : on ? t.disconnect : t.connect, icon: on ? "\uf127" : "\uf0c1", disabled: busy, run: () => p.onToggleConnect(c) },
+          { label: t.navNewScript, icon: "\uf121", run: () => window.dispatchEvent(new CustomEvent("rustql:new-script", { detail: c.id })) },
+          { label: busy ? t.connectingShort : on ? t.disconnect : t.connect, icon: on ? "\uf127" : "\uf0c1", disabled: busy, sep: true, run: () => p.onToggleConnect(c) },
           ...(on ? [{ label: t.refresh, icon: "\uf021", run: () => onReset(c.id, true) }] : []),
           ...(on && ddlSupported(c.driver) && c.driver !== "sqlite"
             ? [{ label: t.objNewSchema, icon: "\uf067", run: () => tree.openObj({ conn: c, action: "createSchema", schema: null, base: [] }) }] : []),
