@@ -270,9 +270,9 @@ button.vk-btn { flex: 0 1 auto; min-width: 0; max-width: 340px; overflow: hidden
 /* chave estrangeira: selo FK no cabeçalho e elo antes do valor (Ctrl+clique / F4 abre) */
 .grid th .th-tag { flex: none; font-size: 0.7em; font-weight: 700; padding: 0 4px; border-radius: 3px; line-height: 1.4; }
 .grid th .th-tag.fk { color: var(--accent); border: 1px solid color-mix(in srgb, var(--accent) 60%, transparent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
-/* elo fixo na esquerda da célula (número continua alinhado à direita) */
-.grid td.fk:not(.null):not(.def) { padding-left: 20px; }
+/* FK: valor à esquerda, elo (botão para a tabela referenciada) fixo na direita */
+.grid td.fk:not(.null):not(.def) { padding-right: 24px; text-align: left; }
 .grid td.fk:not(.pin) { position: relative; }
-.grid td.fk:not(.null):not(.def)::before { content: "\f0c1"; cursor: pointer; padding: 0 7px 1px 3px; border-bottom: 2px solid transparent; position: absolute; left: 2px; top: 50%; transform: translateY(-50%); font-size: 0.75em; color: color-mix(in srgb, var(--accent) 75%, transparent); }
+.grid td.fk:not(.null):not(.def)::before { content: "\f0c1"; cursor: pointer; padding: 0 7px 1px 3px; border-bottom: 2px solid transparent; position: absolute; right: 2px; top: 50%; transform: translateY(-50%); font-size: 0.75em; color: color-mix(in srgb, var(--accent) 75%, transparent); }
 .grid td.fk:not(.null):not(.def) { text-decoration: underline dotted color-mix(in srgb, var(--accent) 55%, transparent); text-underline-offset: 3px; }
 .grid td.fk:not(.null):not(.def):hover::before { color: var(--accent); border-bottom-color: var(--accent); }
