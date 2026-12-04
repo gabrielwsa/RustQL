@@ -141,6 +141,8 @@ export function AboutPane() {
           <span className="upd-ico">{checking ? <Spinner size={14} /> : RESTART}</span>
           {checking ? t.updChecking : t.updCheck}
         </button>
+        {/* nova versão: o mesmo botão da barra de status (baixar / reiniciar) */}
+        <UpdatePill s={s} onRestart={() => window.dispatchEvent(new Event("rustql:update-restart"))} />
       </div>
       {result && <><span className="f-label" /><div className={"f-field about-result " + (result.err ? "err" : "")}>{result.text}</div></>}
       <span className="f-label" />

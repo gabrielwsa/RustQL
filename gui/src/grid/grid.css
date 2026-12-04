@@ -276,3 +276,6 @@ button.vk-btn { flex: 0 1 auto; min-width: 0; max-width: 340px; overflow: hidden
 .grid td.fk:not(.null):not(.def)::before { content: "\f0c1"; cursor: pointer; padding: 0 7px 1px 3px; border-bottom: 2px solid transparent; position: absolute; right: 2px; top: 50%; transform: translateY(-50%); font-size: 0.75em; color: color-mix(in srgb, var(--accent) 75%, transparent); }
 .grid td.fk:not(.null):not(.def) { text-decoration: underline dotted color-mix(in srgb, var(--accent) 55%, transparent); text-underline-offset: 3px; }
 .grid td.fk:not(.null):not(.def):hover::before { color: var(--accent); border-bottom-color: var(--accent); }
+/* cabeçalho: o tipo cede espaço antes do nome */
+.grid th .th-name { flex: 0 1 auto; }
+.grid th .th-type { flex: 0 100 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

@@ -15,7 +15,7 @@ const WHERE_KW = ["AND", "OR", "NOT", "LIKE", "IN", "IS NULL", "IS NOT NULL", "B
 const ORDER_KW = ["ASC", "DESC", "NULLS FIRST", "NULLS LAST"];
 import { tint, useProfiles } from "../profiles";
 import { ProfileBadge } from "./ProfileEditor";
-import { match } from "../keymap";
+import { binding, match } from "../keymap";
 
 interface Props {
   conn: ConnectionConfig;
@@ -89,6 +89,20 @@ export default function DataTab({ conn, path, isConnected, where, orderBy, onFil
   useEffect(() => { run(where, orderBy); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [conn.id, name, isConnected]);
 
   const apply = () => run(w, o);
+  // Ctrl+L: vai para o WHERE (só a aba de dados visível)
+  const boxRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const k = (e: KeyboardEvent) => {
+      if (!match(e, "data.where")) return;
+      const box = boxRef.current;
+      if (!box || !box.offsetParent || (document.activeElement as HTMLElement | null)?.closest(".overlay")) return;
+      e.preventDefault();
+      e.stopPropagation();
+      whereInput.current?.focus();
+    };
+    window.addEventListener("keydown", k, true);
+    return () => window.removeEventListener("keydown", k, true);
+  }, []);
   const clear = () => { setW(""); setO(""); run("", ""); whereInput.current?.focus(); };
   const key = (e: { key: string; preventDefault(): void }) => {
     if (e.key === "Enter") { e.preventDefault(); apply(); }
@@ -120,11 +134,14 @@ export default function DataTab({ conn, path, isConnected, where, orderBy, onFil
   };
 
   return (
-    <div className={"editor data-tab" + tn.cls} style={tn.style} onKeyDown={onTabKey}>
+    <div ref={boxRef} className={"editor data-tab" + tn.cls} style={tn.style} onKeyDown={onTabKey}>
       <div className="data-filter">
         <span className="df-label">WHERE</span>
-        <SqlField ref={whereInput} className="df-where" value={w} placeholder={t.dfWherePh}
-          columns={cols} keywords={WHERE_KW} dialect={conn.driver} onChange={setW} onKeyDown={key} />
+        <span className="df-where df-keyed">
+          <SqlField ref={whereInput} className="df-where-in" value={w} placeholder={t.dfWherePh}
+            columns={cols} keywords={WHERE_KW} dialect={conn.driver} onChange={setW} onKeyDown={key} />
+          {binding("data.where") && <kbd className="df-kbd" title={t.kFocusWhere}>{binding("data.where")}</kbd>}
+        </span>
         <span className="df-label">ORDER BY</span>
         <SqlField className="df-order" value={o} placeholder={t.dfOrderPh}
           columns={cols} keywords={ORDER_KW} dialect={conn.driver} onChange={setO} onKeyDown={key} />

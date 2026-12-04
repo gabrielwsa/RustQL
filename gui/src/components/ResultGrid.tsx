@@ -874,7 +874,12 @@ export default function ResultGrid(props: Props) {
       r.columns.forEach((col, c) => {
         if (w[c]) return; // já medida ou ajustada pelo usuário
         // cabeçalho, "[padrão]" das linhas novas e os valores
-        let max = Math.max(ctx.measureText(col.name).width + 76, ctx.measureText(t.geDefault).width + 28);
+        // nome do cabeçalho em negrito: mede em negrito para caber inteiro
+        const base = ctx.font;
+        ctx.font = `700 ${base}`;
+        const nameW = ctx.measureText(col.name).width;
+        ctx.font = base;
+        let max = Math.max(nameW + 80, ctx.measureText(t.geDefault).width + 28);
         for (let ri = 0; ri < lim; ri++) max = Math.max(max, ctx.measureText(cellText(r.rows[ri][c])).width + 28);
         (next ??= { ...w })[c] = Math.round(Math.min(420, Math.max(60, max)));
       });
@@ -889,7 +894,7 @@ export default function ResultGrid(props: Props) {
     const add = [...fkCols].filter((c) => !fkBumped.current.has(c) && !saved[r.columns[c]?.name]);
     if (!add.length) return;
     add.forEach((c) => fkBumped.current.add(c));
-    setWidths((w) => { const n = { ...w }; for (const c of add) if (n[c]) n[c] = Math.min(460, n[c] + 30); return n; });
+    setWidths((w) => { const n = { ...w }; for (const c of add) if (n[c]) n[c] = Math.min(460, n[c] + 36); return n; });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [fkCols, widths]);
 
@@ -1497,7 +1502,8 @@ export default function ResultGrid(props: Props) {
                             // tipo por extenso só se couber na largura da coluna
                             const w = widths[i], font = gridFont();
                             if (!w || !font || !c.type_name) return null;
-                            const need = textW(c.name, font) + textW(c.type_name, font) * 0.86 + 60;
+                            // nome em negrito + ícone + selo FK + botão de ordenar: o nome nunca é cortado pelo tipo
+                            const need = textW(c.name, `700 ${font}`) + textW(c.type_name, font) * 0.86 + 70 + (fkOf(i) ? 34 : 0);
                             return need <= w ? <span className="th-type">{c.type_name.toLowerCase()}</span> : null;
                           })()}
                           <span className={"sort-btn" + (d ? " on" : "")} title={t.gmSortBtn}

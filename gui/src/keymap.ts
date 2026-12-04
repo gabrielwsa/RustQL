@@ -56,6 +56,7 @@ export const ACTIONS: KeyAction[] = [
   { id: "grid.selectAll", area: "grid", label: () => t.gridSelectAll, def: "Ctrl+A" },
   { id: "grid.record", area: "grid", label: () => t.gridRecord, def: "Alt+R" },
   { id: "grid.refresh", area: "grid", label: () => t.kRefresh, def: "F5" },
+  { id: "data.where", area: "grid", label: () => t.kFocusWhere, def: "Ctrl+L" },
 ];
 
 const byId = new Map(ACTIONS.map((a) => [a.id, a]));

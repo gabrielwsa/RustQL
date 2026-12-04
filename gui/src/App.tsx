@@ -441,6 +441,13 @@ export default function App() {
 
   // atualização: confirma antes de reiniciar se houver trabalho aberto
   const update = useUpdate();
+  // "reiniciar e atualizar" pedido nas Configurações > Sobre
+  useEffect(() => {
+    const h = () => { void restartRef.current(); };
+    window.addEventListener("rustql:update-restart", h);
+    return () => window.removeEventListener("rustql:update-restart", h);
+  }, []);
+  const restartRef = useRef<() => Promise<void>>(async () => {});
   const restartToUpdate = async () => {
     const scripts = tabs.filter((x) => !x.data && !x.entity && x.text.trim()).length;
     const edits = gridPendingTotal();
@@ -452,6 +459,7 @@ export default function App() {
     if (lose.length && !(await ask(`${t.updRestartQ}\n\n${lose.join("\n")}`))) return;
     void updateApi.install();
   };
+  restartRef.current = restartToUpdate;
 
   // abas com algo não salvo: script alterado desde a última gravação ou grid com alterações pendentes
   const [gridDirty, setGridDirty] = useState<Set<number>>(new Set());
