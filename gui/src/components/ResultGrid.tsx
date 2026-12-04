@@ -358,18 +358,22 @@ export default function ResultGrid(props: Props) {
 
   // erro: faixa acima do rodapé; aviso comum: toast que some sozinho
   // rolagem infinita (Configurações > Comportamento): perto do fim busca mais uma página
-  const lastAuto = useRef(0);
+  // resultado que já pediu a próxima página: um pedido por página. Pelo objeto, não pelo
+  // nº de linhas: Recarregar volta para as mesmas 200 linhas e travava a rolagem
+  const lastAuto = useRef<unknown>(null);
   const nearEnd = (el: HTMLElement) => {
     if (!settings().infiniteScroll || !base.has_more || busy || pending > 0 || props.extError) return;
+    if (el.clientHeight === 0) return; // aba em segundo plano
     if (el.scrollTop + el.clientHeight < el.scrollHeight - ROW_H * 10) return;
-    if (base.rows.length === lastAuto.current) return; // um pedido por página
-    lastAuto.current = base.rows.length;
+    if (lastAuto.current === base) return;
+    lastAuto.current = base;
     onFetchMore();
   };
   // a página não enche a tela (sem barra de rolagem): busca a próxima também
   useEffect(() => {
     const el = wrap.current;
-    if (el && el.scrollHeight <= el.clientHeight + 2) nearEnd(el);
+    // aba escondida (display:none) tem altura 0: não conta como "não enche a tela"
+    if (el && el.clientHeight > 0 && el.scrollHeight <= el.clientHeight + 2) nearEnd(el);
   });
   const flash = (text: string, err = false) => { if (err) { setNote({ text: friendlyError(text), err }); setErrOpen(false); } else toast(text); };
   const [errOpen, setErrOpen] = useState(false);

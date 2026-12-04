@@ -13,12 +13,16 @@ Ver novidades) e o release do GitHub usa a seção da versão como notas.
 - copiar do grid leva só o dado bruto: sem aspas, sem os espaços de preenchimento e sem quebra de linha no fim
 - WHERE/ORDER BY: depois do autocompletar o campo rola até o cursor
 - novidades de cada versão em Configurações > Sobre; abrem sozinhas na primeira vez que uma versão nova é aberta
+- rolagem infinita volta a funcionar depois de Recarregar ou filtrar
+- abas em segundo plano não ficam mais buscando páginas sozinhas (o "Executando..." ao voltar para a aba)
 
 ### es
 #### Copiar sin comillas, autocompletar visible y novedades en la app
 - copiar del grid lleva solo el dato: sin comillas, sin los espacios de relleno y sin salto de línea al final
 - WHERE/ORDER BY: después del autocompletar el campo se desplaza hasta el cursor
 - novedades de cada versión en Configuración > Acerca de; se abren solas la primera vez que se abre una versión nueva
+- el desplazamiento infinito vuelve a funcionar después de Recargar o filtrar
+- las pestañas en segundo plano ya no buscan páginas solas (el "Ejecutando..." al volver a la pestaña)
 
 ## 0.1.20 - 2026-12-04
 
