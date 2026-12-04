@@ -22,6 +22,7 @@ import { binding, match, useKeymap, withKey } from "./keymap";
 import { fmt, gridPendingTotal, pendingTabs, updateApi, UpdatePill, useUpdate } from "./Update";
 import { TabIdContext } from "./tabctx";
 import CtxMenu, { type MenuEntry } from "./grid/CtxMenu";
+import { listen } from "@tauri-apps/api/event";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { ProfileDot } from "./components/ProfileEditor";
 import { toast } from "./components/Toast";
@@ -254,6 +255,7 @@ export default function App() {
     try {
       await api.disconnect(c.id);
       setConnected((m) => { const n = new Map(m); n.delete(c.id); return n; });
+      unloadConn(c.id);
     } catch (e) { fail(e); }
   };
 
@@ -404,10 +406,10 @@ export default function App() {
       const p = x.data?.path ?? x.entity;
       if (!p || !x.connId) continue;
       const k = [x.connId, ...p].join("\u0000");
-      m.set(k, m.get(k) || alive.includes(x.id) || x.id === active);
+      m.set(k, m.get(k) || ((alive.includes(x.id) || x.id === active) && connected.has(x.connId)));
     }
     return m;
-  }, [tabs, active, alive]);
+  }, [tabs, active, alive, connected]);
   // abas fechadas (mais recente primeiro) para reabrir
   const [closed, setClosed] = useState<ScriptTab[]>([]);
   const closeTab = (id: number) => {
@@ -441,6 +443,30 @@ export default function App() {
 
   // atualização: confirma antes de reiniciar se houver trabalho aberto
   const update = useUpdate();
+  // conexão caiu (tempo limite do banco, VPN): marca como desconectada; as abas
+  // descarregam os dados e nada reconecta sozinho até clicar em Conectar
+  useEffect(() => {
+    const un = listen<string>("conn-lost", (e) => {
+      const id = e.payload;
+      setConnected((m) => { if (!m.has(id)) return m; const n = new Map(m); n.delete(id); return n; });
+      unloadConnRef.current(id);
+      const c = connsRef.current.find((x) => x.id === id);
+      setStatus(`${t.connLost}: ${c?.name ?? id}`);
+    });
+    return () => { void un.then((f) => f()); };
+  }, []);
+  // desconectou: as abas de tabela dessa conexão saem da memória; ao conectar de novo,
+  // só a aba visível carrega, as outras quando forem abertas
+  const unloadConn = (connId: string) => {
+    const ids = new Set(tabs.filter((x) => x.connId === connId && (x.data || x.entity || x.erd)).map((x) => x.id));
+    setAlive((a) => a.filter((k) => !ids.has(k) || k === activeRef.current));
+  };
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const unloadConnRef = useRef(unloadConn);
+  unloadConnRef.current = unloadConn;
+  const connsRef = useRef(conns);
+  connsRef.current = conns;
   // "reiniciar e atualizar" pedido nas Configurações > Sobre
   useEffect(() => {
     const h = () => { void restartRef.current(); };
@@ -580,10 +606,11 @@ export default function App() {
                 return [head, x.data?.where ? `WHERE ${x.data.where}` : ""].filter(Boolean).join("\n") || undefined;
               })()}>
                 {/* tabela: verde = carregada (montada em segundo plano), cinza = ainda não carregada */}
-                {(x.data || x.entity) && (
-                  <span className={"tab-dot" + (alive.includes(x.id) || x.id === active ? " on" : "")}
-                    title={alive.includes(x.id) || x.id === active ? t.tabLoaded : t.tabNotLoaded} />
-                )}
+                {(x.data || x.entity) && (() => {
+                  // carregada = montada e com a conexão aberta (desconectou: dados descarregados)
+                  const on = (alive.includes(x.id) || x.id === active) && !!x.connId && connected.has(x.connId);
+                  return <span className={"tab-dot" + (on ? " on" : "")} title={on ? t.tabLoaded : t.tabNotLoaded} />;
+                })()}
                 {(() => { const o = tabObj(x); return o?.schema ? <span className="tab-schema">{o.schema}.</span> : null; })()}{x.title}
               </span>
               {isDirty(x) && <span className="tab-dirty" title={t.tabUnsaved}>*</span>}

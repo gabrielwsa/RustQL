@@ -262,21 +262,6 @@ fn unreachable(e: Error, target: &str) -> Error {
     }
 }
 
-/// Reabre a sessão com a senha guardada (sem perguntar nada), no lugar da que caiu.
-async fn reconnect(state: &AppState, id: Uuid) -> Result<()> {
-    let cfg = state.store.lock().await.get(id)?.clone();
-    let ssh = tunnel::SshInput { password: None, trust: None };
-    let (mut s, tun) = tokio::time::timeout(std::time::Duration::from_secs(20), state.open_session(&cfg, None, &ssh))
-        .await
-        .map_err(|_| Error::Database("sem resposta em 20 s".into()))??;
-    let version = s.server_version().await.unwrap_or_default();
-    let open = Open { cancel: s.cancel_handle(), session: Arc::new(Mutex::new(s)), version, _tunnel: tun };
-    if let Some(old) = state.sessions.lock().await.insert(id, open) {
-        old.session.lock().await.close().await.ok();
-    }
-    Ok(())
-}
-
 #[tauri::command]
 async fn disconnect(state: tauri::State<'_, AppState>, id: Uuid) -> Result<()> {
     let Some(open) = state.sessions.lock().await.remove(&id) else { return Ok(()) };
@@ -326,6 +311,7 @@ async fn ddl(state: tauri::State<'_, AppState>, id: Uuid, path: ObjectPath) -> R
 
 #[tauri::command]
 async fn execute(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     history: tauri::State<'_, history::History>,
     id: Uuid,
@@ -346,23 +332,20 @@ async fn execute(
     let mut s = s.lock().await;
     let t0 = Instant::now();
     let mut res = s.execute(&sql, fetch_size).await;
-    // a conexão caiu (VPN, servidor, inatividade): reconecta em silêncio; consulta de
-    // leitura roda de novo, escrita não (pode ter sido gravada antes de cair)
+    // a conexão caiu (VPN, servidor, tempo limite do banco): fecha a sessão e avisa a
+    // tela, que descarrega os dados; só volta quando o usuário clicar em Conectar
     if res.as_ref().err().is_some_and(|e| e.is_connection_lost()) {
         drop(s);
-        match reconnect(&state, id).await {
-            Ok(()) => {
-                applog::line("execute: conexão caiu e foi refeita");
-                let s2 = state.session(id).await?;
-                let mut s2 = s2.lock().await;
-                res = if dbviwear_core::sql::is_query(&sql, state.store.lock().await.get(id).ok().map(|c| c.driver)) {
-                    s2.execute(&sql, fetch_size).await
-                } else {
-                    Err(Error::Database("a conexão tinha caído e foi refeita; a instrução pode não ter sido executada: confira e execute de novo".into()))
-                };
-            }
-            Err(e) => res = Err(Error::Database(format!("a conexão caiu e não deu para reconectar: {e}"))),
+        if let Some(open) = state.sessions.lock().await.remove(&id) {
+            open.session.lock().await.close().await.ok();
         }
+        applog::line("execute: conexão caiu; sessão fechada (reconecta só pelo botão Conectar)");
+        {
+            use tauri::Emitter;
+            let _ = app.emit("conn-lost", id.to_string());
+        }
+        let msg = res.as_ref().err().map(|e| e.to_string()).unwrap_or_default();
+        res = Err(Error::Database(format!("a conexão caiu: {msg}")));
     }
     let ms = t0.elapsed().as_millis() as u64;
     // histórico de consultas (editor)

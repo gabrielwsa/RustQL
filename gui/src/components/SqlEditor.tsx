@@ -535,7 +535,12 @@ export default function SqlEditor(p: Props) {
               <button className="icon close" title={t.edCloseLog} onClick={closeLog}>{"\uf00d"}</button>
             </span>
           )}
-          <button className={panel === "history" ? "on" : ""} onClick={() => set(() => ({ panel: "history" }))}>{t.edHistory}</button>
+          {panel === "history" ? (
+            <span className="res-tab on" onAuxClick={(e) => e.button === 1 && toggleHistory()}>
+              <button className="on">{t.edHistory}</button>
+              <button className="icon close" title={t.close} onClick={toggleHistory}>{"\uf00d"}</button>
+            </span>
+          ) : <button onClick={() => set(() => ({ panel: "history" }))}>{t.edHistory}</button>}
         </div>
         {active?.plan ? (
           <PlanView key={active.id} plan={active.plan} />

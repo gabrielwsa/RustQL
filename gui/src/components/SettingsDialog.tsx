@@ -258,6 +258,12 @@ export default function SettingsDialog({ onClose, conns = [], onConnsChanged }: 
               {t.setRestore}
             </label>
           </F>
+          <F>
+            <label className="check" title={t.setInfiniteHint}>
+              <input type="checkbox" checked={s.infiniteScroll} onChange={(e) => set({ infiniteScroll: e.target.checked })} />
+              {t.setInfinite}
+            </label>
+          </F>
               </div>
             )}
             {tab === "format" && (

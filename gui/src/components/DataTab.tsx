@@ -85,6 +85,8 @@ export default function DataTab({ conn, path, isConnected, where, orderBy, onFil
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [conn.id, name, isConnected]);
 
+  // desconectou (pelo usuário ou porque caiu): descarrega os dados da tela
+  useEffect(() => { if (!isConnected) { setR(null); setSql(""); setErr(null); setClosed(true); } }, [isConnected]);
   // abre já carregado
   useEffect(() => { run(where, orderBy); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [conn.id, name, isConnected]);
 
@@ -156,7 +158,8 @@ export default function DataTab({ conn, path, isConnected, where, orderBy, onFil
         {/* largura fixa: o nome do perfil (Produção, Teste...) não muda o tamanho dos campos */}
         <span className="df-prof"><ProfileBadge conn={conn} /></span>
       </div>
-      {err && <div className="df-err">{err}</div>}
+      {/* com grid: o erro vai só para a faixa de baixo dele */}
+      {err && !r && <div className="df-err">{err}</div>}
       {closed && !isConnected && (
         <div className="df-closed">
           <span>{"\uf127"} {t.dataConnClosed.replace("{0}", conn.name)}</span>
@@ -179,6 +182,8 @@ export default function DataTab({ conn, path, isConnected, where, orderBy, onFil
             serverSort={parseOrder(orderBy)}
             serverFiltered={!!(where.trim() || orderBy.trim())}
             onRefresh={() => run(where, orderBy)}
+            extError={err}
+            onClearExtError={() => setErr(null)}
           />
         ) : null}
       </div>

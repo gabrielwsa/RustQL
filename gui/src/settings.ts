@@ -20,6 +20,7 @@ export interface Settings {
   tintPct: number;      // % da cor do perfil misturada no fundo (5–60)
   keys: Record<string, string>; // atalhos alterados (keymap.ts); "" = sem atalho
   restoreSession: boolean; // reabrir abas, textos e conexões de onde parou
+  infiniteScroll: boolean; // grid busca a próxima página ao chegar no fim
   typeColors: boolean; // dados do grid coloridos pelo tipo (número, booleano, data...)
 }
 
@@ -39,6 +40,7 @@ export const DEFAULTS: Settings = {
   tintPct: 20,
   keys: {},
   restoreSession: true,
+  infiniteScroll: true,
   typeColors: true,
 };
 

@@ -57,6 +57,9 @@ interface Props {
   onRefresh?(): void;
   /** editor SQL: mostra a instrução resumida no começo da barra */
   showSql?: boolean;
+  /** erro de quem é dono do grid (aba de dados: filtro, +linhas): na faixa de baixo */
+  extError?: string | null;
+  onClearExtError?(): void;
 }
 
 /** duração legível: 23 ms, 1,4 s, 50,9 s, 2 min 5 s */
@@ -354,6 +357,20 @@ export default function ResultGrid(props: Props) {
   useEffect(() => { setRects([]); setAnchor(null); setActive(null); setMenu(null); setEditing(null); }, [view]);
 
   // erro: faixa acima do rodapé; aviso comum: toast que some sozinho
+  // rolagem infinita (Configurações > Comportamento): perto do fim busca mais uma página
+  const lastAuto = useRef(0);
+  const nearEnd = (el: HTMLElement) => {
+    if (!settings().infiniteScroll || !base.has_more || busy || pending > 0 || props.extError) return;
+    if (el.scrollTop + el.clientHeight < el.scrollHeight - ROW_H * 10) return;
+    if (base.rows.length === lastAuto.current) return; // um pedido por página
+    lastAuto.current = base.rows.length;
+    onFetchMore();
+  };
+  // a página não enche a tela (sem barra de rolagem): busca a próxima também
+  useEffect(() => {
+    const el = wrap.current;
+    if (el && el.scrollHeight <= el.clientHeight + 2) nearEnd(el);
+  });
   const flash = (text: string, err = false) => { if (err) { setNote({ text: friendlyError(text), err }); setErrOpen(false); } else toast(text); };
   const [errOpen, setErrOpen] = useState(false);
 
@@ -1475,7 +1492,7 @@ export default function ResultGrid(props: Props) {
             onMove={(d) => pick({ r: Math.min(nRows - 1, Math.max(0, recordPos + d)), c: active?.c ?? 0 }, PLAIN)}
             onCol={(c) => pick({ r: recordPos, c }, PLAIN)} />
         ) : (
-          <div className="grid-wrap" ref={wrap} tabIndex={0} onScroll={(e) => setTop(e.currentTarget.scrollTop)}>
+          <div className="grid-wrap" ref={wrap} tabIndex={0} onScroll={(e) => { setTop(e.currentTarget.scrollTop); nearEnd(e.currentTarget); }}>
             <table className="grid" style={{ ["--rn-w" as string]: `${Math.max(3, String(r.rows.length + added.length).length) + 2.2}ch` }}>
               <thead onMouseDown={onHeadDown} onContextMenu={onHeadContext}>
                 <tr>
@@ -1535,15 +1552,15 @@ export default function ResultGrid(props: Props) {
         )}
       </div>
       {/* erro: faixa própria acima do rodapé (o rodapé não muda de altura) */}
-      {(note?.err || count?.err) && (() => {
-        const msg = (note?.err ? note.text : count!.text);
+      {(props.extError || note?.err || count?.err) && (() => {
+        const msg = props.extError ? props.extError : note?.err ? note.text : count!.text;
         return (
           <div className={"grid-err" + (errOpen ? " open" : "")}>
             <span className="ge-ic">{"\uf071"}</span>
             <span className="ge-msg" title={errOpen ? undefined : msg}>{msg}</span>
             <button className="icon" title={errOpen ? t.geErrLess : t.geErrMore} onClick={() => setErrOpen((v) => !v)}>{errOpen ? "\uf077" : "\uf078"}</button>
             <button className="icon" title={t.geErrCopy} onClick={() => navigator.clipboard.writeText(msg).catch(() => {})}>{"\uf0c5"}</button>
-            <button className="icon" title={t.close} onClick={() => { if (note?.err) setNote(null); else setCount(null); setErrOpen(false); }}>{"\uf00d"}</button>
+            <button className="icon" title={t.close} onClick={() => { if (props.extError) props.onClearExtError?.(); else if (note?.err) setNote(null); else setCount(null); setErrOpen(false); }}>{"\uf00d"}</button>
           </div>
         );
       })()}
