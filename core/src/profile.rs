@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::model::{ConnectionConfig, ConnectionType};
+use crate::model::{ConnectionConfig, ConnectionType, DriverKind};
 use crate::{sql, Error, Result};
 
 /// O que fazer com instruções que alteram dados ou estrutura.
@@ -58,17 +58,18 @@ impl Default for Legacy {
     }
 }
 
-/// Consulta ou comando informativo (SHOW, DESCRIBE).
-pub fn read_only_stmt(s: &str) -> bool {
-    let first = s.trim_start().split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("").to_ascii_lowercase();
-    sql::is_query(s) || matches!(first.as_str(), "show" | "describe" | "desc")
+/// Consulta ou comando informativo (SHOW, DESCRIBE), no dialeto da conexão: nenhuma
+/// palavra de escrita/DDL/EXEC em lugar nenhum fora de strings e comentários
+/// (T-SQL não exige `;`: `select 1 delete from t`).
+pub fn read_only_stmt(s: &str, driver: Option<DriverKind>) -> bool {
+    sql::is_read_only(s, driver, &["show", "describe", "desc"])
 }
 
 pub const BLOCKED: &str = "perfil da conexão bloqueado para alterações (somente leitura)";
 
 /// Regra do backend: perfil bloqueado só aceita instruções de leitura.
-pub fn guard(policy: EditPolicy, sql_text: &str) -> Result<()> {
-    if policy == EditPolicy::Block && !sql::split(sql_text).iter().all(|st| read_only_stmt(&st.text)) {
+pub fn guard(policy: EditPolicy, sql_text: &str, driver: Option<DriverKind>) -> Result<()> {
+    if policy == EditPolicy::Block && !read_only_stmt(sql_text, driver) {
         return Err(Error::Database(BLOCKED.into()));
     }
     Ok(())
@@ -180,7 +181,6 @@ impl ProfileStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::DriverKind;
 
     fn conn(name: &str, ty: Option<ConnectionType>) -> ConnectionConfig {
         let mut c = ConnectionConfig::new(name, DriverKind::Postgres);
@@ -229,11 +229,32 @@ mod tests {
 
     #[test]
     fn guard_blocks_writes_only() {
-        assert!(guard(EditPolicy::Block, "select 1; show tables").is_ok());
-        assert!(guard(EditPolicy::Block, "select 1; delete from t").is_err());
-        assert!(guard(EditPolicy::Block, "UPDATE x").is_err());
-        assert!(guard(EditPolicy::Confirm, "drop table t").is_ok());
-        assert!(guard(EditPolicy::Allow, "drop table t").is_ok());
+        let pg = Some(DriverKind::Postgres);
+        assert!(guard(EditPolicy::Block, "select 1; show tables", Some(DriverKind::MySql)).is_ok());
+        assert!(guard(EditPolicy::Block, "select 1; delete from t", pg).is_err());
+        assert!(guard(EditPolicy::Block, "UPDATE x", pg).is_err());
+        assert!(guard(EditPolicy::Block, "-- só comentário", pg).is_ok());
+        assert!(guard(EditPolicy::Confirm, "drop table t", pg).is_ok());
+        assert!(guard(EditPolicy::Allow, "drop table t", pg).is_ok());
+    }
+
+    #[test]
+    fn guard_not_bypassed_by_dialect_tricks() {
+        let blocked = |s: &str, d: DriverKind| guard(EditPolicy::Block, s, Some(d)).is_err();
+        assert!(blocked("select 1 delete from t", DriverKind::MsSql));
+        assert!(blocked("SELECT 1 EXEC('DROP TABLE t')", DriverKind::MsSql));
+        assert!(blocked("select 'C:\\'; delete from g", DriverKind::Sqlite));
+        assert!(blocked("select 1 as `a\\`; delete from g", DriverKind::MySql));
+        assert!(blocked("select 1 as `a\\`; delete from g", DriverKind::MariaDb));
+        assert!(blocked("SELECT * FROM t WHERE 1=1; drop table x", DriverKind::MySql));
+        assert!(blocked("set session transaction read write", DriverKind::MySql));
+        assert!(blocked("select 1\nGO\ndrop table t", DriverKind::MsSql));
+        assert!(blocked("select 1; pragma writable_schema = 1", DriverKind::Sqlite));
+        // leituras normais seguem liberadas
+        assert!(!blocked("select 'C:\\' as p, [x] from t", DriverKind::MsSql));
+        assert!(!blocked("describe t; desc t; show databases", DriverKind::MySql));
+        assert!(!blocked("with c as (select 1) select * from c", DriverKind::Postgres));
+        assert!(!blocked("select replace(nome, 'a', 'b') from t", DriverKind::MySql));
     }
 
     #[test]
@@ -249,7 +270,7 @@ mod tests {
         s.upsert(p.clone()).unwrap();
         assert!(s.upsert(Profile { name: " ".into(), ..p.clone() }).is_err());
         let s2 = ProfileStore::open(&path).unwrap();
-        assert_eq!(s2.list(), &[p.clone()]);
+        assert_eq!(s2.list(), std::slice::from_ref(&p));
 
         let mut c = conn("c", None);
         assert_eq!(s2.policy_of(&c), EditPolicy::Allow);

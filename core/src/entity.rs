@@ -19,9 +19,19 @@ pub struct EntityColumn {
     /// timestamp): não entra no INSERT nem no UPDATE do grid
     #[serde(default)]
     pub generated: bool,
-    /// MySQL: coluna `extra` (auto_increment, on update ...), para o ALTER manter
+    /// MySQL: coluna `extra` (auto_increment, on update ..., VIRTUAL GENERATED,
+    /// INVISIBLE), para o ALTER manter
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra: Option<String>,
+    /// MySQL: charset e collation da coluna (`latin1`/`latin1_bin`), para o ALTER
+    /// não trocar pelo padrão da tabela
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collation: Option<String>,
+    /// expressão de coluna gerada (MySQL `generation_expression`), para o ALTER manter
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_expr: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

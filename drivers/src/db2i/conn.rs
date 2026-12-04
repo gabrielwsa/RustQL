@@ -428,7 +428,7 @@ impl Conn {
             rows.truncate(f);
         }
         let columns = fields.iter().map(|f| Column { name: f.name.clone(), type_name: f.type_name() }).collect();
-        Ok(QueryResult { columns, rows, affected: None, has_more, elapsed_ms: 0 })
+        Ok(QueryResult { columns, rows, affected: None, has_more, elapsed_ms: 0, notices: Vec::new() })
     }
 
     async fn close_cursor(&mut self) -> Result<()> {

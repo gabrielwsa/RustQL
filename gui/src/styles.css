@@ -662,3 +662,13 @@ body.erd-dragging, body.erd-dragging * { cursor: grabbing !important; user-selec
 
 /* nó revelado pelo duplo clique na aba */
 .navigator .node.reveal { background: color-mix(in srgb, var(--accent) 35%, transparent) !important; box-shadow: inset 3px 0 var(--accent); transition: background .6s; }
+
+/* abas montadas em segundo plano: só a ativa aparece */
+.main > .tab-pane { display: none; flex: 1; min-height: 0; flex-direction: column; }
+.main > .tab-pane.on { display: flex; }
+.script-row:has(.scr-rename-err) { flex-wrap: wrap; height: auto; }
+.scr-rename-err { flex-basis: 100%; color: var(--err); font-size: calc(var(--ui-font, 14px) - 2px); padding-left: 22px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.scr-rename:has(+ .scr-rename-err), .script-row .scr-rename[aria-invalid] { border-color: var(--err); }
+
+.data-filter .df-prof { flex: none; width: 12ch; display: flex; justify-content: flex-end; min-width: 0; }
+.data-filter .df-prof .badge { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

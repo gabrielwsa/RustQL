@@ -12,7 +12,8 @@ sqlite = ["dep:rusqlite"]
 # Db2 for IBM i: protocolo dos host servers (o mesmo do jt400), Rust puro
 db2i = ["dep:des", "dep:sha1", "dep:sha2", "dep:hmac", "dep:pbkdf2", "dep:rand", "tokio/net", "tokio/io-util", "tokio/time"]
 # SQL Server: TDS puro em Rust, TLS por rustls (sem OpenSSL do sistema)
-mssql = ["dep:tiberius", "dep:tokio-util", "tokio/net", "tokio/time"]
+# tracing: o tiberius só expõe PRINT/RAISERROR e as linhas afetadas (DONE) nos eventos dele
+mssql = ["dep:tiberius", "dep:tokio-util", "dep:tracing", "tokio/net", "tokio/time"]
 
 [dependencies]
 dbviwear-core = { path = "../core" }
@@ -33,6 +34,7 @@ pbkdf2 = { version = "0.13", optional = true }
 rand = { version = "0.10", optional = true }
 tiberius = { version = "0.13", optional = true, default-features = false, features = ["tds73", "chrono", "rustls"] }
 tokio-util = { version = "0.7", optional = true, features = ["compat"] }
+tracing = { version = "0.1", optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }

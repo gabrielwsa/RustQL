@@ -2,7 +2,7 @@ import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { useEffect, useMemo, useState } from "react";
 import { api, ConnectionConfig } from "../api";
 import { Entity, EntityColumn } from "../entity/api";
-import { t } from "../i18n";
+import { t, pl } from "../i18n";
 import { ColumnDef, DdlOp, joinScript, objectsApi, TypeInfo } from "../objects/api";
 import { TypeField } from "../objects/ObjectDialog";
 import { policyOf } from "../profiles";
@@ -23,6 +23,9 @@ interface Row {
   /** tipo cru do catálogo e `extra` do MySQL (para o ALTER manter) */
   rawType?: string;
   extra?: string | null;
+  charset?: string | null;
+  collation?: string | null;
+  genExpr?: string | null;
   pk: boolean;
 }
 
@@ -51,7 +54,8 @@ function sqlDefault(driver: string, v: string | null, extra: string | null | und
   if (v == null) return null;
   if (driver !== "mysql" && driver !== "mariadb") return v;
   if (/^(NULL|-?\d+(\.\d+)?|'.*'|b'[01]*'|0x[0-9a-f]+)$/i.test(v) || /DEFAULT_GENERATED/i.test(extra ?? "") || /^current_timestamp/i.test(v)) return v;
-  return `'${v.replace(/'/g, "''")}'`;
+  // MySQL lê \ como escape dentro de '...': dobra para o valor ficar igual
+  return `'${v.replace(/\\/g, "\\\\").replace(/'/g, "''")}'`;
 }
 
 function fromEntity(c: EntityColumn, driver: string): Row {
@@ -62,7 +66,8 @@ function fromEntity(c: EntityColumn, driver: string): Row {
     name: c.name, data_type: p.data_type, params: p.params, suffix: p.suffix,
     nullable: c.nullable, default: sqlDefault(driver, c.default, c.extra), pk: false, comment,
   };
-  return { key: c.name, orig: def, cur: { ...def }, drop: false, rawType: c.data_type, extra: c.extra ?? null, pk: c.pk };
+  return { key: c.name, orig: def, cur: { ...def }, drop: false, rawType: c.data_type, extra: c.extra ?? null, pk: c.pk,
+    charset: c.charset ?? null, collation: c.collation ?? null, genExpr: c.generation_expr ?? null };
 }
 
 const same = (a: ColumnDef, b: ColumnDef) =>
@@ -102,7 +107,8 @@ export default function ColumnsEditor({ conn, ent, onApplied }: Props) {
     const out: DdlOp[] = [];
     for (const r of rows) if (r.orig && r.drop) out.push({ op: "drop_column", schema, table, column: r.orig.name, cascade: false });
     for (const r of rows) if (r.orig && !r.drop && !same(r.cur, r.orig)) {
-      out.push({ op: "alter_column", schema, table, from: r.orig, to: r.cur, from_type: r.rawType ?? null, extra: r.extra ?? null });
+      out.push({ op: "alter_column", schema, table, from: r.orig, to: r.cur, from_type: r.rawType ?? null, extra: r.extra ?? null,
+        from_charset: r.charset ?? null, from_collation: r.collation ?? null, generation_expr: r.genExpr ?? null });
     }
     for (const r of rows) if (!r.orig && !r.drop && r.cur.name.trim()) out.push({ op: "add_column", schema, table, column: r.cur });
     return out;
@@ -207,7 +213,7 @@ export default function ColumnsEditor({ conn, ent, onApplied }: Props) {
         <button type="button" onClick={addRow} disabled={!types.length}>{"\uf067"} {t.objAddCol}</button>
         {isDb2 && <span className="muted small">{t.ceDb2Note}</span>}
         <span className="grow" />
-        {dirty && <span className="ce-count">{t.ceChanges.replace("{0}", String(ops.length))}</span>}
+        {dirty && <span className="ce-count">{pl(ops.length, t.ceChanges, t.ceChanges1).replace("{0}", String(ops.length))}</span>}
         <button type="button" disabled={!dirty || busy} onClick={discard}>{t.ceDiscard}</button>
         <button type="button" className="primary" disabled={!stmts.length || !!genErr || busy || conn.read_only} onClick={apply} title="Ctrl+S">
           {busy ? <><Spinner size={11} /> {t.objExecuting}</> : <>{"\uf00c"} {t.ceApply}</>}

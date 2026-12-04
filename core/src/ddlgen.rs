@@ -176,9 +176,19 @@ pub enum DdlOp {
         /// tipo exatamente como veio do catálogo (MySQL reescreve a definição inteira)
         #[serde(default)]
         from_type: Option<String>,
-        /// MySQL: coluna `extra` (auto_increment, on update ...), mantida no MODIFY
+        /// MySQL: coluna `extra` (auto_increment, on update ..., VIRTUAL/STORED
+        /// GENERATED, INVISIBLE), mantida no CHANGE
         #[serde(default)]
         extra: Option<String>,
+        /// MySQL: charset/collation da coluna como estão (`EntityColumn.charset` /
+        /// `collation`); sem eles o CHANGE troca pelo padrão da tabela
+        #[serde(default)]
+        from_charset: Option<String>,
+        #[serde(default)]
+        from_collation: Option<String>,
+        /// MySQL: expressão da coluna gerada (`EntityColumn.generation_expr`)
+        #[serde(default)]
+        generation_expr: Option<String>,
     },
     RenameTable { schema: Option<String>, table: String, new_name: String },
     /// Propriedade da tabela editada nos detalhes: `comment`, `long_comment` (IBM i),
@@ -211,6 +221,16 @@ pub enum DdlOp {
     Truncate { schema: Option<String>, table: String },
 }
 
+/// O que o CHANGE COLUMN do MySQL precisa manter da coluna como está no catálogo.
+#[derive(Debug, Default, Clone, Copy)]
+struct MyKeep<'a> {
+    from_type: Option<&'a str>,
+    extra: Option<&'a str>,
+    charset: Option<&'a str>,
+    collation: Option<&'a str>,
+    generation_expr: Option<&'a str>,
+}
+
 /// Gerador para uma conexão (dialeto + nomenclatura do IBM i).
 #[derive(Debug, Clone, Copy)]
 pub struct Ddl {
@@ -224,7 +244,7 @@ fn bad(msg: impl Into<String>) -> Error {
 }
 
 // palavras que sempre vão entre aspas (reservadas em algum dos bancos)
-const RESERVED: &[&str] = &[
+const RESERVED_ANY: &[&str] = &[
     "ADD", "ALL", "ALTER", "AND", "ANY", "AS", "ASC", "BETWEEN", "BY", "CASE", "CHECK", "COLUMN", "CONSTRAINT",
     "CREATE", "CROSS", "CURRENT", "DATE", "DEFAULT", "DELETE", "DESC", "DISTINCT", "DROP", "ELSE", "END", "EXISTS",
     "FALSE", "FOR", "FOREIGN", "FROM", "FULL", "GRANT", "GROUP", "HAVING", "IN", "INDEX", "INNER", "INSERT", "INTO",
@@ -233,8 +253,150 @@ const RESERVED: &[&str] = &[
     "UNION", "UNIQUE", "UPDATE", "USER", "USING", "VALUES", "VIEW", "WHEN", "WHERE", "WITH",
 ];
 
-fn reserved(s: &str) -> bool {
-    RESERVED.iter().any(|r| r.eq_ignore_ascii_case(s))
+// PostgreSQL (apêndice "SQL Key Words"): "reserved" e "reserved (can be function
+// or type)". As "non-reserved (cannot be function or type)" (between, row, time...)
+// valem como nome de coluna/tabela.
+const RESERVED_PG: &[&str] = &[
+    "ALL", "ANALYSE", "ANALYZE", "AND", "ANY", "ARRAY", "AS", "ASC", "ASYMMETRIC", "AUTHORIZATION", "BINARY", "BOTH",
+    "CASE", "CAST", "CHECK", "COLLATE", "COLLATION", "COLUMN", "CONCURRENTLY", "CONSTRAINT", "CREATE", "CROSS",
+    "CURRENT_CATALOG", "CURRENT_DATE", "CURRENT_ROLE", "CURRENT_SCHEMA", "CURRENT_TIME", "CURRENT_TIMESTAMP",
+    "CURRENT_USER", "DEFAULT", "DEFERRABLE", "DESC", "DISTINCT", "DO", "ELSE", "END", "EXCEPT", "FALSE", "FETCH", "FOR",
+    "FOREIGN", "FREEZE", "FROM", "FULL", "GRANT", "GROUP", "HAVING", "ILIKE", "IN", "INITIALLY", "INNER", "INTERSECT",
+    "INTO", "IS", "ISNULL", "JOIN", "LATERAL", "LEADING", "LEFT", "LIKE", "LIMIT", "LOCALTIME", "LOCALTIMESTAMP",
+    "NATURAL", "NOT", "NOTNULL", "NULL", "OFFSET", "ON", "ONLY", "OR", "ORDER", "OUTER", "OVERLAPS", "PLACING",
+    "PRIMARY", "REFERENCES", "RETURNING", "RIGHT", "SELECT", "SESSION_USER", "SIMILAR", "SOME", "SYMMETRIC",
+    "SYSTEM_USER", "TABLE", "TABLESAMPLE", "THEN", "TO", "TRAILING", "TRUE", "UNION", "UNIQUE", "USER", "USING",
+    "VARIADIC", "VERBOSE", "WHEN", "WHERE", "WINDOW", "WITH",
+];
+
+// SQLite: lista oficial de palavras-chave (aspas não mudam o nome: é sem distinção de maiúsculas)
+const RESERVED_SQLITE: &[&str] = &[
+    "ABORT", "ACTION", "ADD", "AFTER", "ALL", "ALTER", "ALWAYS", "ANALYZE", "AND", "AS", "ASC", "ATTACH",
+    "AUTOINCREMENT", "BEFORE", "BEGIN", "BETWEEN", "BY", "CASCADE", "CASE", "CAST", "CHECK", "COLLATE", "COLUMN",
+    "COMMIT", "CONFLICT", "CONSTRAINT", "CREATE", "CROSS", "CURRENT", "CURRENT_DATE", "CURRENT_TIME",
+    "CURRENT_TIMESTAMP", "DATABASE", "DEFAULT", "DEFERRABLE", "DEFERRED", "DELETE", "DESC", "DETACH", "DISTINCT", "DO",
+    "DROP", "EACH", "ELSE", "END", "ESCAPE", "EXCEPT", "EXCLUDE", "EXCLUSIVE", "EXISTS", "EXPLAIN", "FAIL", "FILTER",
+    "FIRST", "FOLLOWING", "FOR", "FOREIGN", "FROM", "FULL", "GENERATED", "GLOB", "GROUP", "GROUPS", "HAVING", "IF",
+    "IGNORE", "IMMEDIATE", "IN", "INDEX", "INDEXED", "INITIALLY", "INNER", "INSERT", "INSTEAD", "INTERSECT", "INTO",
+    "IS", "ISNULL", "JOIN", "KEY", "LAST", "LEFT", "LIKE", "LIMIT", "MATCH", "MATERIALIZED", "NATURAL", "NO", "NOT",
+    "NOTHING", "NOTNULL", "NULL", "NULLS", "OF", "OFFSET", "ON", "OR", "ORDER", "OTHERS", "OUTER", "OVER", "PARTITION",
+    "PLAN", "PRAGMA", "PRECEDING", "PRIMARY", "QUERY", "RAISE", "RANGE", "RECURSIVE", "REFERENCES", "REGEXP",
+    "REINDEX", "RELEASE", "RENAME", "REPLACE", "RESTRICT", "RETURNING", "RIGHT", "ROLLBACK", "ROW", "ROWS",
+    "SAVEPOINT", "SELECT", "SET", "TABLE", "TEMP", "TEMPORARY", "THEN", "TIES", "TO", "TRANSACTION", "TRIGGER",
+    "UNBOUNDED", "UNION", "UNIQUE", "UPDATE", "USING", "VACUUM", "VALUES", "VIEW", "VIRTUAL", "WHEN", "WHERE", "WINDOW",
+    "WITH", "WITHOUT",
+];
+
+// Db2 for i: palavras reservadas do SQL Reference (aspas num nome maiúsculo não mudam o nome)
+const RESERVED_DB2I: &[&str] = &[
+    "ACTIVATE", "ADD", "AFTER", "ALIAS", "ALL", "ALLOCATE", "ALLOW", "ALTER", "AND", "ANY", "APPEND", "AS",
+    "ASENSITIVE", "AT", "ATTRIBUTES", "AUTHORIZATION", "BEFORE", "BEGIN", "BETWEEN", "BINARY", "BIND", "BY", "CACHE",
+    "CALL", "CALLED", "CARDINALITY", "CASE", "CAST", "CCSID", "CHAR", "CHARACTER", "CHECK", "CLOSE", "COLLECTION",
+    "COLUMN", "COMMENT", "COMMIT", "CONCAT", "CONDITION", "CONNECT", "CONNECTION", "CONSTRAINT", "CONTAINS", "CONTENT",
+    "CONTINUE", "COUNT", "COUNT_BIG", "CREATE", "CROSS", "CURRENT", "CURRENT_DATE", "CURRENT_PATH", "CURRENT_SCHEMA",
+    "CURRENT_SERVER", "CURRENT_TIME", "CURRENT_TIMESTAMP", "CURRENT_TIMEZONE", "CURRENT_USER", "CURSOR", "CYCLE",
+    "DATA", "DATABASE", "DATAPARTITIONNAME", "DATAPARTITIONNUM", "DATE", "DAY", "DAYS", "DBINFO", "DBPARTITIONNAME",
+    "DBPARTITIONNUM", "DEALLOCATE", "DECLARE", "DEFAULT", "DEFAULTS", "DEFINITION", "DELETE", "DENSERANK",
+    "DENSE_RANK", "DESCRIBE", "DESCRIPTOR", "DETERMINISTIC", "DIAGNOSTICS", "DISABLE", "DISALLOW", "DISCONNECT",
+    "DISTINCT", "DO", "DOUBLE", "DROP", "DYNAMIC", "EACH", "ELSE", "ELSEIF", "ENABLE", "ENCRYPTION", "END", "ENDING",
+    "ESCAPE", "EVERY", "EXCEPT", "EXCEPTION", "EXCLUDING", "EXCLUSIVE", "EXECUTE", "EXISTS", "EXIT", "EXTEND",
+    "EXTERNAL", "EXTRACT", "FENCED", "FETCH", "FIELDPROC", "FILE", "FINAL", "FOR", "FOREIGN", "FREE", "FROM", "FULL",
+    "FUNCTION", "GENERAL", "GENERATED", "GET", "GLOBAL", "GO", "GOTO", "GRANT", "GRAPHIC", "GROUP", "HANDLER", "HASH",
+    "HASHED_VALUE", "HAVING", "HINT", "HOLD", "HOUR", "HOURS", "IDENTITY", "IF", "IGNORE", "IMMEDIATE", "IN",
+    "INCLUDING", "INCLUSIVE", "INCREMENT", "INDEX", "INDICATOR", "INF", "INFINITY", "INHERIT", "INNER", "INOUT",
+    "INSENSITIVE", "INSERT", "INTEGRITY", "INTERSECT", "INTO", "IS", "ISOLATION", "ITERATE", "JAVA", "JOIN", "KEEP",
+    "KEY", "LABEL", "LANGUAGE", "LATERAL", "LC_CTYPE", "LEAVE", "LEFT", "LIKE", "LIMIT", "LINKTYPE", "LOCAL",
+    "LOCALDATE", "LOCALE", "LOCALTIME", "LOCALTIMESTAMP", "LOCATOR", "LOCATORS", "LOCK", "LOCKMAX", "LOCKSIZE", "LONG",
+    "LOOP", "MAINTAINED", "MATERIALIZED", "MAXVALUE", "MICROSECOND", "MICROSECONDS", "MINUTE", "MINUTES", "MINVALUE",
+    "MODE", "MODIFIES", "MONTH", "MONTHS", "NAN", "NEW", "NEW_TABLE", "NEXTVAL", "NO", "NOCACHE", "NOCYCLE",
+    "NODENAME", "NODENUMBER", "NOMAXVALUE", "NOMINVALUE", "NONE", "NOORDER", "NORMALIZED", "NOT", "NULL", "NULLS",
+    "NUMPARTS", "OBID", "OF", "OFFSET", "OLD", "OLD_TABLE", "ON", "OPEN", "OPTIMIZATION", "OPTIMIZE", "OPTION", "OR",
+    "ORDER", "OUT", "OUTER", "OVER", "OVERRIDING", "PACKAGE", "PADDED", "PAGESIZE", "PARAMETER", "PART", "PARTITION",
+    "PARTITIONED", "PARTITIONING", "PARTITIONS", "PASSWORD", "PATH", "PCTFREE", "PIECESIZE", "PLAN", "POSITION",
+    "PRECISION", "PREPARE", "PREVVAL", "PRIMARY", "PRIQTY", "PRIVILEGES", "PROCEDURE", "PROGRAM", "PSID", "PUBLIC",
+    "QUERY", "QUERYNO", "RANGE", "RANK", "RCDFMT", "READ", "READS", "RECOVERY", "REFERENCES", "REFERENCING", "REFRESH",
+    "RELEASE", "RENAME", "REPEAT", "RESET", "RESIGNAL", "RESTART", "RESTRICT", "RESULT", "RESULT_SET_LOCATOR",
+    "RETURN", "RETURNS", "REVOKE", "RID", "RIGHT", "ROLE", "ROLLBACK", "ROUTINE", "ROW", "ROWNUMBER", "ROWS", "ROWSET",
+    "ROW_NUMBER", "RRN", "RUN", "SAVEPOINT", "SBCS", "SCHEMA", "SCRATCHPAD", "SCROLL", "SEARCH", "SECOND", "SECONDS",
+    "SECQTY", "SECURITY", "SELECT", "SENSITIVE", "SEQUENCE", "SESSION", "SESSION_USER", "SET", "SIGNAL", "SIMPLE",
+    "SKIP", "SNAN", "SOME", "SOURCE", "SPECIFIC", "SQL", "SQLID", "STACKED", "STANDARD", "START", "STARTING",
+    "STATEMENT", "STATIC", "STAY", "STOGROUP", "STORES", "STYLE", "SUBSTRING", "SUMMARY", "SYNONYM", "SYSFUN",
+    "SYSIBM", "SYSPROC", "SYSTEM", "SYSTEM_USER", "TABLE", "TABLESPACE", "THEN", "TO", "TRANSACTION", "TRIGGER",
+    "TRIM", "TRUNCATE", "TYPE", "UNDO", "UNION", "UNIQUE", "UNTIL", "UPDATE", "USAGE", "USER", "USING", "VALIDPROC",
+    "VALUE", "VALUES", "VARIABLE", "VARIANT", "VCAT", "VERSION", "VIEW", "VOLATILE", "VOLUMES", "WHEN", "WHENEVER",
+    "WHERE", "WHILE", "WITH", "WITHOUT", "WLM", "WRITE", "YEAR", "YEARS",
+];
+
+fn reserved(d: Dialect, s: &str) -> bool {
+    let list = match d {
+        Dialect::Postgres => RESERVED_PG,
+        Dialect::Sqlite => RESERVED_SQLITE,
+        Dialect::Db2i => RESERVED_DB2I,
+        Dialect::MySql => &[],
+    };
+    RESERVED_ANY.iter().chain(list).any(|r| r.eq_ignore_ascii_case(s))
+}
+
+/// `information_schema.columns.generation_expression` do MySQL vem com as aspas
+/// escapadas (`concat(`a`,_utf8mb4\'-x\')`): desfaz quando TODAS as aspas estão
+/// escapadas (forma do catálogo); expressão já limpa fica como está.
+fn mysql_catalog_expr(e: &str) -> String {
+    let b = e.as_bytes();
+    let escaped_form = e.contains("\\'") && (0..b.len()).all(|i| b[i] != b'\'' || (i > 0 && b[i - 1] == b'\\'));
+    if !escaped_form {
+        return e.to_string();
+    }
+    let mut out = String::with_capacity(e.len());
+    let mut it = e.chars();
+    while let Some(c) = it.next() {
+        if c == '\\' {
+            match it.next() {
+                Some('\'') => out.push('\''),
+                Some('\\') => out.push('\\'),
+                Some(o) => {
+                    out.push('\\');
+                    out.push(o);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// `;` ou comentário (`--`, `/*`) fora de literais: um valor padrão não pode
+/// terminar a instrução nem esconder o resto dela. `backslash`: no MySQL `\` escapa
+/// dentro de aspas.
+fn unsafe_outside_strings(s: &str, backslash: bool) -> bool {
+    let b = s.as_bytes();
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    while i < b.len() {
+        let c = b[i];
+        match quote {
+            Some(q) => {
+                if backslash && c == b'\\' {
+                    i += 1;
+                } else if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                b'\'' | b'"' | b'`' => quote = Some(c),
+                b';' => return true,
+                b'-' if b.get(i + 1) == Some(&b'-') => return true,
+                b'/' if b.get(i + 1) == Some(&b'*') => return true,
+                // MySQL: # também comenta
+                b'#' if backslash => return true,
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    // aspas sem fechar engoliriam o resto da instrução
+    quote.is_some()
 }
 
 fn ordinary(s: &str, first: impl Fn(char) -> bool, rest: impl Fn(char) -> bool) -> bool {
@@ -278,7 +440,7 @@ impl Ddl {
             Dialect::Sqlite => ordinary(s, std_first, std_rest),
             Dialect::Db2i => ordinary(s, |c| c.is_ascii_uppercase() || "#@$".contains(c), |c| c.is_ascii_uppercase() || c.is_ascii_digit() || "_#@$".contains(c)),
         };
-        if plain && !reserved(s) {
+        if plain && !reserved(self.dialect, s) {
             return s.to_string();
         }
         match self.dialect {
@@ -365,9 +527,7 @@ impl Ddl {
             s.push_str(" NOT NULL");
         }
         if let Some(d) = opt(&c.default) {
-            if d.contains(';') {
-                return Err(bad(format!("coluna {}: valor padrão não pode ter ';'", c.name.trim())));
-            }
+            self.check_default(&c.name, d)?;
             s.push_str(" DEFAULT ");
             s.push_str(d);
         }
@@ -376,6 +536,14 @@ impl Ddl {
             s.push_str(&self.literal(t));
         }
         Ok(s)
+    }
+
+    /// Valor padrão (expressão SQL usada como está): sem `;`/comentário fora de strings.
+    fn check_default(&self, col: &str, d: &str) -> Result<()> {
+        if unsafe_outside_strings(d, self.dialect == Dialect::MySql) {
+            return Err(bad(format!("coluna {}: valor padrão com ';', comentário ou aspas sem fechar fora de uma string", col.trim())));
+        }
+        Ok(())
     }
 
     fn check_text(&self, what: &str, text: &str) -> Result<()> {
@@ -472,7 +640,10 @@ impl Ddl {
                     self.new_name(new_name)?
                 )]
             }
-            DdlOp::AlterColumn { schema, table, from, to, from_type, extra } => self.alter_column(schema, table, from, to, from_type.as_deref(), extra.as_deref())?,
+            DdlOp::AlterColumn { schema, table, from, to, from_type, extra, from_charset, from_collation, generation_expr } => {
+                let my = MyKeep { from_type: opt(from_type), extra: opt(extra), charset: opt(from_charset), collation: opt(from_collation), generation_expr: opt(generation_expr) };
+                self.alter_column(schema, table, from, to, &my)?
+            }
             DdlOp::SetTableProp { schema, table, prop, value } => {
                 let full = self.table_opt(schema, table);
                 let v = opt(value);
@@ -578,7 +749,8 @@ impl Ddl {
     }
 
     /// ALTER de uma coluna: só o que mudou entre `from` e `to`.
-    fn alter_column(&self, schema: &Option<String>, table: &str, from: &ColumnDef, to: &ColumnDef, from_type: Option<&str>, extra: Option<&str>) -> Result<Vec<String>> {
+    fn alter_column(&self, schema: &Option<String>, table: &str, from: &ColumnDef, to: &ColumnDef, my: &MyKeep) -> Result<Vec<String>> {
+        let (from_type, extra) = (my.from_type, my.extra);
         let d = self.dialect;
         let full = self.table_opt(schema, table);
         let norm = |c: &ColumnDef| {
@@ -593,55 +765,84 @@ impl Ddl {
         if !(renamed || typed || nulled || defaulted || commented) {
             return Ok(vec![]);
         }
-        if let Some(dv) = opt(&to.default) {
-            if dv.contains(';') {
-                return Err(bad(format!("coluna {}: valor padrão não pode ter ';'", to.name.trim())));
-            }
+        // só o padrão que mudou é conferido: um padrão antigo não trava outras alterações
+        if let (true, Some(dv)) = (defaulted, opt(&to.default)) {
+            self.check_default(&to.name, dv)?;
         }
-        if commented {
-            if let Some(t) = opt(&to.comment) {
-                if d != Dialect::Sqlite {
+        if commented
+            && let Some(t) = opt(&to.comment)
+                && d != Dialect::Sqlite {
                     self.check_text("coluna", t)?;
                 }
-            }
-        }
         let old = self.quote(&from.name);
         let mut out = Vec::new();
         match d {
             Dialect::MySql => {
-                // CHANGE reescreve a definição inteira (tipo, nulo, padrão, comentário)
+                // CHANGE reescreve a definição inteira (tipo, charset/collation, nulo, padrão,
+                // comentário, gerada, auto_increment, on update, invisível): o que não está
+                // aqui o MySQL troca pelo padrão
+                let x = extra.unwrap_or("").to_ascii_lowercase();
+                let generated = if x.contains("virtual generated") {
+                    Some("VIRTUAL")
+                } else if x.contains("stored generated") {
+                    Some("STORED")
+                } else {
+                    None
+                };
                 let mut def = to.clone();
                 def.pk = false;
-                let mut s = if typed {
-                    self.column(&def)?
+                let ty = if typed {
+                    self.column_type(&def)?
                 } else {
-                    let raw = from_type.map(str::trim).filter(|s| !s.is_empty()).map_or_else(|| self.column_type(&def), |s| {
-                        if s.contains(';') { Err(bad("tipo inválido")) } else { Ok(s.to_string()) }
-                    })?;
-                    let mut s = format!("{} {raw}", self.new_name(&def.name)?);
-                    if !def.nullable {
-                        s.push_str(" NOT NULL");
+                    match from_type {
+                        Some(s) if s.contains(';') => return Err(bad("tipo inválido")),
+                        Some(s) => s.to_string(),
+                        None => self.column_type(&def)?,
                     }
-                    if let Some(dv) = opt(&def.default) {
-                        s.push_str(" DEFAULT ");
-                        s.push_str(dv);
-                    }
-                    if let Some(t) = opt(&def.comment) {
-                        s.push_str(" COMMENT ");
-                        s.push_str(&self.literal(t));
-                    }
-                    s
                 };
-                if let Some(x) = extra.map(str::to_ascii_lowercase) {
-                    if x.contains("auto_increment") {
-                        s.push_str(" AUTO_INCREMENT");
+                let mut s = format!("{} {ty}", self.new_name(&def.name)?);
+                // charset/collation só em tipo texto (num INT seriam erro)
+                let base = ty.split(['(', ' ']).next().unwrap_or("").to_ascii_lowercase();
+                let texty = matches!(base.as_str(), "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" | "enum" | "set");
+                let word = |w: &str| w.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+                if texty {
+                    if let Some(cs) = my.charset.filter(|w| word(w)) {
+                        s.push_str(&format!(" CHARACTER SET {cs}"));
                     }
-                    if let Some(i) = x.find("on update ") {
-                        let rest = extra.unwrap()[i + 10..].split_whitespace().next().unwrap_or("");
-                        if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphanumeric() || "_()".contains(c)) {
-                            s.push_str(&format!(" ON UPDATE {rest}"));
-                        }
+                    if let Some(co) = my.collation.filter(|w| word(w)) {
+                        s.push_str(&format!(" COLLATE {co}"));
                     }
+                }
+                if let Some(kind) = generated {
+                    let Some(expr) = my.generation_expr else {
+                        return Err(bad(format!("coluna {}: coluna gerada sem a expressão (recarregue a estrutura)", from.name)));
+                    };
+                    let expr = mysql_catalog_expr(expr);
+                    s.push_str(&format!(" GENERATED ALWAYS AS ({expr}) {kind}"));
+                }
+                if !def.nullable {
+                    s.push_str(" NOT NULL");
+                }
+                // coluna gerada não tem DEFAULT
+                if let (None, Some(dv)) = (generated, opt(&def.default)) {
+                    s.push_str(" DEFAULT ");
+                    s.push_str(dv);
+                }
+                if let Some(t) = opt(&def.comment) {
+                    s.push_str(" COMMENT ");
+                    s.push_str(&self.literal(t));
+                }
+                if x.contains("auto_increment") {
+                    s.push_str(" AUTO_INCREMENT");
+                }
+                if let Some(i) = x.find("on update ") {
+                    let rest = extra.unwrap()[i + 10..].split_whitespace().next().unwrap_or("");
+                    if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphanumeric() || "_()".contains(c)) {
+                        s.push_str(&format!(" ON UPDATE {rest}"));
+                    }
+                }
+                if x.contains("invisible") {
+                    s.push_str(" INVISIBLE");
                 }
                 out.push(format!("ALTER TABLE {full} CHANGE COLUMN {old} {s}"));
             }
@@ -886,7 +1087,17 @@ mod tests {
     #[test]
     fn alter_column() {
         let alt = |d: &Ddl, from: &ColumnDef, to: &ColumnDef| {
-            d.script(&DdlOp::AlterColumn { schema: s("S"), table: "T".into(), from: from.clone(), to: to.clone(), from_type: None, extra: None })
+            d.script(&DdlOp::AlterColumn {
+                schema: s("S"),
+                table: "T".into(),
+                from: from.clone(),
+                to: to.clone(),
+                from_type: None,
+                extra: None,
+                from_charset: None,
+                from_collation: None,
+                generation_expr: None,
+            })
         };
         let mut a = col("NOME", "VARCHAR", "50");
         a.suffix = s("CCSID 37");
@@ -932,7 +1143,19 @@ mod tests {
         let mut m2 = m.clone();
         m2.comment = s("chave");
         m2.nullable = false;
-        let v = MY.script(&DdlOp::AlterColumn { schema: s("app"), table: "t".into(), from: m.clone(), to: m2, from_type: s("int unsigned"), extra: s("auto_increment") }).unwrap();
+        let v = MY
+            .script(&DdlOp::AlterColumn {
+                schema: s("app"),
+                table: "t".into(),
+                from: m.clone(),
+                to: m2,
+                from_type: s("int unsigned"),
+                extra: s("auto_increment"),
+                from_charset: None,
+                from_collation: None,
+                generation_expr: None,
+            })
+            .unwrap();
         assert_eq!(v, vec!["ALTER TABLE `app`.`t` CHANGE COLUMN `id` `id` int unsigned NOT NULL COMMENT 'chave' AUTO_INCREMENT".to_string()]);
 
         // SQLite: só renomeia
@@ -942,6 +1165,128 @@ mod tests {
         let mut l2 = m.clone();
         l2.params = "5".into();
         assert!(alt(&LITE, &m, &l2).is_err());
+    }
+
+    #[test]
+    fn mysql_change_keeps_charset_generated_invisible() {
+        let my = |from: &ColumnDef, to: &ColumnDef, ty: &str, extra: Option<&str>, cs: Option<&str>, co: Option<&str>, gen_expr: Option<&str>| {
+            MY.script(&DdlOp::AlterColumn {
+                schema: s("app"),
+                table: "t".into(),
+                from: from.clone(),
+                to: to.clone(),
+                from_type: s(ty),
+                extra: extra.map(String::from),
+                from_charset: cs.map(String::from),
+                from_collation: co.map(String::from),
+                generation_expr: gen_expr.map(String::from),
+            })
+        };
+        // só o comentário mudou: charset/collation da coluna ficam
+        let a = col("nome", "varchar", "20");
+        let mut b = a.clone();
+        b.comment = s("novo");
+        assert_eq!(
+            my(&a, &b, "varchar(20)", None, Some("latin1"), Some("latin1_bin"), None).unwrap(),
+            vec!["ALTER TABLE `app`.`t` CHANGE COLUMN `nome` `nome` varchar(20) CHARACTER SET latin1 COLLATE latin1_bin COMMENT 'novo'".to_string()]
+        );
+        // tipo novo numérico: sem charset
+        let mut n = a.clone();
+        n.data_type = "INT".into();
+        n.params = String::new();
+        assert_eq!(my(&a, &n, "varchar(20)", None, Some("latin1"), Some("latin1_bin"), None).unwrap()[0], "ALTER TABLE `app`.`t` CHANGE COLUMN `nome` `nome` INT");
+        // gerada: mantém a expressão, sem DEFAULT
+        let g = col("dobro", "int", "");
+        let mut g2 = g.clone();
+        g2.comment = s("x2");
+        assert_eq!(
+            my(&g, &g2, "int", Some("VIRTUAL GENERATED"), None, None, Some("(`a` * 2)")).unwrap()[0],
+            "ALTER TABLE `app`.`t` CHANGE COLUMN `dobro` `dobro` int GENERATED ALWAYS AS ((`a` * 2)) VIRTUAL COMMENT 'x2'"
+        );
+        assert!(my(&g, &g2, "int", Some("STORED GENERATED"), None, None, None).is_err());
+        assert!(my(&g, &g2, "int", Some("STORED GENERATED INVISIBLE"), None, None, Some("a+1")).unwrap()[0].ends_with("AS (a+1) STORED COMMENT 'x2' INVISIBLE"));
+        // DEFAULT_GENERATED não é coluna gerada; on update e invisível ficam
+        let mut t = col("upd", "timestamp", "");
+        t.default = s("CURRENT_TIMESTAMP");
+        let mut t2 = t.clone();
+        t2.comment = s("c");
+        assert_eq!(
+            my(&t, &t2, "timestamp", Some("DEFAULT_GENERATED on update CURRENT_TIMESTAMP INVISIBLE"), None, None, None).unwrap()[0],
+            "ALTER TABLE `app`.`t` CHANGE COLUMN `upd` `upd` timestamp DEFAULT CURRENT_TIMESTAMP COMMENT 'c' ON UPDATE CURRENT_TIMESTAMP INVISIBLE"
+        );
+        // nomes de charset estranhos são ignorados
+        assert!(!my(&a, &b, "varchar(20)", None, Some("x; drop"), None, None).unwrap()[0].contains("drop"));
+    }
+
+    #[test]
+    fn mysql_generation_expr_from_catalog() {
+        assert_eq!(mysql_catalog_expr(r"concat(`nome`,_utf8mb4\'-x\')"), "concat(`nome`,_utf8mb4'-x')");
+        assert_eq!(mysql_catalog_expr(r"replace(`a`,_utf8mb4\'\\\\\',_utf8mb4\'/\')"), r"replace(`a`,_utf8mb4'\\',_utf8mb4'/')");
+        // já limpa: fica igual
+        assert_eq!(mysql_catalog_expr("concat(`a`,'x')"), "concat(`a`,'x')");
+        assert_eq!(mysql_catalog_expr("(`a` * 2)"), "(`a` * 2)");
+    }
+
+    #[test]
+    fn defaults_with_semicolon_in_strings() {
+        let mut c = col("a", "varchar", "10");
+        c.default = s("'a;b'");
+        let ct = |d: &Ddl, c: &ColumnDef| d.script(&DdlOp::CreateTable { schema: None, name: "t".into(), columns: vec![c.clone()], system_name: None, comment: None });
+        assert!(ct(&PG, &c).unwrap()[0].contains("DEFAULT 'a;b'"));
+        c.default = s("'it''s; ok'");
+        assert!(ct(&PG, &c).is_ok());
+        for bad_default in ["1; drop table x", "'a'; drop table x", "1 -- x", "1 /* x */", "'aberta"] {
+            c.default = s(bad_default);
+            assert!(ct(&PG, &c).is_err(), "{bad_default}");
+        }
+        // MySQL: \' não fecha a string
+        c.default = s(r"'a\';b'");
+        assert!(ct(&MY, &c).is_ok());
+        assert!(ct(&PG, &c).is_err());
+        // coluna que JÁ tem padrão com ';' (ou estranho): alterar só o comentário passa
+        let mut from = col("a", "varchar", "10");
+        from.default = s("1;2");
+        let mut to = from.clone();
+        to.comment = s("c");
+        let alt = |d: &Ddl, from: &ColumnDef, to: &ColumnDef| {
+            d.script(&DdlOp::AlterColumn {
+                schema: None,
+                table: "t".into(),
+                from: from.clone(),
+                to: to.clone(),
+                from_type: None,
+                extra: None,
+                from_charset: None,
+                from_collation: None,
+                generation_expr: None,
+            })
+        };
+        assert_eq!(alt(&PG, &from, &to).unwrap(), vec!["COMMENT ON COLUMN t.a IS 'c'".to_string()]);
+        // mudar o padrão para algo com ';' fora de string continua recusado
+        to.default = s("3;4");
+        assert!(alt(&PG, &from, &to).is_err());
+        to.default = s("'3;4'");
+        assert!(alt(&PG, &from, &to).unwrap().iter().any(|x| x.ends_with("SET DEFAULT '3;4'")));
+    }
+
+    #[test]
+    fn reserved_words_per_dialect() {
+        for w in ["window", "array", "both", "cast", "user", "order", "limit", "analyze", "verbose", "similar", "collation", "freeze", "variadic", "lateral"] {
+            assert_eq!(PG.quote(w), format!("\"{w}\""), "{w}");
+            assert_eq!(PG.new_name(w).unwrap(), format!("\"{w}\""), "{w}");
+        }
+        // não reservadas no PG (valem como nome de coluna) ficam sem aspas
+        for w in ["name", "type", "value", "data", "between_x", "row_id"] {
+            assert_eq!(PG.quote(w), w, "{w}");
+        }
+        let v = PG.script(&DdlOp::RenameColumn { schema: None, table: "t".into(), column: "window".into(), new_name: "array".into() }).unwrap();
+        assert_eq!(v[0], "ALTER TABLE t RENAME COLUMN \"window\" TO \"array\"");
+        assert_eq!(LITE.quote("pragma"), "\"pragma\"");
+        assert_eq!(LITE.quote("vacuum"), "\"vacuum\"");
+        assert_eq!(DB2.quote("RRN"), "\"RRN\"");
+        assert_eq!(DB2.new_name("label").unwrap(), "\"LABEL\"");
+        assert_eq!(DB2.quote("CLIENTE"), "CLIENTE");
+        assert_eq!(MY.quote("window"), "`window`");
     }
 
     #[test]

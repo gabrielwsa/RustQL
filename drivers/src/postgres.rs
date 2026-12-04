@@ -1,5 +1,9 @@
 use std::error::Error as StdError;
-use std::sync::Arc;
+use std::io;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -8,12 +12,19 @@ use dbviwear_core::entity::{ConstraintKind, Entity, EntityColumn, EntityConstrai
 use dbviwear_core::model::{Column, ConnectionConfig, DbObject, DriverKind, ObjectKind, ObjectPath, QueryResult, Value};
 use dbviwear_core::{Error, Result};
 use futures_util::{StreamExt, pin_mut};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio_postgres::config::SslMode;
+use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, Kind, ToSql, Type};
-use tokio_postgres::{CancelToken, Client, NoTls};
+use tokio_postgres::{AsyncMessage, CancelToken, Client, NoTls, Row, SimpleQueryMessage, Statement, Transaction};
 
 use crate::common::{base64, folder, folders, obj, wants_more};
 
 pub struct PgDriver;
+
+/// Somente leitura: padrão das transações da sessão. Reafirmado antes de cada
+/// instrução (ver `PgSession::execute`).
+const RO_SET: &str = "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY";
 
 #[async_trait]
 impl Driver for PgDriver {
@@ -22,44 +33,185 @@ impl Driver for PgDriver {
     }
 
     async fn connect(&self, cfg: &ConnectionConfig, password: Option<&str>) -> Result<Box<dyn Session>> {
+        let host = if cfg.host.is_empty() { "localhost".to_string() } else { cfg.host.clone() };
+        let port = cfg.port.unwrap_or(5432);
         let mut pg = tokio_postgres::Config::new();
-        pg.host(&cfg.host)
-            .port(cfg.port.unwrap_or(5432))
+        pg.host(&host)
+            .port(port)
             .user(&cfg.user)
             .dbname(if cfg.database.is_empty() { "postgres" } else { &cfg.database })
             .application_name("dbviwear")
-            .connect_timeout(Duration::from_secs(15));
+            .ssl_mode(SslMode::Disable);
         if let Some(p) = password {
             pg.password(p);
         }
-        // TODO(F2): TLS (sslmode) e túnel SSH
-        let (client, conn) = pg.connect(NoTls).await.map_err(pg_err)?;
+        // TODO(F2): TLS (sslmode). O socket é aberto aqui (connect_raw) para o
+        // `Sniff` acompanhar o estado da transação no ReadyForQuery.
+        let limit = Duration::from_secs(15);
+        let timed_out = || Error::Database(format!("error connecting to server: timed out ({host}:{port})"));
+        let sock = tokio::time::timeout(limit, open_socket(&host, port))
+            .await
+            .map_err(|_| timed_out())?
+            .map_err(|e| Error::Database(format!("error connecting to server: {e}")))?;
+        let tx = Arc::new(AtomicU8::new(b'I'));
+        let (client, mut conn) = tokio::time::timeout(limit, pg.connect_raw(Sniff::new(sock, tx.clone()), NoTls))
+            .await
+            .map_err(|_| timed_out())?
+            .map_err(pg_err)?;
+        // a task da conexão guarda os avisos (RAISE NOTICE, WARNING) para o Log
+        let notices: Notices = Arc::default();
+        let sink = notices.clone();
         tokio::spawn(async move {
-            let _ = conn.await;
+            let mut msgs = futures_util::stream::poll_fn(move |cx| conn.poll_message(cx));
+            while let Some(m) = msgs.next().await {
+                match m {
+                    Ok(AsyncMessage::Notice(n)) => {
+                        let mut v = sink.lock().unwrap_or_else(|e| e.into_inner());
+                        if v.len() < 1000 {
+                            v.push(format!("{}: {}", n.severity(), n.message()));
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
         });
         if cfg.read_only {
-            client
-                .batch_execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")
-                .await
-                .map_err(pg_err)?;
+            client.batch_execute(RO_SET).await.map_err(pg_err)?;
         }
-        let cancel = Arc::new(PgCancel(client.cancel_token()));
-        Ok(Box::new(PgSession { client: Some(client), cancel }))
+        let cancel = Arc::new(PgCancel { token: client.cancel_token(), busy: AtomicBool::new(false), host, port });
+        Ok(Box::new(PgSession { client: Some(client), cancel, tx, notices, read_only: cfg.read_only, dirty: false }))
     }
 }
 
-struct PgCancel(CancelToken);
+trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
+
+async fn open_socket(host: &str, port: u16) -> io::Result<Box<dyn Io>> {
+    #[cfg(unix)]
+    {
+        if host.starts_with('/') {
+            return Ok(Box::new(tokio::net::UnixStream::connect(format!("{host}/.s.PGSQL.{port}")).await?));
+        }
+    }
+    let s = tokio::net::TcpStream::connect((host, port)).await?;
+    s.set_nodelay(true)?;
+    Ok(Box::new(s))
+}
+
+/// Socket que lê o estado da transação em cada ReadyForQuery ('Z') vindo do
+/// servidor: `I` livre, `T` em transação, `E` transação abortada. O tokio-postgres
+/// não expõe esse byte; é o jeito exato (sem consulta extra) de saber se o usuário
+/// abriu BEGIN no editor. Só conta bytes: mensagem = tipo (1) + tamanho (4) + corpo.
+struct Sniff {
+    io: Box<dyn Io>,
+    st: Arc<AtomicU8>,
+    hdr: [u8; 5],
+    hlen: usize,
+    skip: usize,
+    z: bool,
+}
+
+impl Sniff {
+    fn new(io: Box<dyn Io>, st: Arc<AtomicU8>) -> Self {
+        Sniff { io, st, hdr: [0; 5], hlen: 0, skip: 0, z: false }
+    }
+
+    fn feed(&mut self, mut b: &[u8]) {
+        while !b.is_empty() {
+            if self.skip > 0 {
+                if self.z {
+                    self.st.store(b[0], Ordering::SeqCst);
+                    self.z = false;
+                }
+                let n = self.skip.min(b.len());
+                self.skip -= n;
+                b = &b[n..];
+            } else {
+                self.hdr[self.hlen] = b[0];
+                self.hlen += 1;
+                b = &b[1..];
+                if self.hlen == 5 {
+                    self.hlen = 0;
+                    let len = i32::from_be_bytes([self.hdr[1], self.hdr[2], self.hdr[3], self.hdr[4]]);
+                    self.skip = (len.max(4) - 4) as usize;
+                    self.z = self.hdr[0] == b'Z' && self.skip == 1;
+                }
+            }
+        }
+    }
+}
+
+impl AsyncRead for Sniff {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let r = Pin::new(&mut this.io).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = r {
+            this.feed(&buf.filled()[before..]);
+        }
+        r
+    }
+}
+
+impl AsyncWrite for Sniff {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().io).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_shutdown(cx)
+    }
+}
+
+type Notices = Arc<Mutex<Vec<String>>>;
+
+fn take(n: &Notices) -> Vec<String> {
+    std::mem::take(&mut *n.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+struct PgCancel {
+    token: CancelToken,
+    /// há instrução do usuário rodando: cancelar com a sessão parada faria o
+    /// servidor cancelar a PRÓXIMA instrução
+    busy: AtomicBool,
+    host: String,
+    port: u16,
+}
 
 #[async_trait]
 impl CancelHandle for PgCancel {
     async fn cancel(&self) -> Result<()> {
-        self.0.cancel_query(NoTls).await.map_err(pg_err)
+        if !self.busy.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let sock = open_socket(&self.host, self.port).await.map_err(|e| Error::Database(format!("cancelar: {e}")))?;
+        self.token.cancel_query_raw(sock, NoTls).await.map_err(pg_err)
+    }
+}
+
+/// Marca `busy` enquanto vive.
+struct Busy<'a>(&'a AtomicBool);
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
     }
 }
 
 pub struct PgSession {
     client: Option<Client>,
     cancel: Arc<PgCancel>,
+    /// último estado de transação visto pelo `Sniff`
+    tx: Arc<AtomicU8>,
+    notices: Notices,
+    read_only: bool,
+    /// a última instrução falhou: o ReadyForQuery dela pode ainda não ter sido lido
+    dirty: bool,
 }
 
 impl PgSession {
@@ -71,11 +223,278 @@ impl PgSession {
         let rows = self.c()?.query(sql, params).await.map_err(pg_err)?;
         Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
     }
+
+    /// Estado da transação atualizado: uma consulta vazia garante que o ReadyForQuery
+    /// da instrução anterior já passou pelo `Sniff`.
+    async fn sync_state(&mut self) -> Result<u8> {
+        self.c()?.batch_execute("").await.map_err(pg_err)?;
+        self.dirty = false;
+        Ok(self.tx.load(Ordering::SeqCst))
+    }
+
+    async fn run(&mut self, sql: &str, fetch: Option<usize>) -> Result<QueryResult> {
+        let state = if self.dirty { self.sync_state().await? } else { self.tx.load(Ordering::SeqCst) };
+        let (ro, notices) = (self.read_only, self.notices.clone());
+        let client = self.client.as_mut().ok_or_else(|| Error::NotConnected("postgres".into()))?;
+        let kw = first_keyword(sql);
+        let tx_control = TX_CONTROL.contains(&kw.as_str());
+        if ro {
+            ro_guard(sql, &kw)?;
+            if state == b'I' {
+                client.batch_execute(RO_SET).await.map_err(pg_err)?;
+            }
+        }
+        take(&notices);
+        let stmt = match client.prepare(sql).await {
+            Ok(s) => s,
+            // várias instruções num texto só (ex.: corpo copiado do psql): protocolo simples
+            Err(e) if is_multi(&e) => {
+                if ro {
+                    return Err(Error::Database(
+                        "conexão somente leitura: execute uma instrução por vez (o texto tem várias)".into(),
+                    ));
+                }
+                let mut r = multi(client, sql, fetch).await?;
+                r.notices.splice(0..0, take(&notices));
+                return Ok(r);
+            }
+            Err(e) => return Err(pg_err(e)),
+        };
+        let has_cols = !stmt.columns().is_empty();
+        let native = stmt.columns().iter().all(|c| native(c.type_()));
+        // com limite de linhas, consultas leem só fetch+1 linhas do servidor (portal ou
+        // cursor), que exigem transação: a do usuário, se houver, ou uma nossa
+        let limited = fetch.filter(|_| has_cols && CURSORABLE.contains(&kw.as_str()) && state != b'E');
+        let portal_path = limited.is_some() && native;
+        // transação nossa (BEGIN/COMMIT em volta): somente leitura sempre (impede que um
+        // DO/CALL faça COMMIT e continue numa transação de escrita) ou cursor de texto
+        let own = state == b'I' && ((ro && !tx_control) || limited.is_some());
+        if own && !portal_path {
+            client.batch_execute(if ro { "BEGIN READ ONLY" } else { "BEGIN" }).await.map_err(pg_err)?;
+        }
+        let res = if !has_cols {
+            let zero = kw == "select" && !format!(" {} ", norm(sql, false)).contains(" into ");
+            no_cols(client, &stmt, zero).await
+        } else if let (Some(n), true) = (limited, native) {
+            portal(client, &stmt, n, state == b'I', ro, &notices).await
+        } else if native {
+            read_all(client, &stmt, fetch).await
+        } else if let Some(n) = limited {
+            match text_cursor(client, sql, &stmt, n).await {
+                Ok(Some(r)) => Ok(r),
+                Ok(None) => text_all(client, sql, &stmt, fetch).await,
+                Err(e) => Err(e),
+            }
+        } else {
+            text_all(client, sql, &stmt, fetch).await
+        };
+        let got = take(&notices);
+        if own && !portal_path {
+            match &res {
+                Ok(_) => client.batch_execute("COMMIT").await.map_err(pg_err)?,
+                Err(_) => {
+                    let _ = client.batch_execute("ROLLBACK").await;
+                }
+            }
+            take(&notices);
+        }
+        let mut r = res?;
+        r.notices.splice(0..0, got);
+        Ok(r)
+    }
+}
+
+/// Primeiras palavras que só controlam transação: no modo somente leitura rodam
+/// sem a transação READ ONLY em volta.
+const TX_CONTROL: &[&str] = &["begin", "start", "commit", "end", "rollback", "abort"];
+/// Instruções que aceitam portal/cursor com limite de linhas.
+const CURSORABLE: &[&str] = &["select", "with", "values", "table"];
+
+fn is_multi(e: &tokio_postgres::Error) -> bool {
+    // o Display do erro é só "db error"; a mensagem está no DbError
+    e.as_db_error()
+        .is_some_and(|d| *d.code() == SqlState::SYNTAX_ERROR && d.message().contains("multiple commands"))
+}
+
+/// Somente leitura: recusa o que tentaria trocar a transação/sessão para escrita.
+fn ro_guard(sql: &str, kw: &str) -> Result<()> {
+    if kw == "show" {
+        return Ok(());
+    }
+    let raw = sql.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    let code = norm(sql, true);
+    let bad = |s: &str| s.contains("read write") || s.contains("transaction_read_only");
+    if bad(&raw) || bad(&code) {
+        return Err(Error::Database("conexão somente leitura: não é permitido mudar a transação para leitura e escrita".into()));
+    }
+    Ok(())
+}
+
+fn cols(stmt: &Statement) -> Vec<Column> {
+    stmt.columns()
+        .iter()
+        .map(|col| Column { name: col.name().to_string(), type_name: col.type_().name().to_string() })
+        .collect()
+}
+
+fn finish(columns: Vec<Column>, mut rows: Vec<Vec<Value>>, fetch: Option<usize>) -> QueryResult {
+    let has_more = wants_more(rows.len(), fetch);
+    if has_more {
+        rows.pop();
+    }
+    QueryResult { columns, rows, affected: None, has_more, elapsed_ms: 0, notices: Vec::new() }
+}
+
+fn decode_row(row: &Row) -> Vec<Value> {
+    (0..row.len())
+        .map(|i| match row.try_get::<_, Cell>(i) {
+            Ok(c) => c.0,
+            Err(e) => Value::Text(format!("[{}: {e}]", row.columns()[i].type_().name())),
+        })
+        .collect()
+}
+
+fn empty() -> std::iter::Empty<&'static dyn ToSql> {
+    std::iter::empty()
+}
+
+async fn no_cols(c: &Client, stmt: &Statement, zero: bool) -> Result<QueryResult> {
+    let n = c.execute_raw(stmt, empty()).await.map_err(pg_err)?;
+    // `select;`/`select from t`: resultado sem colunas, não "1 linha afetada"
+    Ok(QueryResult { affected: if zero { None } else { Some(n) }, ..Default::default() })
+}
+
+async fn read_all(c: &Client, stmt: &Statement, fetch: Option<usize>) -> Result<QueryResult> {
+    let stream = c.query_raw(stmt, empty()).await.map_err(pg_err)?;
+    pin_mut!(stream);
+    let mut rows = Vec::new();
+    while let Some(row) = stream.next().await {
+        rows.push(decode_row(&row.map_err(pg_err)?));
+        if wants_more(rows.len(), fetch) {
+            break;
+        }
+    }
+    Ok(finish(cols(stmt), rows, fetch))
+}
+
+/// Lê só fetch+1 linhas por um portal (Execute com limite): o servidor para ali.
+/// `own`: sem transação do usuário, abre e confirma uma nossa. Com transação do
+/// usuário, o BEGIN do tokio-postgres vira só um WARNING (25001) e o `Transaction` é
+/// esquecido, para não mandar COMMIT/ROLLBACK no trabalho dele.
+async fn portal(c: &mut Client, stmt: &Statement, fetch: usize, own: bool, ro: bool, notices: &Notices) -> Result<QueryResult> {
+    let max = i32::try_from(fetch + 1).unwrap_or(i32::MAX);
+    let rows = if own {
+        let tx = c.build_transaction().read_only(ro).start().await.map_err(pg_err)?;
+        let rows = portal_rows(&tx, stmt, max).await?;
+        let got = take(notices);
+        tx.commit().await.map_err(pg_err)?;
+        take(notices);
+        notices.lock().unwrap_or_else(|e| e.into_inner()).extend(got);
+        rows
+    } else {
+        let tx = c.transaction().await.map_err(pg_err)?;
+        take(notices);
+        let rows = portal_rows(&tx, stmt, max).await;
+        std::mem::forget(tx);
+        rows?
+    };
+    Ok(finish(cols(stmt), rows, Some(fetch)))
+}
+
+async fn portal_rows(tx: &Transaction<'_>, stmt: &Statement, max: i32) -> Result<Vec<Vec<Value>>> {
+    let portal = tx.bind(stmt, &[]).await.map_err(pg_err)?;
+    let rows = tx.query_portal(&portal, max).await.map_err(pg_err)?;
+    Ok(rows.iter().map(decode_row).collect())
+}
+
+/// Tipos que o driver não decodifica no formato binário (interval, money, inet,
+/// ranges, compostos...): pede o texto do próprio servidor (protocolo simples).
+async fn text_all(c: &Client, sql: &str, stmt: &Statement, fetch: Option<usize>) -> Result<QueryResult> {
+    let types: Vec<Type> = stmt.columns().iter().map(|c| c.type_().clone()).collect();
+    let stream = c.simple_query_raw(sql).await.map_err(pg_err)?;
+    pin_mut!(stream);
+    let mut rows = Vec::new();
+    while let Some(m) = stream.next().await {
+        if let SimpleQueryMessage::Row(r) = m.map_err(pg_err)? {
+            rows.push((0..r.len()).map(|i| text_value(types.get(i), r.get(i))).collect());
+            if wants_more(rows.len(), fetch) {
+                break;
+            }
+        }
+    }
+    Ok(finish(cols(stmt), rows, fetch))
+}
+
+/// Igual a `text_all`, mas com cursor (DECLARE/FETCH fetch+1) para o servidor não
+/// gerar o resto. Roda dentro de uma transação (nossa ou do usuário), protegido por
+/// SAVEPOINT: se o DECLARE não aceitar a consulta (ex.: CTE que grava), desfaz só o
+/// savepoint e devolve `None` para rodar sem cursor.
+async fn text_cursor(c: &Client, sql: &str, stmt: &Statement, fetch: usize) -> Result<Option<QueryResult>> {
+    c.batch_execute("SAVEPOINT dbviwear_sp").await.map_err(pg_err)?;
+    if c.batch_execute(&format!("DECLARE dbviwear_cur NO SCROLL CURSOR FOR {sql}")).await.is_err() {
+        c.batch_execute("ROLLBACK TO SAVEPOINT dbviwear_sp; RELEASE SAVEPOINT dbviwear_sp").await.map_err(pg_err)?;
+        return Ok(None);
+    }
+    let msgs = c.simple_query(&format!("FETCH FORWARD {} FROM dbviwear_cur", fetch + 1)).await.map_err(pg_err)?;
+    c.batch_execute("CLOSE dbviwear_cur; RELEASE SAVEPOINT dbviwear_sp").await.map_err(pg_err)?;
+    let types: Vec<Type> = stmt.columns().iter().map(|c| c.type_().clone()).collect();
+    let rows = msgs
+        .iter()
+        .filter_map(|m| match m {
+            SimpleQueryMessage::Row(r) => Some((0..r.len()).map(|i| text_value(types.get(i), r.get(i))).collect()),
+            _ => None,
+        })
+        .collect();
+    Ok(Some(finish(cols(stmt), rows, Some(fetch))))
+}
+
+/// Texto com várias instruções: roda tudo (protocolo simples, transação implícita
+/// como no psql) e mostra o 1º conjunto de resultados; avisa se havia mais.
+async fn multi(c: &Client, sql: &str, fetch: Option<usize>) -> Result<QueryResult> {
+    let stream = c.simple_query_raw(sql).await.map_err(pg_err)?;
+    pin_mut!(stream);
+    let (mut sets, mut affected, mut in_first, mut has_rows) = (0usize, 0u64, false, false);
+    let mut columns = Vec::new();
+    let mut rows: Vec<Vec<Value>> = Vec::new();
+    while let Some(m) = stream.next().await {
+        match m.map_err(pg_err)? {
+            SimpleQueryMessage::RowDescription(cs) => {
+                sets += 1;
+                in_first = sets == 1;
+                has_rows = true;
+                if in_first {
+                    columns = cs.iter().map(|c| Column { name: c.name().to_string(), type_name: "text".into() }).collect();
+                }
+            }
+            // as linhas além do limite são lidas e descartadas: as instruções seguintes
+            // só rodam depois
+            SimpleQueryMessage::Row(r) if in_first && !wants_more(rows.len(), fetch) => {
+                rows.push((0..r.len()).map(|i| text_value(None, r.get(i))).collect());
+            }
+            SimpleQueryMessage::CommandComplete(n) => {
+                if !has_rows {
+                    affected += n;
+                }
+                (in_first, has_rows) = (false, false);
+            }
+            _ => {}
+        }
+    }
+    if sets == 0 {
+        return Ok(QueryResult { affected: Some(affected), ..Default::default() });
+    }
+    let mut r = finish(columns, rows, fetch);
+    if sets > 1 {
+        r.notices.push(format!("o texto devolveu {sets} conjuntos de resultados; só o primeiro aparece"));
+    }
+    Ok(r)
 }
 
 fn pg_err(e: tokio_postgres::Error) -> Error {
     if let Some(db) = e.as_db_error() {
-        if db.code().code() == "57014" {
+        // 57014 serve para cancelamento e statement_timeout: só o pedido do usuário
+        // vira "consulta cancelada"; o timeout segue como erro com a mensagem
+        if *db.code() == SqlState::QUERY_CANCELED && !db.message().contains("statement timeout") {
             return Error::Cancelled;
         }
         let mut s = format!("{}: {} [{}]", db.severity(), db.message(), db.code().code());
@@ -103,10 +522,10 @@ fn pg_err(e: tokio_postgres::Error) -> Error {
 const SCHEMA_SQL: &str = "select nspname::text, null::text from pg_namespace \
      where nspname not like 'pg\\_toast%' and nspname not like 'pg\\_temp%' order by nspname";
 
+// partições não aparecem como tabelas soltas (só a tabela particionada)
 const REL_SQL: &str = "select c.relname::text, case when c.reltuples >= 0 then c.reltuples::bigint::text end \
      from pg_class c join pg_namespace n on n.oid = c.relnamespace \
-     where n.nspname = $1 and c.relkind::text = any($2) order by 1";
-
+     where n.nspname = $1 and c.relkind::text = any($2) and not c.relispartition order by 1";
 const FUNC_SQL: &str = "select p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')', \
      pg_get_function_result(p.oid) \
      from pg_proc p join pg_namespace n on n.oid = p.pronamespace \
@@ -132,40 +551,17 @@ impl Session for PgSession {
     }
 
     async fn execute(&mut self, sql: &str, fetch_size: Option<usize>) -> Result<QueryResult> {
-        let c = self.c()?;
-        let stmt = match c.prepare(sql).await {
-            Ok(s) => s,
-            // várias instruções num texto só (ex.: corpo copiado do psql): roda sem resultado
-            Err(e) if e.to_string().contains("multiple commands") => {
-                c.batch_execute(sql).await.map_err(pg_err)?;
-                return Ok(QueryResult::default());
-            }
-            Err(e) => return Err(pg_err(e)),
-        };
-        if stmt.columns().is_empty() {
-            let n = c.execute_raw(&stmt, std::iter::empty::<&dyn ToSql>()).await.map_err(pg_err)?;
-            return Ok(QueryResult { affected: Some(n), ..Default::default() });
-        }
-        let columns = stmt
-            .columns()
-            .iter()
-            .map(|col| Column { name: col.name().to_string(), type_name: col.type_().name().to_string() })
-            .collect::<Vec<_>>();
-        let stream = c.query_raw(&stmt, std::iter::empty::<&dyn ToSql>()).await.map_err(pg_err)?;
-        pin_mut!(stream);
-        let mut rows = Vec::new();
-        while let Some(row) = stream.next().await {
-            let row = row.map_err(pg_err)?;
-            rows.push((0..row.len()).map(|i| row.try_get::<_, Cell>(i).map(|c| c.0)).collect::<std::result::Result<Vec<_>, _>>().map_err(pg_err)?);
-            if wants_more(rows.len(), fetch_size) {
-                break;
-            }
-        }
-        let has_more = wants_more(rows.len(), fetch_size);
-        if has_more {
-            rows.pop();
-        }
-        Ok(QueryResult { columns, rows, affected: None, has_more, elapsed_ms: 0 })
+        let cancel = self.cancel.clone();
+        cancel.busy.store(true, Ordering::SeqCst);
+        let _busy = Busy(&cancel.busy);
+        let r = self.run(sql, fetch_size).await;
+        self.dirty = r.is_err();
+        r
+    }
+
+    /// Exato: vem do ReadyForQuery (`T`/`E` = transação aberta, mesmo abortada).
+    async fn in_transaction(&mut self) -> Result<Option<bool>> {
+        Ok(Some(matches!(self.sync_state().await?, b'T' | b'E')))
     }
 
     async fn children(&mut self, parent: &ObjectPath) -> Result<Vec<DbObject>> {
@@ -211,7 +607,7 @@ impl Session for PgSession {
         match p.as_slice() {
             [s, folder::TABLES, t, ..] => one(TABLE_DDL_SQL, s, t).await,
             [s, folder::VIEWS, v, ..] => one(
-                "select 'CREATE OR REPLACE ' || case c.relkind when 'm' then 'MATERIALIZED VIEW ' else 'VIEW ' end \
+                "select case c.relkind when 'm' then 'CREATE MATERIALIZED VIEW ' else 'CREATE OR REPLACE VIEW ' end \
                  || quote_ident(n.nspname) || '.' || quote_ident(c.relname) || E' AS\n' || pg_get_viewdef(c.oid, true) \
                  from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = $1 and c.relname = $2",
                 s, v,
@@ -259,6 +655,9 @@ impl Session for PgSession {
                 pk: r.get(6),
                 generated: r.get(7),
                 extra: None,
+                charset: None,
+                collation: None,
+                generation_expr: None,
             });
         }
         for r in c.query(ENT_IDX_SQL, &[&oid]).await.map_err(pg_err)? {
@@ -307,28 +706,50 @@ fn quote_ident(s: &str) -> String {
     }
 }
 
-/// CREATE TABLE montado do catálogo: colunas, constraints e índices avulsos.
+/// CREATE TABLE montado do catálogo: colunas (identity, gerada, COLLATE), constraints,
+/// UNLOGGED, PARTITION BY / PARTITION OF ... FOR VALUES e índices avulsos.
 const TABLE_DDL_SQL: &str = r#"
 with t as (
-  select c.oid, quote_ident(n.nspname) || '.' || quote_ident(c.relname) as qname
+  select c.oid, c.relkind, c.relpersistence, c.relispartition, c.relpartbound,
+         quote_ident(n.nspname) || '.' || quote_ident(c.relname) as qname
   from pg_class c join pg_namespace n on n.oid = c.relnamespace
   where n.nspname = $1 and c.relname = $2
 ), cols as (
   select string_agg('    ' || quote_ident(a.attname) || ' ' || format_type(a.atttypid, a.atttypmod)
-           || coalesce(' DEFAULT ' || pg_get_expr(d.adbin, d.adrelid), '')
+           || case when a.attcollation <> 0 and a.attcollation <> ty.typcollation then ' COLLATE '
+                   || case when cn.nspname = 'pg_catalog' then '' else quote_ident(cn.nspname) || '.' end
+                   || quote_ident(co.collname) else '' end
+           || case when a.attgenerated = 's' then ' GENERATED ALWAYS AS (' || pg_get_expr(d.adbin, d.adrelid) || ') STORED'
+                   else coalesce(' DEFAULT ' || pg_get_expr(d.adbin, d.adrelid), '') end
+           || case a.attidentity when 'a' then ' GENERATED ALWAYS AS IDENTITY'
+                                 when 'd' then ' GENERATED BY DEFAULT AS IDENTITY' else '' end
            || case when a.attnotnull then ' NOT NULL' else '' end, E',\n' order by a.attnum) as body
   from t join pg_attribute a on a.attrelid = t.oid and a.attnum > 0 and not a.attisdropped
+  join pg_type ty on ty.oid = a.atttypid
+  left join pg_collation co on co.oid = a.attcollation
+  left join pg_namespace cn on cn.oid = co.collnamespace
   left join pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum
 ), cons as (
-  select string_agg(E',\n    CONSTRAINT ' || quote_ident(k.conname) || ' ' || pg_get_constraintdef(k.oid), '' order by k.contype desc, k.conname) as body
+  -- só as locais: as herdadas da tabela particionada vêm com a partição
+  select string_agg('    CONSTRAINT ' || quote_ident(k.conname) || ' ' || pg_get_constraintdef(k.oid), E',\n'
+           order by k.contype desc, k.conname) as body
   from t join pg_constraint k on k.conrelid = t.oid
+  where k.contype in ('p', 'u', 'f', 'c', 'x') and k.conislocal and k.conparentid = 0
 ), idx as (
   select string_agg(pg_get_indexdef(x.indexrelid) || ';', E'\n' order by x.indexrelid) as body
   from t join pg_index x on x.indrelid = t.oid
-  where not exists (select 1 from pg_constraint k where k.conindid = x.indexrelid)
+  where not exists (select 1 from pg_constraint k where k.conindid = x.indexrelid and k.conrelid = t.oid)
+    and not exists (select 1 from pg_inherits i where i.inhrelid = x.indexrelid)
 )
-select 'CREATE TABLE ' || t.qname || E' (\n' || coalesce(cols.body, '') || coalesce(cons.body, '') || E'\n);'
-       || coalesce(E'\n\n' || idx.body, '')
+select 'CREATE ' || case when t.relpersistence = 'u' then 'UNLOGGED ' else '' end || 'TABLE ' || t.qname
+       || case when t.relispartition then
+            ' PARTITION OF ' || (select quote_ident(pn.nspname) || '.' || quote_ident(pc.relname)
+                                 from pg_inherits i join pg_class pc on pc.oid = i.inhparent
+                                 join pg_namespace pn on pn.oid = pc.relnamespace where i.inhrelid = t.oid limit 1)
+            || coalesce(E' (\n' || cons.body || E'\n)', '') || E'\n' || pg_get_expr(t.relpartbound, t.oid)
+          else E' (\n' || concat_ws(E',\n', cols.body, cons.body) || E'\n)' end
+       || case when t.relkind = 'p' then E'\nPARTITION BY ' || pg_get_partkeydef(t.oid) else '' end
+       || ';' || coalesce(E'\n\n' || idx.body, '')
 from t, cols, cons, idx
 "#;
 
@@ -391,44 +812,15 @@ const ENT_TRG_SQL: &str = "select t.tgname::text, \
      pg_get_triggerdef(t.oid, true) \
      from pg_trigger t where t.tgrelid = $1 and not t.tgisinternal order by 1";
 
-/// Aceita qualquer tipo do PostgreSQL e converte para [`Value`].
+/// Aceita qualquer tipo do PostgreSQL e converte para [`Value`]. Nunca falha: uma
+/// célula que não decodifica vira um marcador e o resto da linha segue.
 struct Cell(Value);
 
 type BoxErr = Box<dyn StdError + Sync + Send>;
 
 impl<'a> FromSql<'a> for Cell {
     fn from_sql(ty: &Type, raw: &'a [u8]) -> std::result::Result<Self, BoxErr> {
-        use Value::*;
-        let v = match *ty {
-            Type::BOOL => Bool(bool::from_sql(ty, raw)?),
-            Type::INT2 => Int(i16::from_sql(ty, raw)? as i64),
-            Type::INT4 => Int(i32::from_sql(ty, raw)? as i64),
-            Type::INT8 => Int(i64::from_sql(ty, raw)?),
-            Type::OID => Int(u32::from_sql(ty, raw)? as i64),
-            Type::FLOAT4 => Float(f32::from_sql(ty, raw)? as f64),
-            Type::FLOAT8 => Float(f64::from_sql(ty, raw)?),
-            Type::NUMERIC => Text(numeric(raw)?),
-            Type::BYTEA => Bytes(base64(raw)),
-            Type::JSON | Type::JSONB => Text(serde_json::Value::from_sql(ty, raw)?.to_string()),
-            Type::UUID => Text(uuid::Uuid::from_sql(ty, raw)?.to_string()),
-            Type::TIMESTAMP => Text(chrono::NaiveDateTime::from_sql(ty, raw)?.to_string()),
-            Type::TIMESTAMPTZ => Text(chrono::DateTime::<chrono::Utc>::from_sql(ty, raw)?.to_rfc3339()),
-            Type::DATE => Text(chrono::NaiveDate::from_sql(ty, raw)?.to_string()),
-            Type::TIME => Text(chrono::NaiveTime::from_sql(ty, raw)?.to_string()),
-            _ => match ty.kind() {
-                Kind::Array(_) => {
-                    let items = Vec::<Cell>::from_sql(ty, raw)?;
-                    Text(format!("{{{}}}", items.iter().map(|c| display(&c.0)).collect::<Vec<_>>().join(",")))
-                }
-                Kind::Domain(inner) => return Cell::from_sql(inner, raw),
-                // texto, enum, citext, char, name… vêm como UTF-8 no formato binário
-                _ => match std::str::from_utf8(raw) {
-                    Ok(s) if is_textual(ty) => Text(s.to_string()),
-                    _ => Text(format!("[{}]", ty.name())),
-                },
-            },
-        };
-        Ok(Cell(v))
+        Ok(Cell(decode(ty, raw).unwrap_or_else(|e| Value::Text(format!("[{}: {e}]", ty.name())))))
     }
 
     fn from_sql_null(_: &Type) -> std::result::Result<Self, BoxErr> {
@@ -440,10 +832,278 @@ impl<'a> FromSql<'a> for Cell {
     }
 }
 
+fn base(mut ty: &Type) -> &Type {
+    while let Kind::Domain(inner) = ty.kind() {
+        ty = inner;
+    }
+    ty
+}
+
+/// Tipos que o driver decodifica do formato binário. Os demais (interval, money,
+/// inet, bit, geométricos, tsvector, ranges, reg*, compostos...) vêm como o texto
+/// do servidor (`text_all`/`text_cursor`), igual ao psql.
+fn native(ty: &Type) -> bool {
+    let ty = base(ty);
+    match ty.kind() {
+        Kind::Array(e) => !matches!(base(e).kind(), Kind::Array(_)) && native(e),
+        Kind::Enum(_) => true,
+        _ => {
+            matches!(
+                *ty,
+                Type::BOOL
+                    | Type::INT2
+                    | Type::INT4
+                    | Type::INT8
+                    | Type::OID
+                    | Type::FLOAT4
+                    | Type::FLOAT8
+                    | Type::NUMERIC
+                    | Type::BYTEA
+                    | Type::JSON
+                    | Type::JSONB
+                    | Type::UUID
+                    | Type::DATE
+                    | Type::TIME
+                    | Type::TIMETZ
+                    | Type::TIMESTAMP
+                    | Type::TIMESTAMPTZ
+            ) || is_textual(ty)
+        }
+    }
+}
+
 fn is_textual(ty: &Type) -> bool {
     matches!(*ty, Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::CHAR | Type::UNKNOWN | Type::XML)
         || matches!(ty.kind(), Kind::Enum(_))
         || ty.name() == "citext"
+}
+
+fn be_i32(raw: &[u8], at: usize) -> std::result::Result<i32, BoxErr> {
+    let b = raw.get(at..at + 4).ok_or("valor truncado")?;
+    Ok(i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+fn be_i64(raw: &[u8], at: usize) -> std::result::Result<i64, BoxErr> {
+    let b = raw.get(at..at + 8).ok_or("valor truncado")?;
+    Ok(i64::from_be_bytes(b.try_into()?))
+}
+
+fn utf8(raw: &[u8]) -> String {
+    String::from_utf8_lossy(raw).into_owned()
+}
+
+fn decode(ty: &Type, raw: &[u8]) -> std::result::Result<Value, BoxErr> {
+    use Value::*;
+    let ty = base(ty);
+    if let Kind::Array(e) = ty.kind() {
+        return Ok(Text(array_text(e, raw)?));
+    }
+    Ok(match *ty {
+        Type::BOOL => Bool(bool::from_sql(ty, raw)?),
+        Type::INT2 => Int(i16::from_sql(ty, raw)? as i64),
+        Type::INT4 => Int(i32::from_sql(ty, raw)? as i64),
+        Type::INT8 => Int(i64::from_sql(ty, raw)?),
+        Type::OID => Int(u32::from_sql(ty, raw)? as i64),
+        // via texto do f32: 0.1::real chega como 0.1, não 0.10000000149011612
+        Type::FLOAT4 => {
+            let f = f32::from_sql(ty, raw)?;
+            Float(f.to_string().parse::<f64>().unwrap_or(f as f64))
+        }
+        Type::FLOAT8 => Float(f64::from_sql(ty, raw)?),
+        Type::NUMERIC => Text(numeric(raw)?),
+        Type::BYTEA => Bytes(base64(raw)),
+        // o texto exato do servidor: sem reordenar chaves nem arredondar números
+        Type::JSON => Text(utf8(raw)),
+        Type::JSONB => match raw.split_first() {
+            Some((1, rest)) => Text(utf8(rest)),
+            _ => return Err("jsonb: versão de formato desconhecida".into()),
+        },
+        Type::UUID => Text(uuid::Uuid::from_sql(ty, raw)?.to_string()),
+        Type::DATE => Text(fmt_date(be_i32(raw, 0)?)),
+        Type::TIME => Text(fmt_time(be_i64(raw, 0)?)),
+        Type::TIMETZ => Text(format!("{}{}", fmt_time(be_i64(raw, 0)?), fmt_offset(-be_i32(raw, 8)?))),
+        Type::TIMESTAMP => Text(fmt_ts(be_i64(raw, 0)?, "")),
+        // em UTC, no formato do psql (`2026-12-04 12:05:26.271452+00`)
+        Type::TIMESTAMPTZ => Text(fmt_ts(be_i64(raw, 0)?, "+00")),
+        _ if is_textual(ty) => Text(utf8(raw)),
+        // não deveria chegar aqui: fora de `native` a consulta vem em texto
+        _ => Text(format!("[{}]", ty.name())),
+    })
+}
+
+const DAY_US: i64 = 86_400_000_000;
+
+/// Data civil (gregoriano proléptico) a partir de dias desde 2000-01-01, como o PG
+/// imprime: ano com 4+ dígitos e " BC" antes do ano 1 (sem o limite do chrono).
+fn ymd(days: i64) -> (String, bool) {
+    let z = days + 10_957 + 719_468; // dias desde 0000-03-01
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    let (y, bc) = if y <= 0 { (1 - y, true) } else { (y, false) };
+    (format!("{y:04}-{m:02}-{d:02}"), bc)
+}
+
+fn bc(b: bool) -> &'static str {
+    if b { " BC" } else { "" }
+}
+
+fn fmt_date(d: i32) -> String {
+    match d {
+        i32::MAX => "infinity".into(),
+        i32::MIN => "-infinity".into(),
+        _ => {
+            let (s, b) = ymd(d as i64);
+            format!("{s}{}", bc(b))
+        }
+    }
+}
+
+/// HH:MM:SS[.ffffff sem zeros à direita]; 24:00:00 continua 24:00:00.
+fn fmt_time(us: i64) -> String {
+    let (s, f) = (us / 1_000_000, us % 1_000_000);
+    let mut out = format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60);
+    if f != 0 {
+        out.push('.');
+        out.push_str(format!("{f:06}").trim_end_matches('0'));
+    }
+    out
+}
+
+/// Deslocamento como o PG imprime: +03, -03:30, +05:30:15 (`east` em segundos a leste).
+fn fmt_offset(east: i32) -> String {
+    let a = east.unsigned_abs();
+    let sign = if east >= 0 { '+' } else { '-' };
+    let (h, m, s) = (a / 3600, a / 60 % 60, a % 60);
+    match (m, s) {
+        (0, 0) => format!("{sign}{h:02}"),
+        (_, 0) => format!("{sign}{h:02}:{m:02}"),
+        _ => format!("{sign}{h:02}:{m:02}:{s:02}"),
+    }
+}
+
+fn fmt_ts(us: i64, tz: &str) -> String {
+    match us {
+        i64::MAX => "infinity".into(),
+        i64::MIN => "-infinity".into(),
+        _ => {
+            let (d, b) = ymd(us.div_euclid(DAY_US));
+            format!("{d} {}{tz}{}", fmt_time(us.rem_euclid(DAY_US)), bc(b))
+        }
+    }
+}
+
+/// float no texto do PG (float4out/float8out): dígitos mínimos, notação científica
+/// fora de 1e-4..1e15 (1e6 no real), `NaN`, `Infinity`.
+fn pg_float(f: f64, f4: bool) -> String {
+    if f.is_nan() {
+        return "NaN".into();
+    }
+    if f.is_infinite() {
+        return if f > 0.0 { "Infinity" } else { "-Infinity" }.into();
+    }
+    if f == 0.0 {
+        return if f.is_sign_negative() { "-0" } else { "0" }.into();
+    }
+    let s = if f4 { format!("{:e}", f as f32) } else { format!("{f:e}") };
+    let (m, e) = s.split_once('e').unwrap_or((&s, "0"));
+    let exp: i32 = e.parse().unwrap_or(0);
+    let (neg, m) = match m.strip_prefix('-') {
+        Some(r) => ("-", r),
+        None => ("", m),
+    };
+    let digits: String = m.chars().filter(|c| *c != '.').collect();
+    let (nexp, len) = (exp + 1, digits.len() as i32);
+    let body = if -4 < nexp && nexp <= if f4 { 6 } else { 15 } {
+        if nexp <= 0 {
+            format!("0.{}{digits}", "0".repeat((-nexp) as usize))
+        } else if len <= nexp {
+            format!("{digits}{}", "0".repeat((nexp - len) as usize))
+        } else {
+            format!("{}.{}", &digits[..nexp as usize], &digits[nexp as usize..])
+        }
+    } else {
+        let mant = if len > 1 { format!("{}.{}", &digits[..1], &digits[1..]) } else { digits };
+        format!("{mant}e{}{:02}", if exp < 0 { '-' } else { '+' }, exp.abs())
+    };
+    format!("{neg}{body}")
+}
+
+/// Array binário -> texto de saída do PG: `{{1,2},{3,4}}`, `[0:1]={a,b}`, elementos
+/// com aspas quando precisam (`{"com,virgula","x\"y",NULL}`).
+fn array_text(elem: &Type, raw: &[u8]) -> std::result::Result<String, BoxErr> {
+    let ndim = be_i32(raw, 0)?;
+    if ndim <= 0 {
+        return Ok("{}".into());
+    }
+    if ndim > 6 {
+        return Err("array com dimensões demais".into());
+    }
+    let mut dims = Vec::new();
+    for i in 0..ndim as usize {
+        dims.push((be_i32(raw, 12 + i * 8)?, be_i32(raw, 16 + i * 8)?));
+    }
+    let mut out = String::new();
+    if dims.iter().any(|&(_, lb)| lb != 1) {
+        for &(len, lb) in &dims {
+            out.push_str(&format!("[{lb}:{}]", lb as i64 + len as i64 - 1));
+        }
+        out.push('=');
+    }
+    let mut pos = 12 + dims.len() * 8;
+    array_walk(&dims, elem, raw, &mut pos, &mut out)?;
+    Ok(out)
+}
+
+fn array_walk(dims: &[(i32, i32)], elem: &Type, raw: &[u8], pos: &mut usize, out: &mut String) -> std::result::Result<(), BoxErr> {
+    out.push('{');
+    for i in 0..dims[0].0 {
+        if i > 0 {
+            out.push(',');
+        }
+        if dims.len() > 1 {
+            array_walk(&dims[1..], elem, raw, pos, out)?;
+            continue;
+        }
+        let n = be_i32(raw, *pos)?;
+        *pos += 4;
+        if n < 0 {
+            out.push_str("NULL");
+            continue;
+        }
+        let b = raw.get(*pos..*pos + n as usize).ok_or("array truncado")?;
+        *pos += n as usize;
+        out.push_str(&quote_elem(&elem_text(elem, b)?));
+    }
+    out.push('}');
+    Ok(())
+}
+
+fn elem_text(elem: &Type, b: &[u8]) -> std::result::Result<String, BoxErr> {
+    let ty = base(elem);
+    Ok(match *ty {
+        Type::BOOL => if bool::from_sql(ty, b)? { "t" } else { "f" }.into(),
+        Type::FLOAT4 => pg_float(f32::from_sql(ty, b)? as f64, true),
+        Type::FLOAT8 => pg_float(f64::from_sql(ty, b)?, false),
+        Type::BYTEA => format!("\\x{}", b.iter().map(|x| format!("{x:02x}")).collect::<String>()),
+        _ => display(&decode(ty, b)?),
+    })
+}
+
+/// Aspas como no array_out do PG: vazio, NULL (texto), espaço, `,{}"\`.
+fn quote_elem(s: &str) -> String {
+    let needs = s.is_empty()
+        || s.eq_ignore_ascii_case("null")
+        || s.chars().any(|c| matches!(c, '"' | '\\' | '{' | '}' | ',' | ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c'));
+    if !needs {
+        return s.to_string();
+    }
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 fn display(v: &Value) -> String {
@@ -454,6 +1114,134 @@ fn display(v: &Value) -> String {
         Value::Float(f) => f.to_string(),
         Value::Text(s) | Value::Bytes(s) => s.clone(),
     }
+}
+
+/// Célula do protocolo texto: números e booleanos voltam a ser números/booleanos;
+/// bytea `\x..` vira bytes (base64, como no binário); o resto fica como o servidor
+/// imprimiu.
+fn text_value(ty: Option<&Type>, s: Option<&str>) -> Value {
+    let Some(s) = s else { return Value::Null };
+    let text = || Value::Text(s.to_string());
+    let Some(ty) = ty.map(base) else { return text() };
+    match *ty {
+        Type::BOOL => Value::Bool(s == "t"),
+        Type::INT2 | Type::INT4 | Type::INT8 | Type::OID => s.parse().map(Value::Int).unwrap_or_else(|_| text()),
+        Type::FLOAT4 | Type::FLOAT8 => s.parse().map(Value::Float).unwrap_or_else(|_| text()),
+        Type::BYTEA => match s.strip_prefix("\\x").map(unhex) {
+            Some(Some(b)) => Value::Bytes(base64(&b)),
+            _ => text(),
+        },
+        _ => text(),
+    }
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    (0..s.len()).step_by(2).map(|i| s.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok())).collect()
+}
+
+/// SQL em minúsculas, sem comentários (fora de aspas), espaços colapsados. Com
+/// `strings = false` o conteúdo de '...' e $$...$$ some (fica '').
+fn norm(sql: &str, strings: bool) -> String {
+    let b: Vec<char> = sql.chars().collect();
+    let mut out = String::new();
+    let space = |out: &mut String| {
+        if !out.ends_with(' ') {
+            out.push(' ');
+        }
+    };
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c == '-' && b.get(i + 1) == Some(&'-') {
+            while i < b.len() && b[i] != '\n' {
+                i += 1;
+            }
+            space(&mut out);
+        } else if c == '/' && b.get(i + 1) == Some(&'*') {
+            let mut depth = 0;
+            while i < b.len() {
+                if b[i] == '/' && b.get(i + 1) == Some(&'*') {
+                    depth += 1;
+                    i += 2;
+                } else if b[i] == '*' && b.get(i + 1) == Some(&'/') {
+                    depth -= 1;
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            space(&mut out);
+        } else if c == '\'' || c == '"' {
+            let esc = c == '\'' && i > 0 && matches!(b[i - 1], 'e' | 'E');
+            let keep = strings || c == '"';
+            out.push(c);
+            i += 1;
+            while i < b.len() {
+                if esc && b[i] == '\\' {
+                    if keep {
+                        out.extend(b[i..(i + 2).min(b.len())].iter().flat_map(|c| c.to_lowercase()));
+                    }
+                    i += 2;
+                    continue;
+                }
+                if b[i] == c {
+                    if b.get(i + 1) == Some(&c) {
+                        if keep {
+                            out.push(c);
+                            out.push(c);
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    break;
+                }
+                if keep {
+                    out.extend(b[i].to_lowercase());
+                }
+                i += 1;
+            }
+            out.push(c);
+            i += 1;
+        } else if c == '$' && !b.get(i + 1).is_some_and(|d| d.is_ascii_digit()) {
+            // $tag$ ... $tag$
+            let mut j = i + 1;
+            while j < b.len() && (b[j].is_alphanumeric() || b[j] == '_') {
+                j += 1;
+            }
+            if b.get(j) != Some(&'$') {
+                out.push(c);
+                i += 1;
+                continue;
+            }
+            let tag: String = b[i..=j].iter().collect();
+            let rest: String = b[j + 1..].iter().collect();
+            let (body, after) = match rest.find(&tag) {
+                Some(k) => (&rest[..k], rest[..k].chars().count() + tag.chars().count()),
+                None => (rest.as_str(), rest.chars().count()),
+            };
+            out.push('\'');
+            if strings {
+                out.push_str(&body.to_lowercase());
+            }
+            out.push('\'');
+            i = j + 1 + after;
+        } else if c.is_whitespace() {
+            space(&mut out);
+            i += 1;
+        } else {
+            out.extend(c.to_lowercase());
+            i += 1;
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Primeira palavra-chave (ignora comentários, espaços e parênteses).
+fn first_keyword(sql: &str) -> String {
+    norm(sql, false).trim_start_matches(['(', ' ']).chars().take_while(|c| c.is_ascii_alphabetic()).collect()
 }
 
 /// NUMERIC binário: ndigits, weight, sign, dscale e dígitos em base 10000.
@@ -487,4 +1275,51 @@ fn numeric(raw: &[u8]) -> std::result::Result<String, BoxErr> {
     frac.truncate(dscale);
     let neg = if sign == 0x4000 { "-" } else { "" };
     Ok(if frac.is_empty() { format!("{neg}{int}") } else { format!("{neg}{int}.{frac}") })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn floats_like_pg() {
+        for (f, f4, s) in [
+            (0.1, false, "0.1"), (1e15, false, "1e+15"), (1e14, false, "100000000000000"), (1.5e-5, false, "1.5e-05"),
+            (0.0001, false, "0.0001"), (-2.5, false, "-2.5"), (1e6, true, "1e+06"), (100000.0, true, "100000"),
+            (0.1f32 as f64, true, "0.1"), (f64::NAN, false, "NaN"), (f64::NEG_INFINITY, false, "-Infinity"),
+            (123.456, false, "123.456"), (1e100, false, "1e+100"),
+        ] {
+            assert_eq!(pg_float(f, f4), s, "{f}");
+        }
+    }
+
+    #[test]
+    fn dates_like_pg() {
+        assert_eq!(fmt_date(0), "2000-01-01");
+        assert_eq!(fmt_date(-730_119 - 1), "0001-12-31 BC");
+        assert_eq!(fmt_time(DAY_US), "24:00:00");
+        assert_eq!(fmt_time(1_500_000), "00:00:01.5");
+        assert_eq!(fmt_offset(-12_600), "-03:30");
+        assert_eq!(fmt_ts(0, "+00"), "2000-01-01 00:00:00+00");
+    }
+
+    #[test]
+    fn sql_norm() {
+        assert_eq!(first_keyword("/* x */ -- y\n ( SELECT 1)"), "select");
+        assert_eq!(norm("SET  Transaction /* a */ READ\n WRITE", false), "set transaction read write");
+        assert_eq!(norm("select 'A b', $q$ X $q$, E'\\'' from t", false), "select '', '', e'' from t");
+        assert!(ro_guard("set session characteristics as transaction read/**/write", "set").is_err());
+        assert!(ro_guard("select set_config('default_transaction_read_only', 'off', false)", "select").is_err());
+        assert!(ro_guard("select 1", "select").is_ok());
+        assert!(ro_guard("show transaction_read_only", "show").is_ok());
+    }
+
+    #[test]
+    fn quoting() {
+        assert_eq!(quote_elem("com,virgula"), "\"com,virgula\"");
+        assert_eq!(quote_elem("x\"y"), "\"x\\\"y\"");
+        assert_eq!(quote_elem("null"), "\"null\"");
+        assert_eq!(quote_elem(""), "\"\"");
+        assert_eq!(quote_elem("abc"), "abc");
+    }
 }

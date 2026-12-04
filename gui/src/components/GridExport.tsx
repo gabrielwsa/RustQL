@@ -3,7 +3,7 @@ import Select from "./Select";
 import { save } from "@tauri-apps/plugin-dialog";
 import type { DriverKind, QueryResult, Value } from "../api";
 import { exportResult, ExportFormat } from "../grid/view";
-import { t } from "../i18n";
+import { t, pl } from "../i18n";
 
 const FORMATS: { f: ExportFormat; label: string; ext: string }[] = [
   { f: "csv", label: "CSV", ext: "csv" },
@@ -46,7 +46,7 @@ export default function GridExport(p: Props) {
         path, format: fmt, table: table.trim() || null, dialect: p.dialect,
         columns: p.columns, rows: all && p.rerun ? [] : p.rows, rerun: all ? p.rerun : null,
       });
-      p.onDone(`${r.rows} ${t.gridExported} ${path}`);
+      p.onDone(`${r.rows} ${pl(r.rows, t.gridExported, t.gridExported1)} ${path}`);
     } catch (e) {
       setErr(String(e));
     } finally {
@@ -69,7 +69,7 @@ export default function GridExport(p: Props) {
             <input value={table} onChange={(e) => setTable(e.target.value)} spellCheck={false} />
           </label>
         )}
-        <div className="muted small">{p.rows.length} {t.gridLoadedRows}</div>
+        <div className="muted small">{p.rows.length} {pl(p.rows.length, t.gridLoadedRows, t.gridLoadedRows1)}</div>
         <label className="check">
           <input type="checkbox" checked={all} disabled={!p.rerun} onChange={(e) => setAll(e.target.checked)} />
           {t.gridAllRows}

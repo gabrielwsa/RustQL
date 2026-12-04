@@ -46,7 +46,7 @@ export type Value =
   | { t: "null" }
   | { t: "bool"; v: boolean }
   | { t: "int"; v: number }
-  | { t: "float"; v: number }
+  | { t: "float"; v: number | "NaN" | "Infinity" | "-Infinity" }
   | { t: "text"; v: string }
   | { t: "bytes"; v: string };
 
@@ -56,6 +56,8 @@ export interface QueryResult {
   affected: number | null;
   has_more: boolean;
   elapsed_ms: number;
+  /** avisos do servidor (PRINT, RAISE NOTICE) e "só o 1º conjunto de resultados aparece" */
+  notices?: string[];
 }
 
 export interface Statement { text: string; start: number; end: number }
@@ -84,12 +86,16 @@ export const api = {
   disconnect: (id: string) => invoke<void>("disconnect", { id }),
   children: (id: string, path: string[]) => invoke<DbObject[]>("children", { id, path }),
   ddl: (id: string, path: string[]) => invoke<string>("ddl", { id, path }),
-  execute: (id: string, sql: string, fetchSize: number | null) =>
-    invoke<QueryResult>("execute", { id, sql, fetchSize }),
+  /** `fragments`: WHERE/ORDER BY da aba de dados, conferidos no backend (um pedaço só cada) */
+  execute: (id: string, sql: string, fetchSize: number | null, fragments?: string[]) =>
+    invoke<QueryResult>("execute", { id, sql, fetchSize, fragments: fragments ?? null }),
   cancel: (id: string) => invoke<void>("cancel", { id }),
-  splitSql: (script: string) => invoke<Statement[]>("split_sql", { script }),
-  statementAt: (script: string, offset: number) =>
-    invoke<Statement | null>("statement_at", { script, offset }),
+  /** `driver`: regras do dialeto (GO, DELIMITER, `\` só no MySQL, [ ] do SQL Server) */
+  splitSql: (script: string, driver?: DriverKind | null) => invoke<Statement[]>("split_sql", { script, driver: driver ?? null }),
+  /** só leitura no dialeto (mesma regra do perfil bloqueado no backend) */
+  sqlReadOnly: (sqls: string[], driver?: DriverKind | null) => invoke<boolean>("sql_read_only", { sqls, driver: driver ?? null }),
+  statementAt: (script: string, offset: number, driver?: DriverKind | null) =>
+    invoke<Statement | null>("statement_at", { script, offset, driver: driver ?? null }),
 };
 
 /** offset em bytes UTF-8 (o Rust conta bytes, o editor conta UTF-16) */

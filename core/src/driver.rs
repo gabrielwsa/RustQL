@@ -70,6 +70,13 @@ pub trait Session: Send {
         Err(Error::Database("transação do driver não suportada".into()))
     }
 
+    /// Há transação aberta pelo usuário nesta sessão (BEGIN/START TRANSACTION no
+    /// editor)? `Ok(None)`: o driver não sabe dizer. Usado para as gravações do grid
+    /// não confirmarem nem desfazerem o trabalho do usuário (SAVEPOINT ou recusa).
+    async fn in_transaction(&mut self) -> Result<Option<bool>> {
+        Ok(None)
+    }
+
     /// Encerra a conexão; a sessão não deve ser usada depois.
     async fn close(&mut self) -> Result<()>;
 }

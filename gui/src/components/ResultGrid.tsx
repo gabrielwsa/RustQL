@@ -6,7 +6,7 @@ import { save, settings, subscribe } from "../settings";
 import { useContext, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { TabIdContext } from "../tabctx";
 import { api, DriverKind, QueryResult, Value } from "../api";
-import { t } from "../i18n";
+import { t, pl } from "../i18n";
 import { cellText, CopyFormat, countSql, formatRows, isQuerySql, plain, sourceTable } from "../grid/format";
 import {
   buildView, FilterOp, inRects, norm, parseTsv, readClipboard, Rect, selectionAxes, Sort, SortDir, ValueFilter, writeClipboard,
@@ -424,7 +424,7 @@ export default function ResultGrid(props: Props) {
     }
     try {
       await writeClipboard(formatRows(fmt, s.names, s.rows, { dialect, table: tableName, header }));
-      flash(`${t.gridCopied}: ${s.rows.length} ${t.rows}`);
+      flash(`${t.gridCopied}: ${s.rows.length} ${pl(s.rows.length, t.rows, t.rows1)}`);
     } catch {
       flash(t.gridCopyFail, true);
     }
@@ -761,7 +761,7 @@ export default function ResultGrid(props: Props) {
         rep = await editApi.apply(connId, s, true);
       }
       discard();
-      toast(`${rep.applied} ${t.geSaved}${nDeleted ? ` - ${nDeleted} ${t.geDeletedN}` : ""}${rep.transactional ? "" : ` (${t.trWasNoTx})`}`);
+      toast(`${rep.applied} ${pl(rep.applied, t.geSaved, t.geSaved1)}${nDeleted ? ` - ${nDeleted} ${t.geDeletedN}` : ""}${rep.in_user_tx ? ` (${t.geInUserTx})` : rep.transactional ? "" : ` (${t.trWasNoTx})`}`, rep.in_user_tx ? 6000 : undefined);
       // relê a consulta para mostrar o que ficou no banco
       try {
         const fresh = await api.execute(connId, sql, r.has_more ? Math.max(r.rows.length, 200) : null);
@@ -1212,7 +1212,7 @@ export default function ResultGrid(props: Props) {
   }, [base]);
 
   if (ncols === 0) {
-    return <p className="pad">{r.affected ?? 0} {t.affected} ({fmtMs(r.elapsed_ms)})</p>;
+    return <p className="pad">{r.affected ?? 0} {pl(r.affected ?? 0, t.affected, t.affected1)} ({fmtMs(r.elapsed_ms)})</p>;
   }
 
   const first = Math.max(0, Math.floor(top / ROW_H) - OVERSCAN);
@@ -1539,7 +1539,7 @@ export default function ResultGrid(props: Props) {
       })()}
       {pending > 0 && (
         <div className="edit-bar">
-          <span className="edit-count">{pending} {t.geChanges}</span>
+          <span className="edit-count">{pending} {pl(pending, t.geChanges, t.geChanges1)}</span>
           <button disabled={saving} onClick={showScript}>{"\uf121"} {t.geScript}</button>
           <span className="spacer" />
           <button disabled={saving} onClick={discard}>{"\uf0e2"} {t.geDiscard}</button>
@@ -1553,7 +1553,7 @@ export default function ResultGrid(props: Props) {
           <button className="gf-refresh" disabled={busy} title={withKey(t.kRefresh, "grid.refresh")} onClick={refresh}>{"\uf021"} {t.gridReload}</button>
         )}
         <span>
-          {filtered ? `${view.length} ${t.gridOf} ${r.rows.length}${r.has_more ? "+" : ""}` : `${r.rows.length}${r.has_more ? "+" : ""}`} {t.rows} - {fmtMs(r.elapsed_ms)}
+          {filtered ? `${view.length} ${t.gridOf} ${r.rows.length}${r.has_more ? "+" : ""}` : `${r.rows.length}${r.has_more ? "+" : ""}`} {pl(filtered ? view.length : r.has_more ? 2 : r.rows.length, t.rows, t.rows1)} - {fmtMs(r.elapsed_ms)}
         </span>
         {r.has_more && (
           <>
@@ -1563,7 +1563,7 @@ export default function ResultGrid(props: Props) {
           </>
         )}
         {/* total que a consulta devolve: tudo carregado = linhas na tela; senão COUNT(*) automático */}
-        {!r.has_more && !count && <span className="count">{t.gridTotal}: {r.rows.length.toLocaleString()} {t.rows}</span>}
+        {!r.has_more && !count && <span className="count">{t.gridTotal}: {r.rows.length.toLocaleString()} {pl(r.rows.length, t.rows, t.rows1)}</span>}
         {count && !count.err && <span className="count">{count.text}</span>}
         {note && !note.err && <span>{note.text}</span>}
         <PageSize />

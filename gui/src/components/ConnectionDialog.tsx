@@ -133,6 +133,10 @@ export default function ConnectionDialog({ initial, drivers, onSave, onClose }: 
 
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
+    // nada de conexão vazia: SQLite precisa do arquivo; os outros, de servidor e usuário
+    const missing = c.driver === "sqlite" ? (!c.database.trim() ? t.cdNeedFile : null)
+      : !c.host.trim() ? t.cdNeedHost : !c.user.trim() ? t.cdNeedUser : null;
+    if (missing) { setMsg({ ok: false, text: missing }); return; }
     onSave(final(), password || undefined, sshPassword || undefined);
   };
 

@@ -22,7 +22,8 @@ export type DdlOp =
   | { op: "add_column"; schema: S; table: string; column: ColumnDef }
   | { op: "drop_column"; schema: S; table: string; column: string; cascade: boolean }
   | { op: "rename_column"; schema: S; table: string; column: string; new_name: string }
-  | { op: "alter_column"; schema: S; table: string; from: ColumnDef; to: ColumnDef; from_type: S; extra: S }
+  | { op: "alter_column"; schema: S; table: string; from: ColumnDef; to: ColumnDef; from_type: S; extra: S;
+      from_charset?: S; from_collation?: S; generation_expr?: S }
   | { op: "rename_table"; schema: S; table: string; new_name: string }
   | { op: "set_table_prop"; schema: S; table: string; prop: string; value: S }
   | { op: "drop_table"; schema: S; name: string; view: boolean; cascade: boolean }

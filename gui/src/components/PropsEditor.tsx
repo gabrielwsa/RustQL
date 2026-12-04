@@ -2,7 +2,7 @@ import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, ConnectionConfig } from "../api";
 import { Entity, humanSize } from "../entity/api";
-import { t } from "../i18n";
+import { t, pl } from "../i18n";
 import { DdlOp, joinScript, objectsApi } from "../objects/api";
 import { policyOf } from "../profiles";
 import { policyCheck } from "./Confirm";
@@ -192,7 +192,7 @@ export default function PropsEditor({ conn, ent, path, onApplied, onRenamed }: P
       {(ops.length > 0 || runErr) && (
         <>
           <div className="ce-bar">
-            <span className="ce-count">{t.ceChanges.replace("{0}", String(ops.length))}</span>
+            <span className="ce-count">{pl(ops.length, t.ceChanges, t.ceChanges1).replace("{0}", String(ops.length))}</span>
             <span className="grow" />
             <button type="button" disabled={busy} onClick={() => { setPend({}); setRunErr(null); }}>{t.ceDiscard}</button>
             <button type="button" className="primary" disabled={!stmts.length || !!genErr || busy} onClick={apply}>

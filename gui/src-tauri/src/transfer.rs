@@ -154,8 +154,7 @@ pub async fn transfer_plan(state: tauri::State<'_, AppState>, source: Source, ta
         .columns
         .iter()
         .map(|c| {
-            let (n, p) = tr::target_type(dialect, tr::classify_from(src_cfg.driver, &c.data_type));
-            let dst_type = if p.is_empty() { n } else { format!("{n}({p})") };
+            let dst_type = tr::suggest_type(src_cfg.driver, dialect, &c.data_type);
             let (dst_name, skip) = match &existing {
                 Some(e) => match e.columns.iter().find(|d| d.name.eq_ignore_ascii_case(&c.name)) {
                     Some(d) => (d.name.clone(), false),
@@ -175,6 +174,8 @@ pub async fn transfer_plan(state: tauri::State<'_, AppState>, source: Source, ta
             return Err(Error::Database(format!("nenhuma coluna de {} existe em {}", ent.name, e.name)));
         }
     }
+    let used_types: Vec<&str> = ent.columns.iter().zip(&columns).filter(|(_, m)| !m.skip).map(|(c, _)| c.data_type.as_str()).collect();
+    warnings.extend(tr::plan_notes(src_cfg.driver, dialect, &used_types));
     let order: Vec<String> = ent.columns.iter().filter(|c| c.pk).map(|c| c.name.clone()).collect();
     if order.is_empty() {
         warnings.push("a origem não tem chave primária: as linhas são lidas de uma vez (tabelas muito grandes usam mais memória)".into());
@@ -271,6 +272,9 @@ pub struct Report {
     pub elapsed_ms: u64,
     pub created: bool,
     pub transactional: bool,
+    /// o destino tinha transação aberta pelo usuário (BEGIN no editor): a cópia rodou
+    /// num SAVEPOINT e NÃO foi confirmada; fica pendente do COMMIT do usuário
+    pub in_user_tx: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -360,16 +364,20 @@ async fn run(
     // destino preso durante a cópia toda (transação); origem por página
     let mut dst = dst_arc.lock().await;
 
+    // o editor usa a mesma sessão: transação aberta pelo usuário vira SAVEPOINT (sem
+    // COMMIT dele). No MySQL o CREATE TABLE faria COMMIT implícito do trabalho dele.
+    let user_tx = !target.no_tx && dst.in_transaction().await? == Some(true);
+    if user_tx && !create.is_empty() && matches!(dk, DriverKind::MySql | DriverKind::MariaDb) {
+        return Err(Error::Database(
+            "há uma transação aberta no editor desta conexão e o CREATE TABLE do MySQL faria COMMIT dela: faça COMMIT ou ROLLBACK antes, ou copie para uma tabela existente".into(),
+        ));
+    }
     for sql in &create {
         dst.execute(sql, None).await?;
     }
     let created = !create.is_empty();
     // sempre com transação, a não ser que o usuário tenha aceitado sem (tabela sem journal no IBM i)
-    let tx = if target.no_tx { None } else { edit::transaction(dk) };
-    let driver_tx = !target.no_tx && tx.is_none() && dst.tx_begin().await.map_err(|e| journal_hint(dk, e))?;
-    if let Some((begin, _, _)) = tx {
-        dst.execute(begin, None).await?;
-    }
+    let mode = edit::tx_open(dst.as_mut(), dk, target.no_tx).await.map_err(|e| journal_hint(dk, e))?;
     let body = async {
         if target.mode == Mode::Replace {
             dst.execute(&format!("DELETE FROM {tref}"), None).await?;
@@ -387,7 +395,7 @@ async fn run(
                 None => dst.execute(&q, None).await?,
             };
             let n = page.rows.len() as u64;
-            for ins in tr::insert_batches(dk, &tref, &names, &cats, &page.rows, BATCH_ROWS, BATCH_BYTES) {
+            for ins in tr::insert_batches(dk, &tref, &names, &cats, &page.rows, BATCH_ROWS, BATCH_BYTES)? {
                 if stop.load(Ordering::Relaxed) {
                     return Err(Error::Database("cópia cancelada".into()));
                 }
@@ -406,25 +414,20 @@ async fn run(
         }
     };
     let res: Result<u64> = body.await.map_err(|e| journal_hint(dk, e));
-    let extra = if created { " (a tabela criada continua no destino, vazia)" } else { "" };
-    match (res, tx, driver_tx) {
-        (Ok(rows), Some((_, commit, _)), _) => {
-            dst.execute(commit, None).await?;
-            Ok(Report { rows, elapsed_ms: 0, created, transactional: true })
+    let extra = if created && !mode.in_user_tx() { " (a tabela criada continua no destino, vazia)" } else { "" };
+    let transactional = mode.transactional();
+    let in_user_tx = mode.in_user_tx();
+    match res {
+        Ok(rows) => {
+            edit::tx_close(dst.as_mut(), mode, true).await.map_err(|e| journal_hint(dk, e))?;
+            Ok(Report { rows, elapsed_ms: 0, created, transactional, in_user_tx })
         }
-        (Ok(rows), None, true) => {
-            dst.tx_end(true).await.map_err(|e| journal_hint(dk, e))?;
-            Ok(Report { rows, elapsed_ms: 0, created, transactional: true })
+        Err(e) if !transactional => {
+            Err(Error::Database(format!("{e}; sem transação: as linhas já apagadas/inseridas continuam assim no destino")))
         }
-        (Ok(rows), None, false) => Ok(Report { rows, elapsed_ms: 0, created, transactional: false }),
-        (Err(e), Some((_, _, rollback)), _) => {
-            let _ = dst.execute(rollback, None).await;
-            Err(Error::Database(format!("{e}; nada foi gravado{extra}")))
-        }
-        (Err(e), None, true) => match dst.tx_end(false).await {
-            Ok(()) => Err(Error::Database(format!("{e}; nada foi gravado{extra}"))),
+        Err(e) => match edit::tx_close(dst.as_mut(), mode, false).await {
+            Ok(()) => Err(Error::Database(format!("{e}; {}{extra}", edit::undone_note(mode, true)))),
             Err(r) => Err(Error::Database(format!("{e}; o ROLLBACK também falhou ({r}): confira o destino"))),
         },
-        (Err(e), None, false) => Err(Error::Database(format!("{e}; sem transação: as linhas já apagadas/inseridas continuam assim no destino"))),
     }
 }

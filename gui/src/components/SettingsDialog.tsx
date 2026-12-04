@@ -142,7 +142,9 @@ interface DialogProps {
 }
 
 export default function SettingsDialog({ onClose, conns = [], onConnsChanged }: DialogProps) {
-  const original = settings();
+  // o original é lido UMA vez: a pré-visualização já grava, e reler a cada render
+  // fazia o Cancelar "restaurar" o valor novo
+  const [original] = useState<Settings>(() => settings());
   const [s, setS] = useState<Settings>(original);
   const [tab, setTab] = useState("appearance");
   // pré-visualiza na hora; Cancelar volta ao que era

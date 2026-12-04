@@ -32,7 +32,7 @@
 .record-nav { display: flex; align-items: center; gap: 8px; padding: 3px 6px; border-bottom: 1px solid var(--line); font-size: calc(var(--ui-font, 14px) - 1px); }
 .record-nav button { padding: 0 8px; font-size: calc(var(--ui-font, 14px) - 1px); }
 .grid.record th { position: static; text-align: right; color: var(--accent); background: var(--panel); }
-.grid.record td { max-width: 800px; }
+.grid.record td { max-width: 800px; text-align: left; }
 .grid.record tr.active th { color: var(--fg); }
 
 .value-panel { width: 360px; flex: none; border-left: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; }

@@ -5,7 +5,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { save } from "@tauri-apps/plugin-dialog";
 import { api, ConnectionConfig, DbObject, qualifiedName } from "../api";
 import { exportResult, ExportFormat } from "../grid/view";
-import { t } from "../i18n";
+import { t, pl } from "../i18n";
 import { policyCheck } from "../components/Confirm";
 import Spinner from "../components/Spinner";
 import { fmtMs } from "../components/ResultGrid";
@@ -207,7 +207,7 @@ export default function TransferDialog({ source, conns, connected, onClose, onDo
     setRun({ job: "", done: 0, t0: performance.now() });
     try {
       const r = await exportResult({ path, format: fmt, table: tbl, dialect: src.driver, columns: [], rows: [], rerun: { id: src.id, sql } });
-      setFileMsg(`${r.rows.toLocaleString()} ${t.gridExported} ${path}`);
+      setFileMsg(`${r.rows.toLocaleString()} ${pl(r.rows, t.gridExported, t.gridExported1)} ${path}`);
     } catch (e) {
       setRunErr(String(e));
     } finally {
@@ -296,7 +296,7 @@ export default function TransferDialog({ source, conns, connected, onClose, onDo
               <input className="grow" value={filter} disabled={!!run} spellCheck={false} placeholder={t.trFilterPh}
                 onChange={(e) => setFilter(e.target.value)} />
               <span className="tr-total">
-                {loading ? <Spinner size={13} /> : total != null ? `${total.toLocaleString()} ${t.rows}` : ""}
+                {loading ? <Spinner size={13} /> : total != null ? `${total.toLocaleString()} ${pl(total, t.rows, t.rows1)}` : ""}
               </span>
             </F>
           </div>
@@ -372,7 +372,7 @@ export default function TransferDialog({ source, conns, connected, onClose, onDo
         )}
         {report && (
           <p className="tr-done">
-            {"\uf00c"} {report.rows.toLocaleString()} {t.trCopied} {fmtMs(report.elapsed_ms)}
+            {"\uf00c"} {report.rows.toLocaleString()} {pl(report.rows, t.trCopied, t.trCopied1)} {fmtMs(report.elapsed_ms)}
             {report.created ? ` - ${t.trCreated}` : ""}
             {!report.transactional ? ` - ${t.trWasNoTx}` : ""}
           </p>

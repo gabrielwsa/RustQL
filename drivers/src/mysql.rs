@@ -1,4 +1,6 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use dbviwear_core::driver::{CancelHandle, Driver, Session};
@@ -44,13 +46,16 @@ impl Driver for MyDriver {
             .user(Some(cfg.user.clone()).filter(|u| !u.is_empty()))
             .pass(password.map(str::to_string))
             .db_name(Some(cfg.database.clone()).filter(|d| !d.is_empty()))
+            // UPDATE que não muda o valor conta a linha (como os outros bancos):
+            // sem isso o check_affected do grid vê 0 linhas e desfaz a gravação
+            .client_found_rows(true)
             .into();
         let mut conn = Conn::new(opts.clone()).await.map_err(my_err)?;
         if cfg.read_only {
             conn.query_drop("SET SESSION TRANSACTION READ ONLY").await.map_err(my_err)?;
         }
-        let cancel = Arc::new(MyCancel { opts, id: conn.id() });
-        Ok(Box::new(MySession { conn: Some(conn), cancel }))
+        let cancel = Arc::new(MyCancel { opts, id: conn.id(), requested: AtomicBool::new(false) });
+        Ok(Box::new(MySession { conn: Some(conn), cancel, read_only: cfg.read_only }))
     }
 }
 
@@ -58,20 +63,35 @@ impl Driver for MyDriver {
 struct MyCancel {
     opts: Opts,
     id: u32,
+    /// o usuário pediu cancelamento durante a consulta atual: `SELECT SLEEP(10)`
+    /// interrompido volta 1 sem erro, e isso não pode parecer sucesso
+    requested: AtomicBool,
 }
 
-#[async_trait]
-impl CancelHandle for MyCancel {
-    async fn cancel(&self) -> Result<()> {
+impl MyCancel {
+    async fn kill(&self) -> Result<()> {
         let mut c = Conn::new(self.opts.clone()).await.map_err(my_err)?;
         c.query_drop(format!("KILL QUERY {}", self.id)).await.map_err(my_err)?;
         c.disconnect().await.map_err(my_err)
     }
 }
 
+#[async_trait]
+impl CancelHandle for MyCancel {
+    async fn cancel(&self) -> Result<()> {
+        self.requested.store(true, Ordering::SeqCst);
+        self.kill().await
+    }
+}
+
+/// Passado o limite de linhas, quanto tempo ler o resto antes de mandar KILL QUERY
+/// (resultado pequeno termina antes; o KILL custa uma conexão a mais).
+const DRAIN_BEFORE_KILL: Duration = Duration::from_millis(50);
+
 pub struct MySession {
     conn: Option<Conn>,
     cancel: Arc<MyCancel>,
+    read_only: bool,
 }
 
 impl MySession {
@@ -87,6 +107,78 @@ impl MySession {
 
     async fn pairs(&mut self, sql: &str, params: Vec<String>) -> Result<Vec<(String, Option<String>)>> {
         self.c()?.exec(sql, params).await.map_err(my_err)
+    }
+
+    /// Roda o texto (pode ter várias instruções: o editor manda scripts). Mostra o
+    /// 1º conjunto com colunas; os demais são lidos e contados num aviso.
+    async fn run(&mut self, sql: &str, fetch_size: Option<usize>, cancel: &MyCancel) -> Result<QueryResult> {
+        let mut out = QueryResult::default();
+        let mut shown = false;
+        let (mut extra, mut affected, mut first, mut killed) = (0usize, 0u64, true, false);
+        let c = self.c()?;
+        let mut res = c.query_iter(sql).await.map_err(my_err)?;
+        loop {
+            let cols = match res.columns() {
+                Some(c) => c,
+                None if first => Arc::from(Vec::new()),
+                None => break,
+            };
+            first = false;
+            if cols.is_empty() {
+                // OK de INSERT/UPDATE/...: soma as linhas afetadas
+                affected += res.affected_rows();
+                while res.next().await.map_err(my_err)?.is_some() {}
+            } else if shown {
+                extra += 1;
+                while res.next().await.map_err(my_err)?.is_some() {}
+            } else {
+                shown = true;
+                out.columns = cols.iter().map(|c| Column { name: c.name_str().into_owned(), type_name: type_name(c) }).collect();
+                while let Some(row) = res.next().await.map_err(my_err)? {
+                    out.rows.push(row.unwrap().into_iter().zip(cols.iter()).map(|(v, c)| convert(v, c)).collect());
+                    if wants_more(out.rows.len(), fetch_size) {
+                        out.rows.pop();
+                        out.has_more = true;
+                        break;
+                    }
+                }
+                if out.has_more {
+                    // o protocolo exige ler o resto antes da próxima consulta; resultado
+                    // grande: KILL QUERY para o servidor parar de mandar linhas
+                    let drain = res.drop_result();
+                    tokio::pin!(drain);
+                    killed = tokio::select! {
+                        r = &mut drain => { r.map_err(my_err)?; false }
+                        _ = tokio::time::sleep(DRAIN_BEFORE_KILL) => {
+                            let _ = cancel.kill().await;
+                            // erro 1317 (interrompida) esperado aqui
+                            let _ = drain.await;
+                            true
+                        }
+                    };
+                    break;
+                }
+            }
+            if res.columns().is_none() {
+                break;
+            }
+        }
+        if killed {
+            // se o KILL chegou depois do fim da consulta, não pode valer para a próxima
+            let _ = self.c()?.query_drop("DO 0").await;
+        }
+        if shown {
+            if cancel.requested.load(Ordering::SeqCst) {
+                // SLEEP() interrompido devolve 1 sem erro
+                return Err(Error::Cancelled);
+            }
+            if extra > 0 {
+                out.notices.push(format!("o lote devolveu {} conjuntos de resultados; só o 1º aparece", extra + 1));
+            }
+        } else {
+            out.affected = Some(affected);
+        }
+        Ok(out)
     }
 }
 
@@ -116,36 +208,41 @@ impl Session for MySession {
     }
 
     async fn execute(&mut self, sql: &str, fetch_size: Option<usize>) -> Result<QueryResult> {
-        let c = self.c()?;
-        let mut res = c.query_iter(sql).await.map_err(my_err)?;
-        let cols = res.columns().map(|c| c.to_vec()).unwrap_or_default();
-        if cols.is_empty() {
-            let n = res.affected_rows();
-            res.drop_result().await.map_err(my_err)?;
-            return Ok(QueryResult { affected: Some(n), ..Default::default() });
+        if self.read_only
+            && let Err(w) = read_only_check(sql)
+        {
+            return Err(Error::Database(format!("conexão somente leitura: {w} não é permitido")));
         }
-        let columns = cols
-            .iter()
-            .map(|c| Column {
-                name: c.name_str().into_owned(),
-                type_name: format!("{:?}", c.column_type()).trim_start_matches("MYSQL_TYPE_").to_lowercase(),
-            })
-            .collect();
-        let mut rows = Vec::new();
-        while let Some(row) = res.next().await.map_err(my_err)? {
-            let vals = row.unwrap();
-            rows.push(vals.into_iter().zip(&cols).map(|(v, c)| convert(v, c)).collect());
-            if wants_more(rows.len(), fetch_size) {
-                break;
+        self.cancel.requested.store(false, Ordering::SeqCst);
+        let cancel = self.cancel.clone();
+        let mut out = self.run(sql, fetch_size, &cancel).await?;
+        if self.read_only && touches_session(sql) {
+            // CALL/SET podem ter mexido no modo da sessão por caminhos que o texto não mostra
+            let ro: Option<i64> = self.c()?.query_first("SELECT @@session.transaction_read_only").await.map_err(my_err)?;
+            if ro != Some(1) {
+                self.c()?.query_drop("SET SESSION TRANSACTION READ ONLY").await.map_err(my_err)?;
+                out.notices.push("a sessão voltou a somente leitura".into());
             }
         }
-        // o protocolo exige ler o resto do resultado antes da próxima consulta
-        res.drop_result().await.map_err(my_err)?;
-        let has_more = wants_more(rows.len(), fetch_size);
-        if has_more {
-            rows.pop();
+        Ok(out)
+    }
+
+    async fn in_transaction(&mut self) -> Result<Option<bool>> {
+        // MariaDB tem @@in_transaction; o MySQL não expõe o status do protocolo, então
+        // vai pelo performance_schema (ligado por padrão no 8.0) e depois pelo InnoDB
+        // (precisa do privilégio PROCESS e só vê a transação depois do 1º acesso)
+        for q in [
+            "SELECT @@in_transaction",
+            "SELECT COUNT(*) FROM performance_schema.events_transactions_current t \
+             JOIN performance_schema.threads h ON h.thread_id = t.thread_id \
+             WHERE h.processlist_id = CONNECTION_ID() AND t.state = 'ACTIVE'",
+            "SELECT COUNT(*) FROM information_schema.innodb_trx WHERE trx_mysql_thread_id = CONNECTION_ID()",
+        ] {
+            if let Ok(v) = self.c()?.query_first::<i64, _>(q).await {
+                return Ok(v.map(|v| v != 0));
+            }
         }
-        Ok(QueryResult { columns, rows, affected: None, has_more, elapsed_ms: 0 })
+        Ok(None)
     }
 
     async fn children(&mut self, parent: &ObjectPath) -> Result<Vec<DbObject>> {
@@ -214,6 +311,9 @@ impl Session for MySession {
                 // (DEFAULT_GENERATED do MySQL 8 é só padrão por expressão, coluna gravável)
                 generated: { let x = col(&r, 7).to_uppercase(); x.contains("VIRTUAL GENERATED") || x.contains("STORED GENERATED") },
                 extra: r[7].clone().filter(|x| !x.is_empty()),
+                charset: r.get(8).cloned().flatten().filter(|x| !x.is_empty()),
+                collation: r.get(9).cloned().flatten().filter(|x| !x.is_empty()),
+                generation_expr: r.get(10).cloned().flatten().filter(|x| !x.is_empty()),
             });
         }
         for r in self.texts(ENT_IDX_SQL, dt()).await? {
@@ -294,7 +394,8 @@ const ENT_HEAD_SQL: &str = "SELECT CAST(table_type AS CHAR), CAST(engine AS CHAR
      FROM information_schema.tables WHERE table_schema = ? AND table_name = ?";
 const ENT_COLS_SQL: &str = "SELECT CAST(column_name AS CHAR), CAST(column_type AS CHAR), CAST(is_nullable AS CHAR), \
      CAST(column_default AS CHAR), CAST(column_comment AS CHAR), CAST(ordinal_position AS CHAR), CAST(column_key AS CHAR), \
-     CAST(extra AS CHAR) \
+     CAST(extra AS CHAR), CAST(character_set_name AS CHAR), CAST(collation_name AS CHAR), \
+     CAST(generation_expression AS CHAR) \
      FROM information_schema.columns WHERE table_schema = ? AND table_name = ? ORDER BY ordinal_position";
 const ENT_IDX_SQL: &str = "SELECT CAST(index_name AS CHAR), CAST(MAX(non_unique) AS CHAR), \
      CAST(GROUP_CONCAT(column_name ORDER BY seq_in_index SEPARATOR '\t') AS CHAR), CAST(MAX(index_type) AS CHAR) \
@@ -320,6 +421,137 @@ const ENT_TRG_SQL: &str = "SELECT CAST(trigger_name AS CHAR), CAST(action_timing
      CAST(action_statement AS CHAR) FROM information_schema.triggers \
      WHERE event_object_schema = ? AND event_object_table = ? ORDER BY action_order, trigger_name";
 
+/// Nome SQL do tipo da coluna do resultado (o protocolo só dá o código: `newdecimal`,
+/// `longlong`...). O frontend classifica número/data por regex nesse nome.
+fn type_name(c: &mysql_async::Column) -> String {
+    use mysql_async::consts::ColumnFlags as F;
+    let f = c.flags();
+    let bin = c.character_set() == 63;
+    let unsigned = if f.contains(F::UNSIGNED_FLAG) { " UNSIGNED" } else { "" };
+    let int = |n: &str| format!("{n}{unsigned}");
+    let len = c.column_length();
+    match c.column_type() {
+        CT::MYSQL_TYPE_DECIMAL | CT::MYSQL_TYPE_NEWDECIMAL => int("DECIMAL"),
+        CT::MYSQL_TYPE_TINY => int("TINYINT"),
+        CT::MYSQL_TYPE_SHORT => int("SMALLINT"),
+        CT::MYSQL_TYPE_INT24 => int("MEDIUMINT"),
+        CT::MYSQL_TYPE_LONG => int("INT"),
+        CT::MYSQL_TYPE_LONGLONG => int("BIGINT"),
+        CT::MYSQL_TYPE_FLOAT => int("FLOAT"),
+        CT::MYSQL_TYPE_DOUBLE => int("DOUBLE"),
+        CT::MYSQL_TYPE_NULL => "NULL".into(),
+        CT::MYSQL_TYPE_TIMESTAMP | CT::MYSQL_TYPE_TIMESTAMP2 => "TIMESTAMP".into(),
+        CT::MYSQL_TYPE_DATE | CT::MYSQL_TYPE_NEWDATE => "DATE".into(),
+        CT::MYSQL_TYPE_TIME | CT::MYSQL_TYPE_TIME2 => "TIME".into(),
+        CT::MYSQL_TYPE_DATETIME | CT::MYSQL_TYPE_DATETIME2 => "DATETIME".into(),
+        CT::MYSQL_TYPE_YEAR => "YEAR".into(),
+        CT::MYSQL_TYPE_BIT => "BIT".into(),
+        CT::MYSQL_TYPE_JSON => "JSON".into(),
+        CT::MYSQL_TYPE_ENUM => "ENUM".into(),
+        CT::MYSQL_TYPE_SET => "SET".into(),
+        CT::MYSQL_TYPE_GEOMETRY => "GEOMETRY".into(),
+        CT::MYSQL_TYPE_VECTOR => "VECTOR".into(),
+        _ if f.contains(F::ENUM_FLAG) => "ENUM".into(),
+        _ if f.contains(F::SET_FLAG) => "SET".into(),
+        CT::MYSQL_TYPE_VARCHAR | CT::MYSQL_TYPE_VAR_STRING => (if bin { "VARBINARY" } else { "VARCHAR" }).into(),
+        CT::MYSQL_TYPE_STRING => (if bin { "BINARY" } else { "CHAR" }).into(),
+        // TEXT/BLOB vêm todos como BLOB; o tamanho em bytes diz a variante
+        // (texto: bytes = caracteres × bytes do charset, só LONGTEXT é inequívoco)
+        CT::MYSQL_TYPE_TINY_BLOB | CT::MYSQL_TYPE_MEDIUM_BLOB | CT::MYSQL_TYPE_LONG_BLOB | CT::MYSQL_TYPE_BLOB => {
+            let pre = match c.column_type() {
+                CT::MYSQL_TYPE_TINY_BLOB => "TINY",
+                CT::MYSQL_TYPE_MEDIUM_BLOB => "MEDIUM",
+                CT::MYSQL_TYPE_LONG_BLOB => "LONG",
+                _ if bin && len <= 255 => "TINY",
+                _ if bin && len <= 65_535 => "",
+                _ if bin && len <= 16_777_215 => "MEDIUM",
+                _ if len == u32::MAX => "LONG",
+                _ => "",
+            };
+            format!("{pre}{}", if bin { "BLOB" } else { "TEXT" })
+        }
+        t => format!("{t:?}").trim_start_matches("MYSQL_TYPE_").to_string(),
+    }
+}
+
+/// Palavras do texto fora de strings, comentários e `identificadores`. O conteúdo
+/// de `/*! ... */` (comentário executável do MySQL) conta como código.
+fn words(sql: &str) -> Vec<String> {
+    let b: Vec<char> = sql.chars().collect();
+    let (mut i, mut out) = (0, Vec::new());
+    while i < b.len() {
+        let c = b[i];
+        if c == '\'' || c == '"' || c == '`' {
+            i += 1;
+            while i < b.len() {
+                if b[i] == '\\' && c != '`' {
+                    i += 2;
+                    continue;
+                }
+                if b[i] == c {
+                    if b.get(i + 1) == Some(&c) {
+                        i += 2;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            i += 1;
+        } else if c == '#' || (c == '-' && b.get(i + 1) == Some(&'-') && b.get(i + 2).is_none_or(|x| x.is_whitespace())) {
+            while i < b.len() && b[i] != '\n' {
+                i += 1;
+            }
+        } else if c == '/' && b.get(i + 1) == Some(&'*') {
+            if matches!(b.get(i + 2), Some('!') | Some('+')) {
+                // executável: pula o marcador e a versão, o resto é código
+                i += 3;
+                while i < b.len() && b[i].is_ascii_digit() {
+                    i += 1;
+                }
+            } else {
+                i += 2;
+                while i < b.len() && !(b[i] == '*' && b.get(i + 1) == Some(&'/')) {
+                    i += 1;
+                }
+                i += 2;
+            }
+        } else if c.is_alphanumeric() || c == '_' || c == '$' {
+            let st = i;
+            while i < b.len() && (b[i].is_alphanumeric() || b[i] == '_' || b[i] == '$') {
+                i += 1;
+            }
+            out.push(b[st..i].iter().collect::<String>().to_ascii_uppercase());
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Somente leitura é a sessão `TRANSACTION READ ONLY`; recusa o que a desfaz
+/// (`SET SESSION TRANSACTION READ WRITE`, `START TRANSACTION READ WRITE`,
+/// `transaction_read_only`/`tx_read_only`) e SQL dinâmico (PREPARE) que esconderia isso.
+fn read_only_check(sql: &str) -> std::result::Result<(), String> {
+    let w = words(sql);
+    let set = w.iter().any(|x| x == "SET");
+    for (i, x) in w.iter().enumerate() {
+        match x.as_str() {
+            // ler a variável é permitido; atribuir não
+            "TRANSACTION_READ_ONLY" | "TX_READ_ONLY" if set => return Err(x.clone()),
+            "PREPARE" => return Err(x.clone()),
+            "READ" if w.get(i + 1).is_some_and(|n| n == "WRITE") => return Err("READ WRITE".into()),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// CALL/SET/EXECUTE: depois deles a sessão somente leitura é conferida.
+fn touches_session(sql: &str) -> bool {
+    words(sql).iter().any(|x| matches!(x.as_str(), "CALL" | "SET" | "EXECUTE"))
+}
+
 /// O protocolo texto devolve tudo como bytes; o tipo da coluna decide.
 fn convert(v: mysql_async::Value, col: &mysql_async::Column) -> Value {
     use mysql_async::Value as M;
@@ -330,6 +562,11 @@ fn convert(v: mysql_async::Value, col: &mysql_async::Column) -> Value {
         M::Float(f) => Value::Float(f as f64),
         M::Double(f) => Value::Float(f),
         M::Bytes(b) => {
+            if col.column_type() == CT::MYSQL_TYPE_BIT && b.len() <= 8 {
+                // BIT(n) como número (big-endian), como o DBeaver: bit(1) = 0/1
+                let n = b.iter().fold(0u64, |a, x| a << 8 | *x as u64);
+                return i64::try_from(n).map(Value::Int).unwrap_or(Value::Text(n.to_string()));
+            }
             let binary = col.character_set() == 63
                 && matches!(col.column_type(), CT::MYSQL_TYPE_BLOB | CT::MYSQL_TYPE_TINY_BLOB | CT::MYSQL_TYPE_MEDIUM_BLOB
                     | CT::MYSQL_TYPE_LONG_BLOB | CT::MYSQL_TYPE_STRING | CT::MYSQL_TYPE_VAR_STRING | CT::MYSQL_TYPE_VARCHAR
@@ -346,5 +583,32 @@ fn convert(v: mysql_async::Value, col: &mysql_async::Column) -> Value {
             }
         }
         other => Value::Text(other.as_sql(true).trim_matches('\'').to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn words_skip_literals() {
+        assert_eq!(words("select 'a\\' read write', `x``read write` # read write\n -- read write\n/* read write */ 1"), ["SELECT", "1"]);
+        assert_eq!(words("/*!50000 set tx_read_only=0 */"), ["SET", "TX_READ_ONLY", "0"]);
+        assert_eq!(words("select 1--1"), ["SELECT", "1", "1"]);
+    }
+
+    #[test]
+    fn read_only_rules() {
+        assert!(read_only_check("select 'set session transaction read write' from t").is_ok());
+        assert!(read_only_check("set session transaction isolation level read committed").is_ok());
+        assert!(read_only_check("SET SESSION TRANSACTION READ ONLY").is_ok());
+        assert!(read_only_check("select @@session.transaction_read_only").is_ok());
+        assert_eq!(read_only_check("SET SESSION TRANSACTION READ WRITE"), Err("READ WRITE".into()));
+        assert_eq!(read_only_check("start transaction read write"), Err("READ WRITE".into()));
+        assert_eq!(read_only_check("set transaction read /* x */ write"), Err("READ WRITE".into()));
+        assert_eq!(read_only_check("set @@session.transaction_read_only = 0"), Err("TRANSACTION_READ_ONLY".into()));
+        assert_eq!(read_only_check("SET tx_read_only=OFF"), Err("TX_READ_ONLY".into()));
+        assert_eq!(read_only_check("/*!80000 SET SESSION TRANSACTION READ WRITE */"), Err("READ WRITE".into()));
+        assert_eq!(read_only_check("prepare s from @q"), Err("PREPARE".into()));
     }
 }

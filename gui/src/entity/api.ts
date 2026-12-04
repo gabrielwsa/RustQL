@@ -12,8 +12,12 @@ export interface EntityColumn {
   pk: boolean;
   /** gerada pelo banco (IDENTITY ALWAYS, calculada): não entra no INSERT/UPDATE */
   generated?: boolean;
-  /** MySQL: auto_increment, on update ... */
+  /** MySQL: auto_increment, on update ..., VIRTUAL GENERATED, INVISIBLE */
   extra?: string | null;
+  /** MySQL: charset/collation da coluna e expressão de coluna gerada (o ALTER mantém) */
+  charset?: string | null;
+  collation?: string | null;
+  generation_expr?: string | null;
 }
 
 export interface EntityIndex { name: string; unique: boolean; columns: string[]; kind: string | null }

@@ -30,8 +30,10 @@ pub struct SearchResult {
 }
 
 /// texto do usuário -> padrão LIKE literal (sem curingas do usuário).
-/// Escape `!`: no MySQL `'\'` é um literal sem fim (a barra escapa a aspa).
-fn like(q: &str, upper: bool) -> String {
+/// Escape `!`: no MySQL `'\\'` é um literal sem fim (a barra escapa a aspa); por isso
+/// também a barra do usuário é dobrada no MySQL. SQL Server: `[` abre classe no LIKE.
+fn like(q: &str, driver: DriverKind) -> String {
+    let my = matches!(driver, DriverKind::MySql | DriverKind::MariaDb);
     let mut s = String::from("'%");
     for ch in q.trim().chars() {
         match ch {
@@ -40,11 +42,27 @@ fn like(q: &str, upper: bool) -> String {
                 s.push('!');
                 s.push(ch);
             }
-            c => s.push(if upper { c.to_ascii_uppercase() } else { c }),
+            '[' if driver == DriverKind::MsSql => s.push_str("!["),
+            '\\' if my => s.push_str("\\\\"),
+            c => s.push(c),
         }
     }
     s.push_str("%' ESCAPE '!'");
     s
+}
+
+/// `col LIKE ...` sem diferenciar maiúsculas também fora do ASCII: o LIKE do SQLite
+/// e o ILIKE do PG em locale C só ignoram caixa em A-Z, então `ção` não achava
+/// `ÇÃO_TAB`. Junta o texto como digitado, em minúsculas e em maiúsculas.
+fn like_any(col: &str, q: &str, driver: DriverKind, op: &str) -> String {
+    let mut forms: Vec<String> = Vec::new();
+    for f in [q.to_string(), q.to_lowercase(), q.to_uppercase()] {
+        if !forms.contains(&f) {
+            forms.push(f);
+        }
+    }
+    let parts: Vec<String> = forms.iter().map(|f| format!("{col} {op} {}", like(f, driver))).collect();
+    format!("({})", parts.join(" OR "))
 }
 
 /// SQL que devolve (schema, nome, tipo T/V) para o banco. `filter`: filtro de
@@ -54,30 +72,30 @@ fn catalog_sql(driver: DriverKind, q: &str, limit: usize, filter: &SchemaFilter)
         DriverKind::Postgres => format!(
             "SELECT table_schema, table_name, CASE WHEN table_type = 'VIEW' THEN 'V' ELSE 'T' END \
              FROM information_schema.tables \
-             WHERE table_schema NOT IN ('pg_catalog', 'information_schema') AND table_name ILIKE {} \
+             WHERE table_schema NOT IN ('pg_catalog', 'information_schema') AND {} \
              ORDER BY length(table_name), table_name LIMIT {limit}",
-            like(q, false)
+            like_any("table_name", q, driver, "ILIKE")
         ),
         DriverKind::MySql | DriverKind::MariaDb => format!(
             "SELECT table_schema, table_name, CASE WHEN table_type = 'VIEW' THEN 'V' ELSE 'T' END \
              FROM information_schema.tables \
              WHERE table_schema NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys') \
-             AND LOWER(table_name) LIKE {} \
+             AND {} \
              ORDER BY LENGTH(table_name), table_name LIMIT {limit}",
             // ESCAPE não pode ficar dentro do LOWER(): padrão já em minúsculas
-            like(&q.to_lowercase(), false)
+            like_any("LOWER(table_name)", &q.to_lowercase(), driver, "LIKE")
         ),
         DriverKind::Sqlite => format!(
             "SELECT NULL, name, CASE WHEN type = 'view' THEN 'V' ELSE 'T' END FROM sqlite_master \
-             WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND name LIKE {} \
+             WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite!_%' ESCAPE '!' AND {} \
              ORDER BY length(name), name LIMIT {limit}",
-            like(q, false)
+            like_any("name", q, driver, "LIKE")
         ),
         // nomes do IBM i são maiúsculos; procura também pelo nome de sistema.
         // Sem filtro, as bibliotecas do sistema (Q*, SYS*) ficam de fora: varrer o
         // catálogo inteiro passava do prazo e a conexão sumia dos resultados.
         DriverKind::Db2i => {
-            let p = like(q, true);
+            let p = like(&q.to_uppercase(), driver);
             let libs = filter
                 .sql_condition("TABLE_SCHEMA")
                 .unwrap_or_else(|| "TABLE_SCHEMA NOT LIKE 'Q%' AND TABLE_SCHEMA NOT LIKE 'SYS%'".into());
@@ -94,7 +112,7 @@ fn catalog_sql(driver: DriverKind, q: &str, limit: usize, filter: &SchemaFilter)
              FROM sys.objects o JOIN sys.schemas s ON s.schema_id = o.schema_id \
              WHERE o.type IN ('U', 'V') AND o.is_ms_shipped = 0 AND o.name LIKE {} \
              ORDER BY LEN(o.name), o.name",
-            like(q, false)
+            like(q, driver)
         ),
         _ => return None,
     })
@@ -207,11 +225,10 @@ pub async fn find_table(state: tauri::State<'_, AppState>, id: Uuid, schema: Opt
         if !eq(&obj, &name) {
             continue;
         }
-        if let (Some(want), Some(got)) = (&schema, &sch) {
-            if !eq(want, got) {
+        if let (Some(want), Some(got)) = (&schema, &sch)
+            && !eq(want, got) {
                 continue;
             }
-        }
         let view = text(row.get(2)).as_deref() == Some("V");
         let folder = if view { "views" } else { "tables" };
         let path = match (&sch, driver) {
@@ -229,9 +246,17 @@ mod tests {
 
     #[test]
     fn like_escapes_and_quotes() {
-        assert_eq!(like("o'k_1%!", false), r"'%o''k!_1!%!!%' ESCAPE '!'");
-        assert_eq!(like("cli", true), r"'%CLI%' ESCAPE '!'");
-        assert!(!like("a\\b", false).contains("ESCAPE '\\'"));
+        assert_eq!(like("o'k_1%!", DriverKind::Postgres), r"'%o''k!_1!%!!%' ESCAPE '!'");
+        assert_eq!(like("CLI", DriverKind::Db2i), r"'%CLI%' ESCAPE '!'");
+        // MySQL: barra dobrada; PG: barra literal
+        assert_eq!(like(r"a\b", DriverKind::MySql), r"'%a\\b%' ESCAPE '!'");
+        assert_eq!(like(r"a\b", DriverKind::Postgres), r"'%a\b%' ESCAPE '!'");
+        // SQL Server: [ escapado, ] sozinho não é especial
+        assert_eq!(like("[b]", DriverKind::MsSql), r"'%![b]%' ESCAPE '!'");
+        // acentos: as três formas
+        let c = like_any("name", "ção", DriverKind::Sqlite, "LIKE");
+        assert!(c.contains("'%ção%'") && c.contains("'%ÇÃO%'"), "{c}");
+        assert!(catalog_sql(DriverKind::Db2i, "ção", 10, &SchemaFilter::default()).unwrap().contains("'%ÇÃO%'"));
         let none = SchemaFilter::default();
         let db2 = catalog_sql(DriverKind::Db2i, "x", 10, &none).unwrap();
         assert!(db2.contains("FETCH FIRST 10 ROWS ONLY") && db2.contains("NOT LIKE 'Q%'"));

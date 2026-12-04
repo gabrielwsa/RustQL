@@ -13,7 +13,8 @@ export interface ValueFilter { col: number; op: FilterOp; value: Value }
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 
 function num(v: Value): number | null {
-  if (v.t === "int" || v.t === "float") return v.v;
+  if (v.t === "int") return v.v;
+  if (v.t === "float") return typeof v.v === "number" ? v.v : Number(v.v);
   if (v.t === "bool") return v.v ? 1 : 0;
   // texto numérico (DECIMAL costuma vir como texto) ordena como número
   if (v.t === "text" && /^\s*[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?\s*$/.test(v.v)) return Number(v.v);

@@ -33,7 +33,7 @@ export default function ScriptsPanel({ openPaths, onOpen, onNew, onRenamed, onEr
   const [h, setH] = useState(() => Number(localStorage.getItem("scriptsH")) || H_DEFAULT);
   const [q, setQ] = useState("");
   const [menu, setMenu] = useState<{ at: { x: number; y: number; alignRight?: boolean }; s: ScriptEntry } | null>(null);
-  const [renaming, setRenaming] = useState<{ s: ScriptEntry; v: string } | null>(null);
+  const [renaming, setRenaming] = useState<{ s: ScriptEntry; v: string; err?: string } | null>(null);
 
   const load = useCallback(() => { editorApi.scriptsList().then(setList).catch(onError); }, [onError]);
   useEffect(() => {
@@ -66,9 +66,10 @@ export default function ScriptsPanel({ openPaths, onOpen, onNew, onRenamed, onEr
   const doRename = async () => {
     if (!renaming) return;
     const { s, v } = renaming;
-    setRenaming(null);
-    if (!v.trim() || v.trim() === s.name) return;
-    try { const f = await editorApi.scriptsRename(s.name, v.trim()); onRenamed(s.path, f); load(); } catch (e) { onError(e); }
+    if (!v.trim() || v.trim() === s.name || v.trim() === s.name.replace(/\.sql$/i, "")) { setRenaming(null); return; }
+    // erro (nome já existe...): o campo continua aberto com o motivo, não só na barra de status
+    try { const f = await editorApi.scriptsRename(s.name, v.trim()); setRenaming(null); onRenamed(s.path, f); load(); }
+    catch (e) { setRenaming({ s, v, err: String(e) }); }
   };
   const remove = async (s: ScriptEntry) => {
     if (!(await ask(`${t.scrDeleteAsk} ${s.name}?`, true))) return;
@@ -115,8 +116,9 @@ export default function ScriptsPanel({ openPaths, onOpen, onNew, onRenamed, onEr
                   <input autoFocus className="scr-rename" value={renaming.v} spellCheck={false}
                     onFocus={(e) => e.currentTarget.select()}
                     onChange={(e) => setRenaming({ s, v: e.target.value })}
-                    onBlur={doRename}
+                    onBlur={() => { if (!renaming.err) doRename(); }}
                     onKeyDown={(e) => { if (e.key === "Enter") doRename(); else if (e.key === "Escape") setRenaming(null); }} />
+                  {renaming.err && <span className="scr-rename-err" title={renaming.err}>{renaming.err}</span>}
                 </div>
               ) : (
                 <div key={s.name} className={"node script-row" + (openPaths.has(s.path) ? " open" : "") + (menu?.s.name === s.name ? " sel" : "")}

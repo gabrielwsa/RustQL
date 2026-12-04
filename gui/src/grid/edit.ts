@@ -20,7 +20,7 @@ export const editApi = {
     invoke<EditStatement[]>("edit_script", { req }),
   lookup: (connId: string, sql: string) => invoke<Value[]>("edit_lookup", { connId, sql }),
   apply: (connId: string, statements: EditStatement[], noTx = false) =>
-    invoke<{ applied: number; transactional: boolean }>("apply_changes", { connId, statements, noTx }),
+    invoke<{ applied: number; transactional: boolean; in_user_tx?: boolean }>("apply_changes", { connId, statements, noTx }),
 };
 
 export const scriptText = (s: EditStatement[]) => s.map((x) => x.sql + ";\n").join("");

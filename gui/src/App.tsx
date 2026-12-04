@@ -24,6 +24,7 @@ import { TabIdContext } from "./tabctx";
 import CtxMenu, { type MenuEntry } from "./grid/CtxMenu";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { ProfileDot } from "./components/ProfileEditor";
+import { toast } from "./components/Toast";
 import { splitPath } from "./objects/api";
 import { loadSession, saveSession } from "./session";
 
@@ -37,6 +38,8 @@ const newTab = (connId: string | null, title?: string, text = "", autorun = fals
 };
 
 const SIDE_DEFAULT = 300;
+/** quantas abas ficam montadas em segundo plano (memória de resultados grandes) */
+const ALIVE_MAX = 20;
 
 // erros de login de cada banco (PG 28P01, MySQL 1045, SQL Server 18456, IBM i SQL30082/CPF22E2)
 const isAuthError = (m: string) =>
@@ -124,7 +127,7 @@ export default function App() {
       const a = document.activeElement as HTMLElement | null;
       // já está num campo/diálogo de propósito: não mexe
       if (a && a !== document.body && (a.closest(".overlay") || a.closest(".main .editor"))) return;
-      const pane = document.querySelector(".main");
+      const pane = document.querySelector(".main .tab-pane.on");
       const data = pane?.querySelector(".data-tab");
       // aba de dados: o grid (espera a consulta chegar); editor: o texto
       const el = data ? data.querySelector<HTMLElement>(".grid-wrap") : pane?.querySelector<HTMLElement>(".editor .cm-content") ?? pane?.querySelector<HTMLElement>(".grid-wrap");
@@ -159,10 +162,12 @@ export default function App() {
 
   // servidor fora de alcance: aviso no centro, não só na barra de status
   const showUnreachable = (msg: string, c: ConnectionConfig | null) => {
-    const [, target] = msg.split("|");
+    // UNREACHABLE|host:porta|detalhe: mostra onde tentou e o motivo (recusada, tempo, DNS)
+    const [, target, ...rest] = msg.split("|");
+    const detail = rest.join("|").trim();
     const name = c?.name ?? target;
-    setStatus(`${t.connectFailed}: ${name}`);
-    inform(`${t.connectFailed}: ${name}`);
+    setStatus(`${t.connectFailed}: ${name} (${target}${detail ? ` - ${detail}` : ""})`);
+    inform(`${t.connectFailed}: ${name}\n\n${target}${detail ? `\n${detail}` : ""}`);
   };
 
   const doConnect = async (c: ConnectionConfig, password?: string, remember?: boolean, ssh?: { password?: string; trust?: string }) => {
@@ -382,6 +387,16 @@ export default function App() {
   // ordem de uso das abas: ao fechar a ativa, volta para a última que estava aberta
   const mru = useRef<number[]>([]);
   useEffect(() => { if (active >= 0) mru.current = [...mru.current.filter((k) => k !== active), active].slice(-50); }, [active]);
+  // abas mantidas montadas (as usadas mais recentemente, até ALIVE_MAX)
+  const [alive, setAlive] = useState<number[]>([]);
+  useEffect(() => {
+    if (active < 0) return;
+    setAlive((a) => {
+      if (a[a.length - 1] === active) return a;
+      const n = [...a.filter((k) => k !== active), active];
+      return n.length > ALIVE_MAX ? n.slice(n.length - ALIVE_MAX) : n;
+    });
+  }, [active]);
   // abas fechadas (mais recente primeiro) para reabrir
   const [closed, setClosed] = useState<ScriptTab[]>([]);
   const closeTab = (id: number) => {
@@ -552,8 +567,8 @@ export default function App() {
           ))}
           {tabMenu && <CtxMenu x={tabMenu.x} y={tabMenu.y} items={tabMenuItems(tabMenu.id)} onClose={() => setTabMenu(null)} />}
         </TabStrip>
-        <TabIdContext.Provider value={tab?.id ?? null}>
-        {!tab ? (
+        {!tab && (
+
           <div className="home">
             <Logo size={96} />
             <div className="home-name">RustQL</div>
@@ -563,7 +578,15 @@ export default function App() {
               <button className="link" onClick={() => setPicker(true)}>{t.kScripts}</button><kbd>{binding("app.scripts")}</kbd>
             </div>
           </div>
-        ) : tab.data ? tabConn && (
+        )}
+        {tabs.filter((x) => alive.includes(x.id) || x.id === active).map((x) => {
+          const tab = x;
+          const tabConn = conns.find((c) => c.id === x.connId) ?? null;
+          return (
+            // abas já abertas ficam montadas (escondidas): trocar de aba não recarrega dados nem editor
+            <div key={x.id} className={"tab-pane" + (x.id === active ? " on" : "")}>
+            <TabIdContext.Provider value={x.id}>
+            {tab.data ? tabConn && (
           <DataTab key={tab.id} conn={tabConn} path={tab.data.path} isConnected={connected.has(tabConn.id)}
             where={tab.data.where} orderBy={tab.data.orderBy}
             onFilter={(where, orderBy) => patchTab(tab.id, { data: { ...tab.data!, where, orderBy } })}
@@ -591,7 +614,10 @@ export default function App() {
           path={tab.path ?? null}
           onOpenScript={(title, text) => { const nt = newTab(tab.connId, title, text); openTab(nt); return nt.id; }}
         />}
-        </TabIdContext.Provider>
+            </TabIdContext.Provider>
+            </div>
+          );
+        })}
         <footer className="status">
           <span className="status-left">
             {tabConn && <ConnInfo c={tabConn} on={connected.has(tabConn.id)} />}
@@ -609,7 +635,21 @@ export default function App() {
           drivers={drivers}
           onClose={() => setEditing(null)}
           onSave={async (cfg, password, sshPassword) => {
-            try { await api.saveConnection(cfg, password, sshPassword); await reload(); setEditing(null); } catch (e) { fail(e); }
+            try {
+              const before = conns.find((x) => x.id === cfg.id);
+              await api.saveConnection(cfg, password, sshPassword);
+              await reload();
+              setEditing(null);
+              // conectada e mudou algo da sessão (somente leitura, servidor, usuário...): reconecta
+              // já, senão "Somente leitura" só valeria na próxima conexão
+              const key = (x: ConnectionConfig) => JSON.stringify([x.driver, x.host, x.port, x.database, x.user, x.read_only, x.ssh, x.properties]);
+              if (before && connected.has(cfg.id) && key(before) !== key(cfg)) {
+                try { await api.disconnect(cfg.id); } catch { /* já caiu */ }
+                setConnected((m) => { const n = new Map(m); n.delete(cfg.id); return n; });
+                await doConnect(cfg);
+                toast(t.cdReconnected);
+              }
+            } catch (e) { fail(e); }
           }}
         />
       )}

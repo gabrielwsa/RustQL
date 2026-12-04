@@ -3,7 +3,7 @@
 //! sem diálogo só vale para caminhos que o usuário já escolheu nesta sessão.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use dbviwear_core::model::DriverKind;
@@ -23,11 +23,11 @@ pub struct Scripts {
 }
 
 impl Scripts {
-    fn allow(&self, p: &PathBuf) {
-        self.allowed.lock().unwrap_or_else(|e| e.into_inner()).insert(p.clone());
+    fn allow(&self, p: &Path) {
+        self.allowed.lock().unwrap_or_else(|e| e.into_inner()).insert(p.to_path_buf());
     }
 
-    fn is_allowed(&self, p: &PathBuf) -> bool {
+    fn is_allowed(&self, p: &Path) -> bool {
         self.allowed.lock().unwrap_or_else(|e| e.into_inner()).contains(p)
     }
 }

@@ -54,11 +54,23 @@ export default function TabStrip({ items, active, onPick, onClose, listReq, clos
     return () => { ro.disconnect(); el.removeEventListener("wheel", wheel); };
   }, []);
 
-  // aba ativa sempre visível
-  useEffect(() => {
+  // aba ativa sempre visível; também quando a faixa encolhe (setas aparecendo depois
+  // de restaurar muitas abas), senão ela fica escondida embaixo do botão de lista
+  const reveal = () => {
     const el = box.current?.querySelector<HTMLElement>(".tab.active");
     el?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  }, [active, items.length]);
+  };
+  useEffect(reveal, [active, items.length]);
+  const overflowNow = edge.left || edge.right;
+  useEffect(() => { requestAnimationFrame(reveal); }, [overflowNow]);
+  useEffect(() => {
+    const el = box.current;
+    if (!el) return;
+    let w = el.clientWidth;
+    const ro = new ResizeObserver(() => { if (el.clientWidth !== w) { w = el.clientWidth; reveal(); } });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   useEffect(() => { if (listReq) setList(true); }, [listReq]);
 

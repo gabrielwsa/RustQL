@@ -109,7 +109,7 @@ pub async fn explain_plan(
     allow_write: bool,
 ) -> Result<Plan> {
     let driver = state.store.lock().await.get(id)?.driver;
-    if analyze && !allow_write && !sql::is_query(&sql) {
+    if analyze && !allow_write && !sql::is_query(&sql, Some(driver)) {
         return Err(Error::Database("ANALYZE executa a instrução; confirme antes".into()));
     }
     if analyze {

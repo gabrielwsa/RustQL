@@ -3,6 +3,7 @@
 //! Navegador: só o banco da conexão (`database`, padrão o do login);
 //! `[]` -> schemas, `[schema]` -> pastas, `[schema, "tables", t]` -> colunas/índices.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -12,6 +13,7 @@ use dbviwear_core::entity::{ConstraintKind, Entity, EntityColumn, EntityConstrai
 use dbviwear_core::model::{Column, ConnectionConfig, DbObject, DriverKind, ObjectKind, ObjectPath, QueryResult, Value};
 use dbviwear_core::{Error, Result};
 use futures_util::TryStreamExt;
+use tracing::instrument::WithSubscriber;
 use tiberius::{AuthMethod, Client, ColumnData, ColumnType, Config, EncryptionLevel, FromSql, QueryItem, ToSql};
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
@@ -22,6 +24,8 @@ use crate::common::{base64, folder, folders, obj, wants_more};
 type Conn = Client<Compat<TcpStream>>;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Cancelamento: quanto esperar a leitura chegar ao fim de um item antes de largá-la.
+const CANCEL_GRACE: Duration = Duration::from_millis(300);
 /// Coluna extra que devolve o @@ROWCOUNT de INSERT/UPDATE/DELETE/MERGE.
 const ROWCOUNT_COL: &str = "__dbviwear_rowcount";
 
@@ -64,7 +68,9 @@ impl Driver for MsDriver {
             r => r?,
         };
         let cancel = Arc::new(MsCancel(Mutex::new(None)));
-        Ok(Box::new(MsSession { client: Some(client), cancel, read_only: cfg.read_only, cfg: c }))
+        let log = Arc::new(Mutex::new(tds_log::Log::default()));
+        let dispatch = tracing::Dispatch::new(tds_log::Capture(log.clone()));
+        Ok(Box::new(MsSession { client: Some(client), cancel, read_only: cfg.read_only, cfg: c, log, dispatch }))
     }
 }
 
@@ -103,6 +109,9 @@ pub struct MsSession {
     read_only: bool,
     /// para reabrir a conexão se o cancelamento a deixar inconsistente
     cfg: Config,
+    /// mensagens (PRINT) e contagens DONE capturadas dos eventos do tiberius
+    log: Arc<Mutex<tds_log::Log>>,
+    dispatch: tracing::Dispatch,
 }
 
 fn ms_err(e: tiberius::error::Error) -> Error {
@@ -124,7 +133,8 @@ fn ms_err(e: tiberius::error::Error) -> Error {
 /// confirmação vem numa mensagem à parte que ele não lê; aí devolve false
 /// e a sessão é reaberta.
 async fn attention(c: &mut Conn) -> bool {
-    matches!(tokio::time::timeout(Duration::from_secs(10), c.cancel_query()).await, Ok(Ok(()))) && ping(c).await
+    let r = tokio::time::timeout(Duration::from_secs(10), c.cancel_query()).await;
+    matches!(r, Ok(Ok(()))) && ping(c).await
 }
 
 async fn ping(c: &mut Conn) -> bool {
@@ -260,37 +270,59 @@ impl MsSession {
     }
 }
 
-/// Executa o lote. Passado o limite, o resto da resposta é lido e descartado
-/// (como no PostgreSQL/MySQL): Attention no meio da resposta não é confiável
-/// no tiberius e SET ROWCOUNT mudaria o resultado de funções de tabela.
-async fn run(c: &mut Conn, sql: &str, fetch: Option<usize>) -> Result<QueryResult> {
-    let dml = is_dml(sql);
-    // DML: o @@ROWCOUNT vem numa consulta extra no fim do lote (o tiberius
-    // não expõe as linhas afetadas de um lote simples)
-    let text = if dml { format!("{sql}\n;SELECT CAST(@@ROWCOUNT AS bigint) AS {ROWCOUNT_COL}") } else { sql.to_string() };
+/// Resultado de [`run`].
+struct Ran {
+    res: QueryResult,
+    /// Attention sem confirmação: a conexão tem de ser reaberta
+    broken: bool,
+    /// parou por pedido de cancelamento
+    stopped: bool,
+}
+
+/// Executa o lote. Com limite, um SELECT simples recebe `TOP (limite + 1)` (o servidor
+/// para sozinho); nos demais o resto passado o limite é lido e descartado: o Attention
+/// no meio da resposta termina com DONE(erro) e a confirmação vem numa mensagem à
+/// parte, que o tiberius 0.13 não lê (a conexão teria de ser reaberta), e SET ROWCOUNT
+/// mudaria o resultado de funções de tabela.
+/// `stop` (cancelamento) é visto entre um item e outro: largar o stream no meio de
+/// um token desalinha a leitura.
+async fn run(c: &mut Conn, sql: &str, fetch: Option<usize>, log: &Mutex<tds_log::Log>, stop: &AtomicBool) -> Result<Ran> {
+    // com SET NOCOUNT ON o DONE não traz a contagem: o @@ROWCOUNT vem numa
+    // consulta extra no fim do lote (não em CREATE/ALTER, que têm de ser o lote todo)
+    let rowcount = wants_rowcount(sql);
+    let limited = fetch.and_then(|f| limit_select(sql, f as u64 + 1));
+    let base = limited.as_deref().unwrap_or(sql);
+    let text = if rowcount { format!("{base}\n;SELECT CAST(@@ROWCOUNT AS bigint) AS {ROWCOUNT_COL}") } else { base.to_string() };
+    *log.lock().unwrap_or_else(|e| e.into_inner()) = tds_log::Log::default();
     let mut stream = c.simple_query(text).await.map_err(ms_err)?;
     let mut res = QueryResult::default();
-    // 0 = antes do 1º resultado, 1 = lendo o 1º, 2 = outros (ignorados), 3 = rowcount
-    let mut state = 0u8;
+    // 0 = antes do 1º resultado, 1 = lendo o 1º, 2 = outros (contados), 3 = rowcount
+    let (mut state, mut extra, mut rc) = (0u8, 0usize, None);
     let mut types = Vec::new();
-    while let Some(item) = stream.try_next().await.map_err(ms_err)? {
+    let mut finished = false;
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        let Some(item) = stream.try_next().await.map_err(ms_err)? else {
+            finished = true;
+            break;
+        };
         match item {
             QueryItem::Metadata(m) => {
                 let cols = m.columns();
-                state = if dml && cols.len() == 1 && cols[0].name() == ROWCOUNT_COL {
+                state = if rowcount && cols.len() == 1 && cols[0].name() == ROWCOUNT_COL {
                     3
                 } else if state == 0 {
                     types = cols.iter().map(|c| c.column_type()).collect();
                     res.columns = cols.iter().map(|c| Column { name: c.name().to_string(), type_name: type_name(c.column_type()).into() }).collect();
                     1
                 } else {
+                    extra += 1;
                     2
                 };
             }
-            QueryItem::Row(r) if state == 1 => {
-                if res.has_more {
-                    continue;
-                }
+            QueryItem::Row(r) if state == 1 && !res.has_more => {
                 res.rows.push(r.into_iter().zip(&types).map(|(d, t)| cell(d, *t)).collect());
                 if wants_more(res.rows.len(), fetch) {
                     res.rows.pop();
@@ -299,17 +331,170 @@ async fn run(c: &mut Conn, sql: &str, fetch: Option<usize>) -> Result<QueryResul
             }
             QueryItem::Row(r) if state == 3 => {
                 if let Some(ColumnData::I64(Some(n))) = r.into_iter().next() {
-                    res.affected = Some(n.max(0) as u64);
+                    rc = Some(n.max(0) as u64);
                 }
             }
             QueryItem::Row(_) => {}
         }
     }
     drop(stream);
-    if state == 0 && res.affected.is_none() {
-        res.affected = Some(0);
+    // cancelamento no meio da resposta: Attention
+    let broken = !finished && !attention(c).await;
+    let lg = std::mem::take(&mut *log.lock().unwrap_or_else(|e| e.into_inner()));
+    res.notices = lg.info;
+    if extra > 0 {
+        res.notices.push(format!("o lote devolveu {} conjuntos de resultados; só o 1º aparece", extra + 1));
     }
-    Ok(res)
+    if broken {
+        res.notices.push(REOPENED.into());
+    }
+    let dml = dml_words(sql);
+    // EXEC de procedure ou SQL dinâmico pode escrever sem que o texto mostre
+    let writes = dml > 0 || words(sql).iter().enumerate().any(|(i, x)| matches!(x.as_str(), "EXEC" | "EXECUTE") || (i == 0 && x.starts_with("SP_")));
+    if state == 0 || rc.is_some() {
+        // uma instrução de escrita: o @@ROWCOUNT dela (os DONE também contam DECLARE
+        // @x = 1 e as linhas dos gatilhos); várias: a soma dos DONE; sem DONE com
+        // contagem (NOCOUNT) o @@ROWCOUNT; lote sem escrita (DDL, SET): 0; escrita sem
+        // contagem nenhuma: desconhecido (melhor que um 0 errado)
+        res.affected = match (rc, lg.counted) {
+            (Some(n), _) if dml == 1 => Some(n),
+            (_, true) if writes => Some(lg.affected),
+            (Some(n), _) => Some(n),
+            _ if !writes => Some(0),
+            _ => None,
+        };
+    }
+    Ok(Ran { res, broken, stopped: !finished })
+}
+
+/// Captura dos eventos `tracing` do tiberius durante um lote: as mensagens INFO
+/// do servidor (PRINT, RAISERROR nível <= 10) e as contagens dos tokens DONE, que
+/// a API pública do tiberius 0.13 descarta.
+mod tds_log {
+    use std::fmt::{self, Write};
+    use std::sync::{Arc, Mutex};
+
+    use tracing::field::{Field, Visit};
+    use tracing::level_filters::LevelFilter;
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::subscriber::Interest;
+    use tracing::{Event, Level, Metadata, Subscriber};
+
+    #[derive(Default)]
+    pub struct Log {
+        pub info: Vec<String>,
+        /// soma das linhas afetadas dos DONE com contagem que não fecham um resultado
+        pub affected: u64,
+        pub counted: bool,
+        /// um COLMETADATA chegou e o DONE dele ainda não
+        in_result: bool,
+    }
+
+    pub struct Capture(pub Arc<Mutex<Log>>);
+
+    const DONE: &str = "Done with status ";
+
+    /// Texto com teto e, nos eventos TRACE, só o que começa com [`DONE`]: o Debug de
+    /// cada linha do resultado (também TRACE) para no primeiro pedaço.
+    struct Cap<'a> {
+        out: &'a mut String,
+        limit: usize,
+        done_only: bool,
+    }
+
+    impl Write for Cap<'_> {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            if self.out.len() + s.len() > self.limit {
+                return Err(fmt::Error);
+            }
+            self.out.push_str(s);
+            let n = self.out.len().min(DONE.len());
+            if self.done_only && self.out.as_bytes()[..n] != DONE.as_bytes()[..n] {
+                return Err(fmt::Error);
+            }
+            Ok(())
+        }
+    }
+
+    struct Fields {
+        message: String,
+        meta: bool,
+        trace: bool,
+    }
+
+    impl Visit for Fields {
+        fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+            match field.name() {
+                "message" => {
+                    let limit = if self.trace { 120 } else { 8000 };
+                    let mut w = Cap { out: &mut self.message, limit, done_only: self.trace };
+                    if write!(w, "{value:?}").is_err() && self.trace {
+                        self.message.clear();
+                    }
+                }
+                "meta" => self.meta = true,
+                _ => {}
+            }
+        }
+    }
+
+    /// Textos do Display de TokenEnvChange (também DEBUG): não são mensagens do servidor.
+    const ENV_CHANGE: [&str; 10] = [
+        "Database change from ", "Packet size change from ", "SQL collation change", "Begin transaction",
+        "Commit transaction", "Rollback transaction", "Defect transaction", "Server requested routing",
+        "Fallback mirror server", "Ignored env change",
+    ];
+
+    impl Log {
+        fn event(&mut self, level: Level, f: Fields) {
+            if f.meta {
+                self.in_result = true;
+            } else if let Some(rest) = f.message.strip_prefix(DONE) {
+                if self.in_result {
+                    // DONE de um SELECT: são linhas lidas, não afetadas
+                    self.in_result = false;
+                } else if rest.contains("Count") && !rest.contains("Attention") {
+                    let n = rest.rsplit_once('(').and_then(|(_, r)| r.split(' ').next()?.parse::<u64>().ok()).unwrap_or(0);
+                    self.affected += n;
+                    self.counted = true;
+                }
+            } else if level == Level::DEBUG && !f.message.is_empty() && !ENV_CHANGE.iter().any(|p| f.message.starts_with(p)) {
+                self.info.push(f.message);
+            }
+        }
+    }
+
+    fn ours(m: &Metadata<'_>) -> bool {
+        m.is_event() && m.target().starts_with("tiberius::tds::stream") && matches!(*m.level(), Level::DEBUG | Level::TRACE)
+    }
+
+    impl Subscriber for Capture {
+        fn register_callsite(&self, m: &'static Metadata<'static>) -> Interest {
+            if ours(m) { Interest::sometimes() } else { Interest::never() }
+        }
+        fn max_level_hint(&self) -> Option<LevelFilter> {
+            Some(LevelFilter::TRACE)
+        }
+        fn enabled(&self, m: &Metadata<'_>) -> bool {
+            ours(m)
+        }
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn event(&self, e: &Event<'_>) {
+            let level = *e.metadata().level();
+            let mut f = Fields { message: String::new(), meta: false, trace: level == Level::TRACE };
+            e.record(&mut f);
+            if f.trace && !f.meta && f.message.is_empty() {
+                return;
+            }
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).event(level, f);
+        }
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+    }
 }
 
 #[async_trait]
@@ -325,21 +510,47 @@ impl Session for MsSession {
     }
 
     async fn execute(&mut self, sql: &str, fetch_size: Option<usize>) -> Result<QueryResult> {
-        if self.read_only {
-            if let Err(w) = read_only_check(sql) {
-                return Err(Error::Database(format!("conexão somente leitura: {w} não é permitido (só SELECT/WITH)")));
-            }
+        if self.read_only
+            && let Err(w) = read_only_check(sql)
+        {
+            return Err(Error::Database(format!("conexão somente leitura: {w} não é permitido (só SELECT/WITH)")));
         }
-        let (tx, rx) = oneshot::channel();
+        let (tx, mut rx) = oneshot::channel();
         *self.cancel.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+        let (log, dispatch) = (self.log.clone(), self.dispatch.clone());
+        let stop = AtomicBool::new(false);
         let c = self.c()?;
-        let out = tokio::select! {
-            r = run(c, sql, fetch_size) => Some(r),
-            Ok(()) = rx => None,
+        let out = {
+            let fut = run(c, sql, fetch_size, &log, &stop).with_subscriber(dispatch);
+            tokio::pin!(fut);
+            tokio::select! {
+                r = &mut fut => Some(r),
+                Ok(()) = &mut rx => {
+                    // linhas chegando: para no próximo item e manda Attention com a
+                    // leitura alinhada; servidor calculando em silêncio: larga a leitura
+                    stop.store(true, Ordering::SeqCst);
+                    tokio::time::timeout(CANCEL_GRACE, &mut fut).await.ok()
+                }
+            }
         };
         self.cancel.0.lock().unwrap_or_else(|e| e.into_inner()).take();
         match out {
-            Some(r) => r,
+            Some(Ok(Ran { res, broken, stopped })) => {
+                if broken {
+                    // Attention sem confirmação: reabre (o aviso vai em res.notices ou no erro)
+                    if let Error::Database(m) = self.reopen().await
+                        && m != REOPENED
+                    {
+                        return Err(Error::Database(m));
+                    }
+                }
+                match (stopped, broken) {
+                    (false, _) => Ok(res),
+                    (true, false) => Err(Error::Cancelled),
+                    (true, true) => Err(Error::Database(format!("consulta cancelada; {REOPENED}"))),
+                }
+            }
+            Some(Err(e)) => Err(e),
             None => {
                 // a leitura foi abandonada: Attention + descarte da resposta
                 if attention(self.c()?).await {
@@ -352,6 +563,11 @@ impl Session for MsSession {
                 }
             }
         }
+    }
+
+    async fn in_transaction(&mut self) -> Result<Option<bool>> {
+        let r = self.rows("SELECT CAST(@@TRANCOUNT AS int)", &[]).await?;
+        Ok(r.first().and_then(|r| match r[0] { Value::Int(n) => Some(n > 0), _ => None }))
     }
 
     async fn children(&mut self, parent: &ObjectPath) -> Result<Vec<DbObject>> {
@@ -428,6 +644,9 @@ impl Session for MsSession {
                 pk: r[6] == Value::Int(1),
                 generated: r.get(7) == Some(&Value::Int(1)),
                 extra: None,
+                charset: None,
+                collation: None,
+                generation_expr: None,
             });
         }
         let idx = self.rows(ENT_IDX_SQL, &[oid]).await?;
@@ -701,7 +920,8 @@ fn cell(d: ColumnData<'static>, t: ColumnType) -> Value {
         ColumnData::I16(v) => opt(v.map(|x| Int(x as i64))),
         ColumnData::I32(v) => opt(v.map(|x| Int(x as i64))),
         ColumnData::I64(v) => opt(v.map(Int)),
-        ColumnData::F32(v) => opt(v.map(|x| Float(x as f64))),
+        // real: pelo texto do f32 (0.1, não 0.10000000149011612)
+        ColumnData::F32(v) => opt(v.map(|x| x.to_string().parse().map(Float).unwrap_or(Float(x as f64)))),
         // money chega como f64 (valor/10⁴); com 4 casas o texto é exato até ~9·10¹¹
         ColumnData::F64(v) if matches!(t, ColumnType::Money | ColumnType::Money4) => opt(v.map(|x| Text(format!("{x:.4}")))),
         ColumnData::F64(v) => opt(v.map(Float)),
@@ -810,24 +1030,128 @@ fn words(sql: &str) -> Vec<String> {
     out
 }
 
-fn is_dml(sql: &str) -> bool {
-    let w = words(sql);
-    let dml = |x: &String| matches!(x.as_str(), "INSERT" | "UPDATE" | "DELETE" | "MERGE");
-    match w.first().map(String::as_str) {
-        Some("WITH") => w.iter().any(dml),
-        Some(_) => dml(&w[0]),
-        None => false,
+/// Token do lote para [`limit_select`]: palavra/número em maiúsculas ou um caractere
+/// de pontuação; strings e identificadores delimitados viram "'" e "[]".
+struct Tok {
+    t: String,
+    start: usize,
+    end: usize,
+    depth: i32,
+}
+
+fn tokens(sql: &str) -> Vec<Tok> {
+    let b: Vec<(usize, char)> = sql.char_indices().collect();
+    let at = |i: usize| b.get(i).map_or(sql.len(), |x| x.0);
+    let ch = |i: usize| b.get(i).map(|x| x.1);
+    let (mut i, mut depth, mut out) = (0, 0, Vec::new());
+    while i < b.len() {
+        let c = b[i].1;
+        let st = i;
+        if c == '\'' || c == '"' || c == '[' {
+            let end = if c == '[' { ']' } else { c };
+            i += 1;
+            while i < b.len() {
+                if b[i].1 == end {
+                    if ch(i + 1) == Some(end) { i += 2; continue; }
+                    break;
+                }
+                i += 1;
+            }
+            i += 1;
+            out.push(Tok { t: if c == '\'' { "'".into() } else { "[]".into() }, start: at(st), end: at(i), depth });
+        } else if c == '-' && ch(i + 1) == Some('-') {
+            while i < b.len() && b[i].1 != '\n' { i += 1; }
+        } else if c == '/' && ch(i + 1) == Some('*') {
+            let mut d = 0;
+            while i < b.len() {
+                if b[i].1 == '/' && ch(i + 1) == Some('*') { d += 1; i += 2; }
+                else if b[i].1 == '*' && ch(i + 1) == Some('/') { d -= 1; i += 2; if d == 0 { break; } }
+                else { i += 1; }
+            }
+        } else if c.is_alphanumeric() || "_@#$.".contains(c) {
+            while i < b.len() && (b[i].1.is_alphanumeric() || "_@#$.".contains(b[i].1)) { i += 1; }
+            out.push(Tok { t: sql[at(st)..at(i)].to_uppercase(), start: at(st), end: at(i), depth });
+        } else if c.is_whitespace() {
+            i += 1;
+        } else {
+            if c == ')' { depth -= 1; }
+            out.push(Tok { t: c.to_string(), start: at(st), end: at(st + 1), depth });
+            if c == '(' { depth += 1; }
+            i += 1;
+        }
     }
+    out
+}
+
+/// `SELECT` simples (uma instrução, sem UNION/INTO/FOR XML/OFFSET/atribuição a
+/// variável) com no máximo `n` linhas: insere `TOP (n)` ou reduz um TOP numérico
+/// maior. `None` quando não dá para limitar sem mudar o resultado.
+fn limit_select(sql: &str, n: u64) -> Option<String> {
+    let t = tokens(sql);
+    let w = |i: usize| t.get(i).map_or("", |x| x.t.as_str());
+    // uma instrução só (`;` final é aceito)
+    if t.iter().position(|x| x.t == ";").is_some_and(|p| p + 1 != t.len()) {
+        return None;
+    }
+    for (i, x) in t.iter().enumerate() {
+        let deny = match x.t.as_str() {
+            "INTO" | "OFFSET" | "PERCENT" | "TIES" | "COMPUTE" | "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "EXEC"
+            | "EXECUTE" => true,
+            "UNION" | "EXCEPT" | "INTERSECT" => x.depth == 0,
+            "FOR" => matches!(w(i + 1), "XML" | "JSON" | "BROWSE"),
+            v => v.starts_with('@') && w(i + 1) == "=" && x.depth == 0 && !matches!(w(i.wrapping_sub(1)), "=" | "<" | ">" | "!"),
+        };
+        if deny {
+            return None;
+        }
+    }
+    // SELECT principal: o 1º; depois de WITH, o 1º SELECT fora de parênteses
+    let sel = match w(0) {
+        "SELECT" => 0,
+        "WITH" => t.iter().position(|x| x.t == "SELECT" && x.depth == 0)?,
+        _ => return None,
+    };
+    let mut k = sel + 1;
+    if matches!(w(k), "ALL" | "DISTINCT") {
+        k += 1;
+    }
+    if w(k) == "TOP" {
+        // TOP 10 / TOP (10): reduz se for maior; expressão: não mexe
+        let (num, from, to) = if w(k + 1) == "(" && w(k + 3) == ")" { (w(k + 2), k + 1, k + 3) } else { (w(k + 1), k + 1, k + 1) };
+        let m: u64 = num.parse().ok()?;
+        if m <= n {
+            return Some(sql.to_string());
+        }
+        return Some(format!("{}({n}){}", &sql[..t[from].start], &sql[t[to].end..]));
+    }
+    let at = t[k - 1].end;
+    Some(format!("{} TOP ({n}){}", &sql[..at], &sql[at..]))
+}
+
+/// O lote altera linhas (INSERT/UPDATE/DELETE/MERGE em qualquer ponto: `SET NOCOUNT ON;
+/// UPDATE`, `IF ... UPDATE`) e pode receber um `SELECT @@ROWCOUNT` no fim? Não em
+/// CREATE/ALTER (procedure, view, trigger e function têm de ser o lote inteiro).
+fn wants_rowcount(sql: &str) -> bool {
+    !matches!(words(sql).first().map(String::as_str), None | Some("CREATE" | "ALTER")) && dml_words(sql) > 0
+}
+
+fn dml_words(sql: &str) -> usize {
+    words(sql).iter().filter(|x| matches!(x.as_str(), "INSERT" | "UPDATE" | "DELETE" | "MERGE")).count()
 }
 
 /// Somente leitura é checado aqui (o SQL Server não tem sessão read-only):
-/// o lote tem de começar com SELECT/WITH e não conter palavras que alteram
-/// dados ou executam código. Conservador: pode recusar lotes inofensivos.
+/// o lote tem de começar com SELECT/WITH e não conter, em ponto nenhum fora de
+/// strings/comentários/[identificadores], palavras que alteram dados, estado do
+/// servidor ou executam código. Conservador: pode recusar lotes inofensivos.
 fn read_only_check(sql: &str) -> std::result::Result<(), String> {
-    const DENY: [&str; 25] = [
+    const DENY: [&str; 40] = [
         "INSERT", "UPDATE", "DELETE", "MERGE", "INTO", "CREATE", "ALTER", "DROP", "TRUNCATE", "EXEC", "EXECUTE",
         "GRANT", "REVOKE", "DENY", "BULK", "DBCC", "BACKUP", "RESTORE", "KILL", "SHUTDOWN", "RECONFIGURE",
         "OPENQUERY", "OPENROWSET", "OPENDATASOURCE", "USE",
+        // DISABLE/ENABLE TRIGGER, CHECKPOINT, texto/imagem legados, Service Broker,
+        // assinatura de módulos, troca de contexto de segurança, cursores de escrita
+        "DISABLE", "ENABLE", "CHECKPOINT", "UPDATETEXT", "WRITETEXT", "RECEIVE", "SEND", "CONVERSATION",
+        "ADD", "SETUSER", "REVERT", "MOVE", "GET", "WAITFOR", "OPENXML",
     ];
     let w = words(sql);
     match w.first().map(String::as_str) {
@@ -857,9 +1181,32 @@ mod tests {
     #[test]
     fn words_skip_literals() {
         assert_eq!(words("select 'drop' as [delete], \"x y\" -- update\n/* a /* b */ c */ from t"), ["SELECT", "AS", "FROM", "T"]);
-        assert!(is_dml("  /* x */ update t set a = 1"));
-        assert!(!is_dml("with x as (select 1 a) select * from x"));
-        assert!(is_dml("with x as (select 1 a) delete from t where a in (select a from x)"));
+        assert!(wants_rowcount("  /* x */ update t set a = 1"));
+        assert!(!wants_rowcount("with x as (select 1 a) select * from x"));
+        assert!(wants_rowcount("with x as (select 1 a) delete from t where a in (select a from x)"));
+        assert!(wants_rowcount("set nocount on; update t set a = 1"));
+        assert!(wants_rowcount("if 1 = 1 update t set a = 1"));
+        assert!(!wants_rowcount("create procedure p as update t set a = 1"));
+        assert!(!wants_rowcount("select 'update' from t"));
+    }
+
+    #[test]
+    fn limit_select_rules() {
+        let l = |s: &str| limit_select(s, 201);
+        assert_eq!(l("select * from t where a = 'x;' order by 1").as_deref(), Some("select TOP (201) * from t where a = 'x;' order by 1"));
+        assert_eq!(l("SELECT DISTINCT a FROM t;").as_deref(), Some("SELECT DISTINCT TOP (201) a FROM t;"));
+        assert_eq!(l("select top 3000000 a.x from a").as_deref(), Some("select top (201) a.x from a"));
+        assert_eq!(l("select top (5) x from a").as_deref(), Some("select top (5) x from a"));
+        assert_eq!(l("with c as (select top 10 n from t union all select 1) select n from c order by n").as_deref(),
+            Some("with c as (select top 10 n from t union all select 1) select TOP (201) n from c order by n"));
+        assert_eq!(l("select * from t where x = @p"), Some("select TOP (201) * from t where x = @p".into()));
+        for s in [
+            "select 1 union select 2", "select * into x from t", "select * from t for xml auto", "select @a = 1 from t",
+            "select * from t order by 1 offset 5 rows", "select top 10 percent * from t", "select top (@n) * from t",
+            "select 1; select 2", "exec p", "update t set a = 1", "(select 1)", "select top 5 with ties a from t order by a",
+        ] {
+            assert_eq!(l(s), None, "{s}");
+        }
     }
 
     #[test]
@@ -871,5 +1218,16 @@ mod tests {
         assert_eq!(read_only_check("exec sp_who"), Err("EXEC".into()));
         assert_eq!(read_only_check("sp_who"), Err("SP_WHO".into()));
         assert_eq!(read_only_check("with c as (select 1 a) delete from t"), Err("DELETE".into()));
+        assert_eq!(read_only_check("select 1 disable trigger tr on t"), Err("DISABLE".into()));
+        assert_eq!(read_only_check("select 1; enable trigger all on database"), Err("ENABLE".into()));
+        assert_eq!(read_only_check("select 1 checkpoint"), Err("CHECKPOINT".into()));
+        assert_eq!(read_only_check("select 1 updatetext t.c @p 0 null 'x'"), Err("UPDATETEXT".into()));
+        assert_eq!(read_only_check("select 1 writetext t.c @p 'x'"), Err("WRITETEXT".into()));
+        assert_eq!(read_only_check("select 1; receive top(1) * from q"), Err("RECEIVE".into()));
+        assert_eq!(read_only_check("select 1; send on conversation @h ('x')"), Err("SEND".into()));
+        assert_eq!(read_only_check("select 1 bulk insert t from 'f'"), Err("BULK".into()));
+        assert_eq!(read_only_check("select 1 dbcc checkident('t', reseed, 0)"), Err("DBCC".into()));
+        assert_eq!(read_only_check("select 1 kill 52"), Err("KILL".into()));
+        assert!(read_only_check("select 'disable trigger' as [enable], dateadd(day, 1, getdate()) /* checkpoint */").is_ok());
     }
 }

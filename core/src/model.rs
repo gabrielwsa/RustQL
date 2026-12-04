@@ -251,13 +251,12 @@ fn percent_decode(s: &str) -> String {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+        if b[i] == b'%' && i + 2 < b.len()
+            && let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
                 out.push(v);
                 i += 3;
                 continue;
             }
-        }
         out.push(b[i]);
         i += 1;
     }
@@ -337,10 +336,58 @@ pub enum Value {
     Null,
     Bool(bool),
     Int(i64),
-    Float(f64),
+    /// NaN/±infinito vão como texto (`{"t":"float","v":"NaN"}`, `"Infinity"`,
+    /// `"-Infinity"`): o JSON não tem esses números e o serde_json os trocaria por null
+    Float(#[serde(with = "float_wire")] f64),
     Text(String),
     /// binário em base64; o grid mostra só o tamanho
     Bytes(String),
+}
+
+/// f64 no JSON do grid: finito como número; NaN/±infinito como texto.
+mod float_wire {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(f: &f64, s: S) -> Result<S::Ok, S::Error> {
+        if f.is_finite() {
+            s.serialize_f64(*f)
+        } else if f.is_nan() {
+            s.serialize_str("NaN")
+        } else if *f > 0.0 {
+            s.serialize_str("Infinity")
+        } else {
+            s.serialize_str("-Infinity")
+        }
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Wire {
+        Num(f64),
+        Str(String),
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+        match Wire::deserialize(d)? {
+            Wire::Num(f) => Ok(f),
+            Wire::Str(s) => parse(&s).ok_or_else(|| serde::de::Error::custom(format!("número inválido: {s}"))),
+        }
+    }
+
+    /// Aceita `NaN`, `Infinity`, `-Infinity` (e `inf`, `+inf`...) e número em texto.
+    pub fn parse(s: &str) -> Option<f64> {
+        let t = s.trim();
+        let (neg, body) = match t.strip_prefix('-') {
+            Some(b) => (true, b),
+            None => (false, t.strip_prefix('+').unwrap_or(t)),
+        };
+        let v = match body.to_ascii_lowercase().as_str() {
+            "nan" => f64::NAN,
+            "inf" | "infinity" => f64::INFINITY,
+            _ => return t.parse().ok(),
+        };
+        Some(if neg { -v } else { v })
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -352,4 +399,35 @@ pub struct QueryResult {
     /// há mais linhas além do limite de busca (DBeaver: "Fetch next page")
     pub has_more: bool,
     pub elapsed_ms: u64,
+    /// avisos do servidor e do driver para o Log: PRINT/RAISERROR nível <= 10,
+    /// RAISE NOTICE, "a instrução devolveu N conjuntos de resultados, só o 1º aparece"
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<String>,
+}
+
+#[cfg(test)]
+mod value_tests {
+    use super::*;
+
+    #[test]
+    fn float_wire_non_finite() {
+        let j = |v: Value| serde_json::to_string(&v).unwrap();
+        assert_eq!(j(Value::Float(1.5)), r#"{"t":"float","v":1.5}"#);
+        assert_eq!(j(Value::Float(f64::NAN)), r#"{"t":"float","v":"NaN"}"#);
+        assert_eq!(j(Value::Float(f64::INFINITY)), r#"{"t":"float","v":"Infinity"}"#);
+        assert_eq!(j(Value::Float(f64::NEG_INFINITY)), r#"{"t":"float","v":"-Infinity"}"#);
+        let back = |s: &str| serde_json::from_str::<Value>(s).unwrap();
+        assert_eq!(back(r#"{"t":"float","v":"Infinity"}"#), Value::Float(f64::INFINITY));
+        assert_eq!(back(r#"{"t":"float","v":"-Infinity"}"#), Value::Float(f64::NEG_INFINITY));
+        assert_eq!(back(r#"{"t":"float","v":"-inf"}"#), Value::Float(f64::NEG_INFINITY));
+        assert!(matches!(back(r#"{"t":"float","v":"NaN"}"#), Value::Float(f) if f.is_nan()));
+        assert_eq!(back(r#"{"t":"float","v":2.25}"#), Value::Float(2.25));
+        assert_eq!(back(r#"{"t":"float","v":"1e308"}"#), Value::Float(1e308));
+        assert!(serde_json::from_str::<Value>(r#"{"t":"float","v":"abc"}"#).is_err());
+        assert!(serde_json::from_str::<Value>(r#"{"t":"float","v":null}"#).is_err());
+        // dentro de um resultado inteiro (o grid recebe QueryResult)
+        let r = QueryResult { rows: vec![vec![Value::Float(f64::NAN), Value::Int(1)]], ..Default::default() };
+        let s = serde_json::to_string(&r).unwrap();
+        assert!(s.contains(r#"{"t":"float","v":"NaN"}"#), "{s}");
+    }
 }

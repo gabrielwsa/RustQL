@@ -55,7 +55,7 @@ impl AppState {
     pub(crate) async fn policy_guard(&self, id: Uuid, sql_text: &str) -> Result<()> {
         let Ok(cfg) = self.store.lock().await.get(id).cloned() else { return Ok(()) };
         let policy = self.profiles.lock().await.policy_of(&cfg);
-        profile::guard(policy, sql_text)
+        profile::guard(policy, sql_text, Some(cfg.driver))
     }
 
     pub(crate) async fn session(&self, id: Uuid) -> Result<Arc<Mutex<Box<dyn Session>>>> {
@@ -308,9 +308,8 @@ async fn children(state: tauri::State<'_, AppState>, id: Uuid, path: ObjectPath)
         Ok(r) => r,
         Err(_) => {
             // a resposta foi abandonada no meio: o protocolo da sessão ficou dessincronizado
-            if let Some(open) = state.sessions.lock().await.remove(&id) {
-                if let Some(c) = &open.cancel { c.cancel().await.ok(); }
-            }
+            if let Some(open) = state.sessions.lock().await.remove(&id)
+                && let Some(c) = &open.cancel { c.cancel().await.ok(); }
             Err(Error::Database("o servidor não respondeu em 60 s ao listar os objetos; a conexão foi fechada, conecte de novo".into()))
         }
     };
@@ -332,7 +331,16 @@ async fn execute(
     id: Uuid,
     sql: String,
     fetch_size: Option<usize>,
+    // aba de dados: WHERE / ORDER BY digitados; cada um tem de ser um pedaço só
+    // (`1=1; drop table x` não pode virar outra instrução)
+    fragments: Option<Vec<String>>,
 ) -> Result<QueryResult> {
+    if let Some(f) = fragments.filter(|f| !f.is_empty()) {
+        let driver = state.store.lock().await.get(id)?.driver;
+        if f.iter().any(|x| !sql::is_single_fragment(x, Some(driver))) {
+            return Err(dbviwear_core::Error::Database("WHERE / ORDER BY aceitam só um pedaço da consulta: tire o ; (outra instrução não roda aqui)".into()));
+        }
+    }
     state.policy_guard(id, &sql).await?;
     let s = state.session(id).await?;
     let mut s = s.lock().await;
@@ -347,7 +355,7 @@ async fn execute(
                 applog::line("execute: conexão caiu e foi refeita");
                 let s2 = state.session(id).await?;
                 let mut s2 = s2.lock().await;
-                res = if dbviwear_core::sql::is_query(&sql) {
+                res = if dbviwear_core::sql::is_query(&sql, state.store.lock().await.get(id).ok().map(|c| c.driver)) {
                     s2.execute(&sql, fetch_size).await
                 } else {
                     Err(Error::Database("a conexão tinha caído e foi refeita; a instrução pode não ter sido executada: confira e execute de novo".into()))
@@ -377,14 +385,21 @@ async fn cancel(state: tauri::State<'_, AppState>, id: Uuid) -> Result<()> {
 }
 
 #[tauri::command]
-fn split_sql(script: String) -> Vec<Statement> {
+fn split_sql(script: String, driver: Option<dbviwear_core::model::DriverKind>) -> Vec<Statement> {
     // como no editor: também separa por linha em branco e por SELECT/UPDATE... sem `;`
-    sql::split_smart(&script)
+    // `driver` (opcional): regras do dialeto (GO, DELIMITER, `\` do MySQL, [ ]...)
+    sql::split_smart(&script, driver)
 }
 
 #[tauri::command]
-fn statement_at(script: String, offset: usize) -> Option<Statement> {
-    sql::statement_at(&script, offset)
+fn sql_read_only(sqls: Vec<String>, driver: Option<dbviwear_core::model::DriverKind>) -> bool {
+    // mesma regra do bloqueio do perfil (backend): usada no "Confirmar" de Produção
+    sqls.iter().all(|s| profile::read_only_stmt(s, driver))
+}
+
+#[tauri::command]
+fn statement_at(script: String, offset: usize, driver: Option<dbviwear_core::model::DriverKind>) -> Option<Statement> {
+    sql::statement_at(&script, offset, driver)
 }
 
 fn main() {
@@ -439,6 +454,7 @@ fn main() {
             execute,
             cancel,
             split_sql,
+            sql_read_only,
             statement_at,
             export::export_result,
             edit::edit_script, edit::apply_changes, edit::edit_lookup,

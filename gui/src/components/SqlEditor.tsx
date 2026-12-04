@@ -11,7 +11,7 @@ import CodeEditor, { EditorHandle, markError } from "./CodeEditor";
 import { errorSpan, stmtOffset } from "../editor/errspan";
 import ResultGrid, { fmtMs } from "./ResultGrid";
 import { ask, policyCheck } from "./Confirm";
-import { t } from "../i18n";
+import { t, pl } from "../i18n";
 import { matchArea, useKeymap, withKey } from "../keymap";
 import { tint, useProfiles } from "../profiles";
 import { ProfileBadge } from "./ProfileEditor";
@@ -176,7 +176,9 @@ export default function SqlEditor(p: Props) {
     let sqls: string[] | null;
     try { sqls = await substitute(raw); } catch (e) { return fail(String(e)); }
     if (!sqls) return;
-    if (!(await policyCheck(conn, t.prodConfirm, !sqls.every(isReadOnlySql)))) return;
+    // classificação do backend: T-SQL sem `;` (`select 1 delete from t`), `\` por dialeto...
+    const ro = await api.sqlReadOnly(sqls, conn.driver).catch(() => sqls.every(isReadOnlySql));
+    if (!(await policyCheck(conn, t.prodConfirm, !ro))) return;
     if (store.s.busy) return;
     // o Log fica fechado: só volta quando der erro
     set((x) => ({ busy: true, logClosed: true, panel: x.panel === "log" ? (x.results[x.results.length - 1]?.id ?? "none") : x.panel }));
@@ -187,8 +189,13 @@ export default function SqlEditor(p: Props) {
       for (const sql of sqls) {
         try {
           const r = await api.execute(conn.id, sql, fetch);
-          addLog(sql, r.affected != null ? `${r.affected} ${t.affected}, ${fmtMs(r.elapsed_ms)}`
-            : `${r.rows.length}${r.has_more ? "+" : ""} ${t.rows}, ${fmtMs(r.elapsed_ms)}`, true);
+          addLog(sql, r.affected != null ? `${r.affected} ${pl(r.affected, t.affected, t.affected1)}, ${fmtMs(r.elapsed_ms)}`
+            : `${r.rows.length}${r.has_more ? "+" : ""} ${pl(r.has_more ? 2 : r.rows.length, t.rows, t.rows1)}, ${fmtMs(r.elapsed_ms)}`, true);
+          // avisos do servidor vão para o Log e o deixam aberto (não somem em silêncio)
+          if (r.notices?.length) {
+            addLog(sql, r.notices.join("\n"), true);
+            set(() => ({ logClosed: false }));
+          }
           const tab: ResTab = { id: 0, title: "", r, sql, fetch };
           if (mode === "script") {
             lastAny = tab;
@@ -239,7 +246,7 @@ export default function SqlEditor(p: Props) {
     const doc = v.state.doc.toString();
     const sel = doc.slice(from, to).trim();
     if (sel) return runSelection(mode);
-    const st = await api.statementAt(doc, byteOffset(doc, head));
+    const st = await api.statementAt(doc, byteOffset(doc, head), cur.current.conn?.driver);
     if (st) run([st.text], mode);
   };
 
@@ -250,7 +257,7 @@ export default function SqlEditor(p: Props) {
     const { from, to } = v.state.selection.main;
     const sel = v.state.sliceDoc(from, to);
     if (!sel.trim()) return fail(t.edNoSelection);
-    const list = (await api.splitSql(sel)).map((x) => x.text);
+    const list = (await api.splitSql(sel, cur.current.conn?.driver)).map((x) => x.text);
     if (list.length > 1) run(list, "script"); else run(list, mode);
   };
 
@@ -263,7 +270,7 @@ export default function SqlEditor(p: Props) {
     const { from, to, head } = v.state.selection.main;
     const doc = v.state.doc.toString();
     let raw = doc.slice(from, to).trim();
-    if (!raw) raw = (await api.statementAt(doc, byteOffset(doc, head)))?.text ?? "";
+    if (!raw) raw = (await api.statementAt(doc, byteOffset(doc, head), cur.current.conn?.driver))?.text ?? "";
     if (!raw) return;
     let sqls: string[] | null;
     try { sqls = await substitute([raw]); } catch (e) { return fail(String(e)); }
@@ -296,7 +303,7 @@ export default function SqlEditor(p: Props) {
     const v = handle.view;
     const sel = v ? v.state.sliceDoc(v.state.selection.main.from, v.state.selection.main.to) : "";
     const doc = sel.trim() ? sel : v?.state.doc.toString() ?? p.text;
-    run((await api.splitSql(doc)).map((x) => x.text), "script");
+    run((await api.splitSql(doc, cur.current.conn?.driver)).map((x) => x.text), "script");
   };
 
   const format = () => {

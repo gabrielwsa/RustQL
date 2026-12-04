@@ -1,3 +1,4 @@
+import { isSingleFragment } from "../grid/fragment";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { friendlyError } from "../errors";
 import { api, ConnectionConfig, QueryResult, qualifiedName } from "../api";
@@ -65,12 +66,14 @@ export default function DataTab({ conn, path, isConnected, where, orderBy, onFil
   const run = useCallback(async (wh: string, ob: string, fetch: number | null = settings().pageSize) => {
     if (!isConnected) { setErr(null); setClosed(true); return; }
     setClosed(false);
+    // WHERE / ORDER BY são um pedaço da consulta: `;` fora de string seria outra instrução
+    if (!isSingleFragment(wh, conn.driver) || !isSingleFragment(ob, conn.driver)) { setErr(t.dfOneStmt); return; }
     const q = build(wh, ob);
     setBusy(true);
     setErr(null);
     fetchRef.current = fetch;
     try {
-      const res = await api.execute(conn.id, q, fetch);
+      const res = await api.execute(conn.id, q, fetch, [wh, ob]);
       setR(res);
       setSql(q);
       onFilter(wh, ob);
@@ -133,7 +136,8 @@ export default function DataTab({ conn, path, isConnected, where, orderBy, onFil
           ? <button className="icon" onClick={() => api.cancel(conn.id)} title={t.cancel}>{"\uf04d"}</button>
           : <button className="icon" onClick={() => run(where, orderBy)} title={t.refresh}>{"\uf021"}</button>}
         <button className="icon" onClick={() => onOpenScript(path[path.length - 1], build(w, o) + ";")} title={t.dfOpenSql}>{"\uf121"}</button>
-        <ProfileBadge conn={conn} />
+        {/* largura fixa: o nome do perfil (Produção, Teste...) não muda o tamanho dos campos */}
+        <span className="df-prof"><ProfileBadge conn={conn} /></span>
       </div>
       {err && <div className="df-err">{err}</div>}
       {closed && !isConnected && (

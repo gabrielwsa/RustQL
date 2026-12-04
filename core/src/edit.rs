@@ -118,7 +118,39 @@ pub fn table_ref(d: DriverKind, t: &EditTable, system_naming: bool) -> String {
     }
 }
 
-/// Literal SQL do valor no dialeto.
+/// Número real como literal: notação comum na faixa usual e científica fora dela
+/// (`1e308` em vez de 309 dígitos, que o MySQL leria como DECIMAL). Só valores finitos.
+pub fn float_sql(f: f64) -> String {
+    let a = f.abs();
+    if a == 0.0 || (1e-5..1e16).contains(&a) {
+        f.to_string()
+    } else {
+        format!("{f:e}")
+    }
+}
+
+/// NaN/±infinito no dialeto, ou o motivo de não caber.
+/// PG: `'NaN'::float8`; SQLite: `9e999` (infinito; NaN vira NULL lá, então recusa);
+/// MySQL, SQL Server, Db2: o tipo não guarda esses valores.
+pub fn non_finite_sql(d: DriverKind, f: f64) -> Result<String> {
+    let name = if f.is_nan() { "NaN" } else if f > 0.0 { "Infinity" } else { "-Infinity" };
+    match d {
+        DriverKind::Postgres => Ok(format!("'{name}'::float8")),
+        DriverKind::Sqlite if !f.is_nan() => Ok((if f > 0.0 { "9e999" } else { "-9e999" }).into()),
+        _ => Err(Error::Database(format!("{} não guarda o valor {name} em colunas numéricas", d.label()))),
+    }
+}
+
+/// O valor cabe no dialeto? (hoje só NaN/±infinito podem não caber)
+pub fn check_value(d: DriverKind, v: &Value) -> Result<()> {
+    match v {
+        Value::Float(f) if !f.is_finite() => non_finite_sql(d, *f).map(|_| ()),
+        _ => Ok(()),
+    }
+}
+
+/// Literal SQL do valor no dialeto. NaN/±infinito sem representação no dialeto
+/// saem como texto: confira antes com [`check_value`] (`statements` já confere).
 pub fn literal(d: DriverKind, v: &Value) -> String {
     match v {
         Value::Null => "NULL".into(),
@@ -127,8 +159,8 @@ pub fn literal(d: DriverKind, v: &Value) -> String {
             _ => (if *b { "TRUE" } else { "FALSE" }).into(),
         },
         Value::Int(i) => i.to_string(),
-        Value::Float(f) if f.is_finite() => f.to_string(),
-        Value::Float(f) => format!("'{f}'"),
+        Value::Float(f) if f.is_finite() => float_sql(*f),
+        Value::Float(f) => non_finite_sql(d, *f).unwrap_or_else(|_| format!("'{f}'")),
         Value::Text(s) => {
             let mut e = s.replace('\'', "''");
             if is_mysql(d) {
@@ -207,6 +239,21 @@ pub fn statements(req: &EditRequest) -> Result<Vec<EditStatement>> {
         return Err(Error::Database(format!("edição de dados não suportada para {}", d.label())));
     }
     let t = table_ref(d, &req.table, req.system_naming);
+    // NaN/±infinito que o banco não guarda: erro claro antes de gerar qualquer SQL
+    for ch in &req.changes {
+        let (keys, cells): (&[(String, Value)], &[(String, CellValue)]) = match ch {
+            RowChange::Update { key, set } => (key, set),
+            RowChange::Insert { values } => (&[], values),
+            RowChange::Delete { key } => (key, &[]),
+        };
+        let vals = keys.iter().map(|(c, v)| (c, v)).chain(cells.iter().filter_map(|(c, v)| match v {
+            CellValue::Value(v) => Some((c, v)),
+            CellValue::Special(_) => None,
+        }));
+        for (c, v) in vals {
+            check_value(d, v).map_err(|e| Error::Database(format!("coluna {c}: {e}")))?;
+        }
+    }
     let need_key = |k: &[(String, Value)]| {
         if k.is_empty() { Err(Error::Database("linha sem chave primária".into())) } else { Ok(()) }
     };
@@ -283,18 +330,121 @@ pub fn check_affected(st: &EditStatement, affected: Option<u64>) -> Result<()> {
 pub struct ApplyReport {
     pub applied: usize,
     pub transactional: bool,
+    /// havia transação aberta pelo usuário na sessão (BEGIN no editor): a gravação
+    /// rodou num SAVEPOINT e NÃO foi confirmada; fica pendente do COMMIT do usuário
+    pub in_user_tx: bool,
 }
 
-/// Roda tudo numa transação: SQL (BEGIN/COMMIT) ou a do driver (Db2 for i, pelo
+/// SAVEPOINT para gravar dentro da transação do usuário: (criar, desfazer até ele, liberar).
+/// SQL Server não libera savepoint (some no COMMIT/ROLLBACK da transação).
+pub fn savepoint(d: DriverKind) -> Option<(&'static str, &'static str, Option<&'static str>)> {
+    match d {
+        DriverKind::Postgres | DriverKind::MySql | DriverKind::MariaDb | DriverKind::Sqlite => {
+            Some(("SAVEPOINT rustql_grid", "ROLLBACK TO SAVEPOINT rustql_grid", Some("RELEASE SAVEPOINT rustql_grid")))
+        }
+        DriverKind::MsSql => Some(("SAVE TRANSACTION rustql_grid", "ROLLBACK TRANSACTION rustql_grid", None)),
+        DriverKind::Db2i | DriverKind::Db2 => Some((
+            "SAVEPOINT rustql_grid ON ROLLBACK RETAIN CURSORS",
+            "ROLLBACK TO SAVEPOINT rustql_grid",
+            Some("RELEASE SAVEPOINT rustql_grid"),
+        )),
+        _ => None,
+    }
+}
+
+/// Como uma gravação (grid, cópia de tabela) protege o que faz.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxMode {
+    /// BEGIN / COMMIT / ROLLBACK em SQL (de [`transaction`])
+    Sql(&'static str, &'static str, &'static str),
+    /// o usuário já tem transação aberta na sessão (editor e grid dividem a sessão):
+    /// SAVEPOINT, sem COMMIT nem ROLLBACK da transação dele (de [`savepoint`])
+    Savepoint(&'static str, &'static str, Option<&'static str>),
+    /// `Session::tx_begin/tx_end` (Db2 for i, pelo protocolo)
+    Driver,
+    /// sem transação (o usuário aceitou: tabela sem journal no IBM i)
+    None,
+}
+
+impl TxMode {
+    pub fn transactional(self) -> bool {
+        self != TxMode::None
+    }
+    pub fn in_user_tx(self) -> bool {
+        matches!(self, TxMode::Savepoint(..))
+    }
+}
+
+/// Abre a proteção da gravação. Antes de qualquer BEGIN pergunta ao driver se o
+/// usuário já tem transação aberta: no PG um ROLLBACK nosso desfaria o trabalho dele
+/// e no MySQL o START TRANSACTION faria COMMIT implícito dele. `None` do driver
+/// (não sabe; Db2 for i) mantém o caminho de sempre.
+pub async fn tx_open(s: &mut dyn Session, d: DriverKind, no_tx: bool) -> Result<TxMode> {
+    if no_tx {
+        return Ok(TxMode::None);
+    }
+    if s.in_transaction().await? == Some(true) {
+        let Some((begin, rollback, release)) = savepoint(d) else {
+            return Err(Error::Database(
+                "há uma transação aberta nesta conexão e este banco não tem SAVEPOINT: faça COMMIT ou ROLLBACK no editor antes de gravar".into(),
+            ));
+        };
+        s.execute(begin, None).await?;
+        return Ok(TxMode::Savepoint(begin, rollback, release));
+    }
+    if let Some((begin, commit, rollback)) = transaction(d) {
+        s.execute(begin, None).await?;
+        return Ok(TxMode::Sql(begin, commit, rollback));
+    }
+    Ok(if s.tx_begin().await? { TxMode::Driver } else { TxMode::None })
+}
+
+/// Fecha a proteção: `ok` confirma (COMMIT, ou só libera o SAVEPOINT), senão desfaz
+/// (ROLLBACK, ou ROLLBACK TO SAVEPOINT: o que o usuário fez antes continua pendente).
+pub async fn tx_close(s: &mut dyn Session, m: TxMode, ok: bool) -> Result<()> {
+    match (m, ok) {
+        (TxMode::Sql(_, commit, rollback), true) => {
+            if let Err(e) = s.execute(commit, None).await {
+                s.execute(rollback, None).await.ok();
+                return Err(e);
+            }
+        }
+        (TxMode::Sql(_, _, rollback), false) => {
+            s.execute(rollback, None).await?;
+        }
+        (TxMode::Savepoint(_, _, release), true) => {
+            if let Some(rel) = release {
+                s.execute(rel, None).await?;
+            }
+        }
+        (TxMode::Savepoint(_, rollback, release), false) => {
+            s.execute(rollback, None).await?;
+            if let Some(rel) = release {
+                s.execute(rel, None).await.ok();
+            }
+        }
+        (TxMode::Driver, ok) => s.tx_end(ok).await?,
+        (TxMode::None, _) => {}
+    }
+    Ok(())
+}
+
+/// Texto do "desfeito" conforme o modo (a GUI procura "nada foi gravado").
+pub fn undone_note(m: TxMode, rollback_ok: bool) -> &'static str {
+    match (rollback_ok, m.in_user_tx()) {
+        (true, false) => "nada foi gravado",
+        (true, true) => "nada foi gravado; a transação aberta no editor continua pendente",
+        (false, _) => "ROLLBACK falhou",
+    }
+}
+
+/// Roda tudo numa transação: SQL (BEGIN/COMMIT), SAVEPOINT dentro da transação
+/// que o usuário abriu no editor (sem COMMIT), ou a do driver (Db2 for i, pelo
 /// protocolo). Qualquer erro ou contagem diferente de 1 desfaz tudo.
 /// `no_tx`: o usuário aceitou gravar sem transação (tabela sem journal no IBM i).
 pub async fn apply(s: &mut dyn Session, d: DriverKind, stmts: &[EditStatement], no_tx: bool) -> Result<ApplyReport> {
-    let sql_tx = if no_tx { None } else { transaction(d) };
-    let driver_tx = !no_tx && sql_tx.is_none() && s.tx_begin().await?;
-    if let Some((begin, _, _)) = sql_tx {
-        s.execute(begin, None).await?;
-    }
-    if sql_tx.is_none() && !driver_tx {
+    let mode = tx_open(s, d, no_tx).await?;
+    if mode == TxMode::None {
         // sem transação: para no primeiro erro e diz quantas já foram gravadas
         for (i, st) in stmts.iter().enumerate() {
             let r = s.execute(&st.sql, None).await.and_then(|r| check_affected(st, r.affected));
@@ -307,7 +457,7 @@ pub async fn apply(s: &mut dyn Session, d: DriverKind, stmts: &[EditStatement], 
                 )));
             }
         }
-        return Ok(ApplyReport { applied: stmts.len(), transactional: false });
+        return Ok(ApplyReport { applied: stmts.len(), transactional: false, in_user_tx: false });
     }
     let mut failed = None;
     for (i, st) in stmts.iter().enumerate() {
@@ -316,24 +466,12 @@ pub async fn apply(s: &mut dyn Session, d: DriverKind, stmts: &[EditStatement], 
             break;
         }
     }
-    match (failed, sql_tx) {
-        (None, Some((_, commit, rollback))) => {
-            if let Err(e) = s.execute(commit, None).await {
-                s.execute(rollback, None).await.ok();
-                return Err(e);
-            }
-        }
-        (None, None) => s.tx_end(true).await?,
-        (Some(msg), Some((_, _, rollback))) => {
-            let note = if s.execute(rollback, None).await.is_ok() { "nada foi gravado" } else { "ROLLBACK falhou" };
-            return Err(Error::Database(format!("{msg} ({note})")));
-        }
-        (Some(msg), None) => {
-            let note = if s.tx_end(false).await.is_ok() { "nada foi gravado" } else { "ROLLBACK falhou" };
-            return Err(Error::Database(format!("{msg} ({note})")));
-        }
+    if let Some(msg) = failed {
+        let ok = tx_close(s, mode, false).await.is_ok();
+        return Err(Error::Database(format!("{msg} ({})", undone_note(mode, ok))));
     }
-    Ok(ApplyReport { applied: stmts.len(), transactional: true })
+    tx_close(s, mode, true).await?;
+    Ok(ApplyReport { applied: stmts.len(), transactional: true, in_user_tx: mode.in_user_tx() })
 }
 
 #[cfg(test)]
@@ -402,7 +540,7 @@ mod tests {
     #[test]
     fn floats_empty_insert_and_errors() {
         assert_eq!(literal(DriverKind::Postgres, &Value::Float(3.25)), "3.25");
-        assert_eq!(literal(DriverKind::Postgres, &Value::Float(f64::NAN)), "'NaN'");
+        assert_eq!(literal(DriverKind::Postgres, &Value::Float(f64::NAN)), "'NaN'::float8");
         let ins = |d| statements(&req(d, None, vec![RowChange::Insert { values: vec![] }]));
         assert_eq!(ins(DriverKind::Postgres).unwrap()[0].sql, r#"INSERT INTO "t" DEFAULT VALUES"#);
         assert_eq!(ins(DriverKind::MySql).unwrap()[0].sql, "INSERT INTO `t` () VALUES ()");
@@ -412,6 +550,138 @@ mod tests {
         // UPDATE sem colunas não gera nada
         let r = req(DriverKind::Sqlite, None, vec![RowChange::Update { key: vec![kv("id", Value::Int(1))], set: vec![] }]);
         assert!(statements(&r).unwrap().is_empty());
+    }
+
+    #[test]
+    fn float_literals_and_non_finite() {
+        let f = |d, x: f64| literal(d, &Value::Float(x));
+        assert_eq!(f(DriverKind::MySql, 1e308), "1e308");
+        assert_eq!(f(DriverKind::MySql, -1.5e300), "-1.5e300");
+        assert_eq!(f(DriverKind::MySql, 1e16), "1e16");
+        assert_eq!(f(DriverKind::MySql, 9999999999999998.0), "9999999999999998");
+        assert_eq!(f(DriverKind::MySql, 1.5e-7), "1.5e-7");
+        assert_eq!(f(DriverKind::MySql, 0.00001), "0.00001");
+        assert_eq!(f(DriverKind::MySql, 0.0), "0");
+        assert_eq!(f(DriverKind::MySql, 0.1), "0.1");
+        assert_eq!(f(DriverKind::MySql, f64::MIN_POSITIVE), "2.2250738585072014e-308");
+        // o literal volta exatamente ao mesmo f64
+        for x in [1e308, 1.7976931348623157e308, 5e-324, 1.5e-7, 123456.789, -0.5] {
+            assert_eq!(f(DriverKind::Postgres, x).parse::<f64>().unwrap(), x);
+        }
+        assert_eq!(f(DriverKind::Postgres, f64::INFINITY), "'Infinity'::float8");
+        assert_eq!(f(DriverKind::Postgres, f64::NEG_INFINITY), "'-Infinity'::float8");
+        assert_eq!(f(DriverKind::Sqlite, f64::INFINITY), "9e999");
+        assert_eq!(f(DriverKind::Sqlite, f64::NEG_INFINITY), "-9e999");
+        // sem representação: erro claro em statements
+        let upd = |d, x: f64| statements(&req(d, None, vec![RowChange::Update { key: vec![kv("id", Value::Int(1))], set: vec![kv("v", Value::Float(x))] }]));
+        assert!(upd(DriverKind::Postgres, f64::NAN).unwrap()[0].sql.ends_with(r#"SET "v" = 'NaN'::float8 WHERE "id" = 1"#));
+        let e = upd(DriverKind::MySql, f64::INFINITY).unwrap_err().to_string();
+        assert!(e.contains("coluna v") && e.contains("Infinity"), "{e}");
+        assert!(upd(DriverKind::Sqlite, f64::NAN).is_err());
+        assert!(upd(DriverKind::Db2i, f64::NAN).is_err());
+        // chave com NaN também é conferida
+        let del = statements(&req(DriverKind::MySql, None, vec![RowChange::Delete { key: vec![kv("v", Value::Float(f64::NAN))] }]));
+        assert!(del.is_err());
+        // pelo JSON do frontend
+        let r: EditRequest = serde_json::from_str(
+            r#"{"dialect":"postgres","table":{"name":"t"},"changes":[{"op":"insert","values":[["v",{"t":"float","v":"-Infinity"}]]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(statements(&r).unwrap()[0].sql, r#"INSERT INTO "t" ("v") VALUES ('-Infinity'::float8)"#);
+    }
+
+    // --- sessão de mentira para o roteiro de transação ---
+    use crate::entity::Entity;
+    use crate::model::{DbObject, ObjectPath, QueryResult};
+    use std::sync::Arc;
+
+    struct Fake {
+        in_tx: Option<bool>,
+        fail_on: Option<&'static str>,
+        log: Vec<String>,
+    }
+
+    #[async_trait::async_trait]
+    impl Session for Fake {
+        async fn server_version(&mut self) -> Result<String> {
+            Ok("fake".into())
+        }
+        fn cancel_handle(&self) -> Option<Arc<dyn crate::driver::CancelHandle>> {
+            None
+        }
+        async fn execute(&mut self, sql: &str, _f: Option<usize>) -> Result<QueryResult> {
+            self.log.push(sql.to_string());
+            if self.fail_on.is_some_and(|f| sql.contains(f)) {
+                return Err(Error::Database("falhou".into()));
+            }
+            Ok(QueryResult { affected: Some(1), ..Default::default() })
+        }
+        async fn children(&mut self, _p: &ObjectPath) -> Result<Vec<DbObject>> {
+            Ok(vec![])
+        }
+        async fn ddl(&mut self, _p: &ObjectPath) -> Result<String> {
+            Ok(String::new())
+        }
+        async fn entity(&mut self, _p: &ObjectPath) -> Result<Entity> {
+            Err(Error::Database("x".into()))
+        }
+        async fn in_transaction(&mut self) -> Result<Option<bool>> {
+            Ok(self.in_tx)
+        }
+        async fn close(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn block_on<F: std::future::Future>(f: F) -> F::Output {
+        let mut f = std::pin::pin!(f);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        loop {
+            if let std::task::Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+                return v;
+            }
+        }
+    }
+
+    #[test]
+    fn apply_respects_user_transaction() {
+        let st = |sql: &str| EditStatement { sql: sql.into(), expect_one: true };
+        let stmts = vec![st("UPDATE a"), st("UPDATE b")];
+        let run = |d, in_tx, fail_on| {
+            let mut s = Fake { in_tx, fail_on, log: vec![] };
+            let r = block_on(apply(&mut s, d, &stmts, false));
+            (r, s.log)
+        };
+        // sem transação do usuário: BEGIN/COMMIT de sempre
+        let (r, log) = run(DriverKind::Postgres, Some(false), None);
+        assert!(!r.unwrap().in_user_tx);
+        assert_eq!(log, ["BEGIN", "UPDATE a", "UPDATE b", "COMMIT"]);
+        // driver não sabe (None): igual
+        let (_, log) = run(DriverKind::MySql, None, None);
+        assert_eq!(log, ["START TRANSACTION", "UPDATE a", "UPDATE b", "COMMIT"]);
+        // transação aberta no editor: SAVEPOINT, sem COMMIT
+        let (r, log) = run(DriverKind::MySql, Some(true), None);
+        let r = r.unwrap();
+        assert!(r.in_user_tx && r.transactional);
+        assert_eq!(log, ["SAVEPOINT rustql_grid", "UPDATE a", "UPDATE b", "RELEASE SAVEPOINT rustql_grid"]);
+        // falha: volta só até o SAVEPOINT, sem ROLLBACK da transação do usuário
+        let (r, log) = run(DriverKind::Postgres, Some(true), Some("UPDATE b"));
+        let e = r.unwrap_err().to_string();
+        assert!(e.contains("nada foi gravado") && e.contains("continua pendente"), "{e}");
+        assert_eq!(log, ["SAVEPOINT rustql_grid", "UPDATE a", "UPDATE b", "ROLLBACK TO SAVEPOINT rustql_grid", "RELEASE SAVEPOINT rustql_grid"]);
+        assert!(!log.iter().any(|l| l == "ROLLBACK" || l == "COMMIT"));
+        // SQL Server: SAVE TRANSACTION / ROLLBACK TRANSACTION nome, sem release
+        let (_, log) = run(DriverKind::MsSql, Some(true), Some("UPDATE a"));
+        assert_eq!(log, ["SAVE TRANSACTION rustql_grid", "UPDATE a", "ROLLBACK TRANSACTION rustql_grid"]);
+        // sem transação do usuário e falha: ROLLBACK completo
+        let (r, log) = run(DriverKind::Sqlite, Some(false), Some("UPDATE a"));
+        assert!(r.unwrap_err().to_string().ends_with("(nada foi gravado)"));
+        assert_eq!(log.last().unwrap(), "ROLLBACK");
+        // no_tx ignora tudo
+        let mut s = Fake { in_tx: Some(true), fail_on: None, log: vec![] };
+        let r = block_on(apply(&mut s, DriverKind::Postgres, &stmts, true)).unwrap();
+        assert!(!r.transactional && !r.in_user_tx);
+        assert_eq!(s.log, ["UPDATE a", "UPDATE b"]);
     }
 
     #[test]

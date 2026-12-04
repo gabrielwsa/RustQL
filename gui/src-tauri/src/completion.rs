@@ -77,11 +77,10 @@ fn default_schemas(cfg: &ConnectionConfig, schemas: &[String]) -> Vec<String> {
     };
     let mut out: Vec<String> = Vec::new();
     for w in wanted {
-        if let Some(s) = resolve(schemas, &w) {
-            if !out.contains(&s) {
+        if let Some(s) = resolve(schemas, &w)
+            && !out.contains(&s) {
                 out.push(s);
             }
-        }
     }
     out
 }
@@ -144,11 +143,10 @@ pub async fn completion_names(
     let defaults = default_schemas(&cfg, &all);
     let mut want = defaults.clone();
     for s in schemas.unwrap_or_default() {
-        if let Some(s) = resolve(&all, &s) {
-            if !want.contains(&s) {
+        if let Some(s) = resolve(&all, &s)
+            && !want.contains(&s) {
                 want.push(s);
             }
-        }
     }
     want.truncate(MAX_PER_CALL);
 

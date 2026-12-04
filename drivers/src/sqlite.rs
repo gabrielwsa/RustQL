@@ -106,17 +106,21 @@ impl Session for LiteSession {
     async fn execute(&mut self, sql: &str, fetch_size: Option<usize>) -> Result<QueryResult> {
         let sql = sql.to_string();
         self.run(move |c| {
+            // changes() é da última INSERT/UPDATE/DELETE, mesmo que a instrução atual
+            // seja DDL/BEGIN/VACUUM: só vale se total_changes() andou
+            let before = c.total_changes();
             let mut st = match c.prepare(&sql) {
                 Ok(s) => s,
                 Err(rusqlite::Error::MultipleStatement) => {
                     c.execute_batch(&sql).map_err(lite_err)?;
-                    return Ok(QueryResult { affected: Some(c.changes()), ..Default::default() });
+                    return Ok(QueryResult { affected: Some(c.total_changes() - before), ..Default::default() });
                 }
                 Err(e) => return Err(lite_err(e)),
             };
             if st.column_count() == 0 {
                 st.raw_execute().map_err(lite_err)?;
-                return Ok(QueryResult { affected: Some(c.changes()), ..Default::default() });
+                let n = if c.total_changes() != before { c.changes() } else { 0 };
+                return Ok(QueryResult { affected: Some(n), ..Default::default() });
             }
             let columns = st
                 .columns()
@@ -135,9 +139,13 @@ impl Session for LiteSession {
             if has_more {
                 rows.pop();
             }
-            Ok(QueryResult { columns, rows, affected: None, has_more, elapsed_ms: 0 })
+            Ok(QueryResult { columns, rows, affected: None, has_more, elapsed_ms: 0, notices: Vec::new() })
         })
         .await
+    }
+
+    async fn in_transaction(&mut self) -> Result<Option<bool>> {
+        self.run(|c| Ok(Some(!c.is_autocommit()))).await
     }
 
     async fn children(&mut self, parent: &ObjectPath) -> Result<Vec<DbObject>> {
@@ -229,6 +237,9 @@ fn lite_entity(c: &Connection, name: &str) -> rusqlite::Result<Option<Entity>> {
             pk: pkpos > 0,
             generated: r.get::<_, i64>(6)? >= 2,
             extra: None,
+            charset: None,
+            collation: None,
+            generation_expr: None,
         });
     }
     pk.sort();
@@ -347,6 +358,38 @@ fn trigger_parts(sql: &str) -> (String, String) {
 
 #[cfg(test)]
 mod tests {
+    use dbviwear_core::driver::Driver;
+    use dbviwear_core::model::ConnectionConfig;
+
+    /// `affected` de DDL/BEGIN/VACUUM não pode herdar o changes() da DML anterior.
+    #[tokio::test]
+    async fn affected_only_for_dml() {
+        let file = std::env::temp_dir().join(format!("dbviwear-aff-{}.db", uuid::Uuid::new_v4()));
+        let (cfg, _) = ConnectionConfig::from_url(&format!("sqlite://{}", file.display())).unwrap();
+        let mut s = super::SqliteDriver.connect(&cfg, None).await.unwrap();
+        let mut aff = async |sql: &str| s.execute(sql, None).await.unwrap().affected;
+        assert_eq!(aff("create table t (a int)").await, Some(0));
+        assert_eq!(aff("insert into t values (1), (2), (3)").await, Some(3));
+        assert_eq!(aff("create table u (a int)").await, Some(0));
+        assert_eq!(aff("begin").await, Some(0));
+        assert_eq!(aff("update t set a = a where a > 1").await, Some(2));
+        assert_eq!(aff("commit").await, Some(0));
+        assert_eq!(aff("vacuum").await, Some(0));
+        assert_eq!(aff("delete from t where a = 99").await, Some(0));
+        assert_eq!(aff("create trigger tg after delete on t begin insert into u values (old.a); insert into u values (old.a); end").await, Some(0));
+        // o gatilho grava 2 linhas; a instrução apagou 1
+        assert_eq!(aff("delete from t where a = 1").await, Some(1));
+        assert_eq!(aff("drop table u").await, Some(0));
+        drop(aff);
+        assert_eq!(s.in_transaction().await.unwrap(), Some(false));
+        s.execute("begin", None).await.unwrap();
+        assert_eq!(s.in_transaction().await.unwrap(), Some(true));
+        s.execute("rollback", None).await.unwrap();
+        assert_eq!(s.in_transaction().await.unwrap(), Some(false));
+        s.close().await.unwrap();
+        std::fs::remove_file(file).ok();
+    }
+
     #[test]
     fn trigger_parts() {
         assert_eq!(super::trigger_parts("create trigger t after update of a on x begin select 1; end"), ("AFTER".into(), "UPDATE".into()));
