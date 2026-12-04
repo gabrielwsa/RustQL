@@ -3,6 +3,7 @@
 //! Navegador: só o banco da conexão (`database`, padrão o do login);
 //! `[]` -> schemas, `[schema]` -> pastas, `[schema, "tables", t]` -> colunas/índices.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -28,6 +29,13 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const CANCEL_GRACE: Duration = Duration::from_millis(300);
 /// Coluna extra que devolve o @@ROWCOUNT de INSERT/UPDATE/DELETE/MERGE.
 const ROWCOUNT_COL: &str = "__dbviwear_rowcount";
+/// Coluna que devolve o handle do cursor de API aberto por [`open_cursor`].
+const CURSOR_COL: &str = "__dbviwear_cursor";
+/// Coluna oculta que o sp_cursorfetch/sp_cursoropen acrescenta no fim (status da linha).
+const ROWSTAT_COL: &str = "ROWSTAT";
+/// Cursores guardados por sessão para "buscar mais" (abas dividem a sessão); o mais
+/// antigo é fechado quando passa disso.
+const MAX_CURSORS: usize = 8;
 
 pub struct MsDriver;
 
@@ -70,7 +78,9 @@ impl Driver for MsDriver {
         let cancel = Arc::new(MsCancel(Mutex::new(None)));
         let log = Arc::new(Mutex::new(tds_log::Log::default()));
         let dispatch = tracing::Dispatch::new(tds_log::Capture(log.clone()));
-        Ok(Box::new(MsSession { client: Some(client), cancel, read_only: cfg.read_only, cfg: c, log, dispatch }))
+        Ok(Box::new(MsSession {
+            client: Some(client), cancel, read_only: cfg.read_only, cfg: c, log, dispatch, cursors: BTreeMap::new(), last_cursor: 0,
+        }))
     }
 }
 
@@ -112,6 +122,20 @@ pub struct MsSession {
     /// mensagens (PRINT) e contagens DONE capturadas dos eventos do tiberius
     log: Arc<Mutex<tds_log::Log>>,
     dispatch: tracing::Dispatch,
+    /// cursores de API abertos para `fetch_more`, por id (crescente: o 1º é o mais antigo)
+    cursors: BTreeMap<u64, Opened>,
+    last_cursor: u64,
+}
+
+/// Cursor de API do servidor (sp_cursoropen) deixado aberto para "buscar mais".
+struct Opened {
+    handle: i32,
+    columns: Vec<Column>,
+    types: Vec<ColumnType>,
+    /// linhas já lidas e ainda não entregues (a linha a mais que diz se há mais)
+    extra: Vec<Vec<Value>>,
+    /// o servidor já chegou ao fim (e o lote fechou o cursor)
+    done: bool,
 }
 
 fn ms_err(e: tiberius::error::Error) -> Error {
@@ -151,6 +175,8 @@ impl MsSession {
     /// Reabre a conexão depois de um cancelamento que a deixou inconsistente.
     async fn reopen(&mut self) -> Error {
         self.client = None;
+        // os cursores morrem com a conexão
+        self.cursors.clear();
         match open(&self.cfg).await {
             Ok(c) => {
                 self.client = Some(c);
@@ -188,6 +214,80 @@ impl MsSession {
         ).await?;
         r.first().map(|r| (txt(&r[0]).unwrap_or_default(), txt(&r[1]).unwrap_or_default()))
             .ok_or_else(|| Error::Database(format!("objeto não encontrado: {s}.{n}")))
+    }
+
+    /// Roda `job` com o cancelamento: Attention, reabertura da conexão se ele a deixar
+    /// inconsistente e o erro certo para cada caso.
+    async fn guarded(&mut self, job: Job<'_>) -> Result<Ran> {
+        let (tx, mut rx) = oneshot::channel();
+        *self.cancel.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+        let (log, dispatch) = (self.log.clone(), self.dispatch.clone());
+        let stop = AtomicBool::new(false);
+        let c = self.c()?;
+        let out = {
+            let fut = run_job(c, job, &log, &stop).with_subscriber(dispatch);
+            tokio::pin!(fut);
+            tokio::select! {
+                r = &mut fut => Some(r),
+                Ok(()) = &mut rx => {
+                    // linhas chegando: para no próximo item e manda Attention com a
+                    // leitura alinhada; servidor calculando em silêncio: larga a leitura
+                    stop.store(true, Ordering::SeqCst);
+                    tokio::time::timeout(CANCEL_GRACE, &mut fut).await.ok()
+                }
+            }
+        };
+        self.cancel.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+        match out {
+            Some(Ok(ran)) => {
+                let (broken, stopped) = (ran.broken, ran.stopped);
+                if broken {
+                    // Attention sem confirmação: reabre (o aviso vai em res.notices ou no erro)
+                    if let Error::Database(m) = self.reopen().await
+                        && m != REOPENED
+                    {
+                        return Err(Error::Database(m));
+                    }
+                }
+                match (stopped, broken) {
+                    (false, _) => Ok(ran),
+                    (true, false) => Err(Error::Cancelled),
+                    (true, true) => Err(Error::Database(format!("consulta cancelada; {REOPENED}"))),
+                }
+            }
+            Some(Err(e)) => Err(e),
+            None => {
+                // a leitura foi abandonada: Attention + descarte da resposta
+                if attention(self.c()?).await {
+                    Err(Error::Cancelled)
+                } else {
+                    Err(match self.reopen().await {
+                        Error::Database(m) if m == REOPENED => Error::Database(format!("consulta cancelada; {REOPENED}")),
+                        e => e,
+                    })
+                }
+            }
+        }
+    }
+
+    /// Guarda o cursor que ficou aberto (novo id em `res.cursor`); passando de
+    /// [`MAX_CURSORS`], fecha o mais antigo.
+    async fn keep(&mut self, ran: Ran) -> QueryResult {
+        let mut res = ran.res;
+        if let Some(o) = ran.cur {
+            self.last_cursor += 1;
+            self.cursors.insert(self.last_cursor, o);
+            res.cursor = Some(self.last_cursor);
+            while self.cursors.len() > MAX_CURSORS {
+                if let Some((_, old)) = self.cursors.pop_first()
+                    && !old.done
+                    && let Some(c) = self.client.as_mut()
+                {
+                    close_handles(c, &[old.handle]).with_subscriber(self.dispatch.clone()).await;
+                }
+            }
+        }
+        res
     }
 
     async fn table_ddl(&mut self, s: &str, t: &str) -> Result<String> {
@@ -277,6 +377,39 @@ struct Ran {
     broken: bool,
     /// parou por pedido de cancelamento
     stopped: bool,
+    /// cursor de API que continua aberto (há mais linhas)
+    cur: Option<Opened>,
+    /// o caminho do cursor não serviu: o servidor recusou abrir (o lote segue pelo
+    /// caminho normal) ou o handle já não existe (`fetch_more` devolve None)
+    skip: bool,
+}
+
+impl Ran {
+    fn new(res: QueryResult, broken: bool, stopped: bool) -> Self {
+        Ran { res, broken, stopped, cur: None, skip: false }
+    }
+
+    fn skip() -> Self {
+        Ran { skip: true, ..Ran::new(QueryResult::default(), false, false) }
+    }
+}
+
+/// Trabalho feito sob o cancelamento de [`MsSession::guarded`].
+enum Job<'a> {
+    /// lote como veio, com o limite de linhas
+    Run(&'a str, Option<usize>),
+    /// SELECT por cursor de API, com o limite
+    Open(&'a str, usize),
+    /// próximas linhas de um cursor aberto
+    Fetch(Opened, usize),
+}
+
+async fn run_job(c: &mut Conn, job: Job<'_>, log: &Mutex<tds_log::Log>, stop: &AtomicBool) -> Result<Ran> {
+    match job {
+        Job::Run(sql, fetch) => run(c, sql, fetch, log, stop).await,
+        Job::Open(sql, fetch) => open_cursor(c, sql, fetch, log, stop).await,
+        Job::Fetch(o, n) => fetch_cursor(c, o, n, log, stop).await,
+    }
 }
 
 /// Executa o lote. Com limite, um SELECT simples recebe `TOP (limite + 1)` (o servidor
@@ -364,7 +497,154 @@ async fn run(c: &mut Conn, sql: &str, fetch: Option<usize>, log: &Mutex<tds_log:
             _ => None,
         };
     }
-    Ok(Ran { res, broken, stopped: !finished })
+    Ok(Ran::new(res, broken, !finished))
+}
+
+/// sp_cursoropen: DYNAMIC com CHECK_ACCEPTED_TYPES (só DYNAMIC/FORWARD_ONLY aceitos) e
+/// READ_ONLY. Um FAST_FORWARD/STATIC sobre plano com ORDER BY sem índice, GROUP BY ou
+/// DISTINCT calcula o resultado inteiro numa tabela de trabalho já no sp_cursoropen
+/// (2 M de linhas: ~5 s contra ~0,5 s do TOP); o dinâmico não cabe nesses planos e o
+/// servidor recusa na hora (Msg 16955, ~2 ms, nada calculado): aí vale o caminho do TOP.
+const SCROLL_OPT: i32 = 0x2 | 0x8000 | 0x20000 | 0x40000;
+const CC_OPT: i32 = 0x1;
+
+/// Linhas de um lote de cursor (ver [`read_page`]).
+#[derive(Default)]
+struct Page {
+    handle: i32,
+    columns: Vec<Column>,
+    types: Vec<ColumnType>,
+    rows: Vec<Vec<Value>>,
+}
+
+/// Lê um lote de cursor de API: o resultado de uma coluna [`CURSOR_COL`] traz o handle;
+/// os demais (o de sp_cursoropen, só metadados, e o de sp_cursorfetch) trazem as colunas
+/// do SELECT mais a [`ROWSTAT_COL`] oculta no fim, que fica de fora. `Ok(false)`: parou
+/// por cancelamento (entre um item e outro, como em [`run`]).
+async fn read_page(c: &mut Conn, text: String, stop: &AtomicBool, p: &mut Page) -> std::result::Result<bool, tiberius::error::Error> {
+    let mut stream = c.simple_query(text).await?;
+    let mut handle_rs = false;
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        let Some(item) = stream.try_next().await? else { return Ok(true) };
+        match item {
+            QueryItem::Metadata(m) => {
+                let cols = m.columns();
+                handle_rs = cols.len() == 1 && cols[0].name() == CURSOR_COL;
+                if !handle_rs {
+                    let k = cols.len() - usize::from(cols.last().is_some_and(|c| c.name() == ROWSTAT_COL));
+                    p.types = cols[..k].iter().map(|c| c.column_type()).collect();
+                    p.columns = cols[..k].iter().map(|c| Column { name: c.name().to_string(), type_name: type_name(c.column_type()).into() }).collect();
+                }
+            }
+            QueryItem::Row(r) if handle_rs => {
+                if let Some(ColumnData::I32(Some(h))) = r.into_iter().next() {
+                    p.handle = h;
+                }
+            }
+            // zip com os tipos: a ROWSTAT do fim fica de fora
+            QueryItem::Row(r) => p.rows.push(r.into_iter().zip(&p.types).map(|(d, t)| cell(d, *t)).collect()),
+        }
+    }
+}
+
+/// Fecha cursores de API, ignorando os que já não existem.
+async fn close_handles(c: &mut Conn, hs: &[i32]) {
+    if hs.is_empty() {
+        return;
+    }
+    let text: String = hs.iter().map(|h| format!("BEGIN TRY EXEC sp_cursorclose {h} END TRY BEGIN CATCH END CATCH;\n")).collect();
+    if let Ok(s) = c.simple_query(text).await {
+        let _ = s.into_results().await;
+    }
+}
+
+/// Cancelamento no meio de um lote de cursor: Attention e, com a conexão limpa, fecha o cursor.
+async fn stop_cursor(c: &mut Conn, handle: i32) -> Ran {
+    let broken = !attention(c).await;
+    if !broken && handle != 0 {
+        close_handles(c, &[handle]).await;
+    }
+    Ran::new(QueryResult::default(), broken, true)
+}
+
+/// Entrega até `n` linhas de `rows`; com mais, o resto fica no cursor, que segue aberto.
+fn deliver(mut o: Opened, mut rows: Vec<Vec<Value>>, n: usize, notices: Vec<String>) -> Ran {
+    let has_more = rows.len() > n;
+    let res = QueryResult { columns: o.columns.clone(), has_more, notices, ..QueryResult::default() };
+    let mut ran = Ran::new(res, false, false);
+    if has_more {
+        o.extra = rows.split_off(n);
+        ran.cur = Some(o);
+    }
+    ran.res.rows = rows;
+    ran
+}
+
+/// SELECT com limite por cursor de API do servidor, para "buscar mais" continuar sem
+/// refazer a consulta: num lote só abre o cursor (sp_cursoropen), devolve o handle e lê
+/// `fetch + 1` linhas (sp_cursorfetch NEXT); vindo menos, o próprio lote fecha o cursor.
+/// O cursor de API vale para a sessão (sem transação) e deixa rodar outras instruções
+/// entre uma leitura e outra. Se o servidor recusar abrir (plano que exigiria materializar
+/// tudo, ver [`SCROLL_OPT`]; erro de compilação; instrução que não cabe num cursor),
+/// devolve [`Ran::skip`] e o lote segue pelo caminho normal, com a mensagem de erro dele.
+async fn open_cursor(c: &mut Conn, sql: &str, fetch: usize, log: &Mutex<tds_log::Log>, stop: &AtomicBool) -> Result<Ran> {
+    let n = fetch + 1;
+    let text = format!(
+        "DECLARE @h int, @so int = {SCROLL_OPT}, @cc int = {CC_OPT}, @rc int;\n\
+         EXEC sp_cursoropen @h OUTPUT, N'{}', @so OUTPUT, @cc OUTPUT, @rc OUTPUT;\n\
+         SELECT @h AS {CURSOR_COL};\n\
+         IF @h <> 0 BEGIN EXEC sp_cursorfetch @h, 2, 0, {n}; IF @@ROWCOUNT < {n} EXEC sp_cursorclose @h END",
+        sql.replace('\'', "''"),
+    );
+    *log.lock().unwrap_or_else(|e| e.into_inner()) = tds_log::Log::default();
+    let mut p = Page::default();
+    let r = read_page(c, text, stop, &mut p).await;
+    let lg = std::mem::take(&mut *log.lock().unwrap_or_else(|e| e.into_inner()));
+    match r {
+        Err(_) | Ok(true) if p.handle == 0 => Ok(Ran::skip()),
+        Err(e) => {
+            close_handles(c, &[p.handle]).await;
+            Err(ms_err(e))
+        }
+        Ok(false) => Ok(stop_cursor(c, p.handle).await),
+        Ok(true) => {
+            let o = Opened { handle: p.handle, columns: p.columns, types: p.types, extra: Vec::new(), done: false };
+            Ok(deliver(o, p.rows, fetch, lg.info))
+        }
+    }
+}
+
+/// Erro de handle de cursor que não existe mais (fechado, conexão reaberta, ROLLBACK).
+fn stale_cursor(e: &tiberius::error::Error) -> bool {
+    matches!(e, tiberius::error::Error::Server(t) if matches!(t.code(), 16909 | 16917))
+}
+
+/// Próximas `n` linhas do cursor `o` (as guardadas primeiro); lê `n + 1` para saber se
+/// há mais e, chegando ao fim, o lote fecha o cursor.
+async fn fetch_cursor(c: &mut Conn, mut o: Opened, n: usize, log: &Mutex<tds_log::Log>, stop: &AtomicBool) -> Result<Ran> {
+    let mut rows = std::mem::take(&mut o.extra);
+    *log.lock().unwrap_or_else(|e| e.into_inner()) = tds_log::Log::default();
+    if !o.done && rows.len() <= n {
+        let (h, k) = (o.handle, n + 1 - rows.len());
+        let text = format!("EXEC sp_cursorfetch {h}, 2, 0, {k}; IF @@ROWCOUNT < {k} EXEC sp_cursorclose {h}");
+        let mut p = Page { handle: h, types: o.types.clone(), ..Page::default() };
+        match read_page(c, text, stop, &mut p).await {
+            Err(e) if stale_cursor(&e) => return Ok(Ran::skip()),
+            Err(e) => {
+                close_handles(c, &[h]).await;
+                return Err(ms_err(e));
+            }
+            Ok(false) => return Ok(stop_cursor(c, h).await),
+            Ok(true) => {}
+        }
+        o.done = p.rows.len() < k;
+        rows.extend(p.rows);
+    }
+    let lg = std::mem::take(&mut *log.lock().unwrap_or_else(|e| e.into_inner()));
+    Ok(deliver(o, rows, n, lg.info))
 }
 
 /// Captura dos eventos `tracing` do tiberius durante um lote: as mensagens INFO
@@ -515,54 +795,37 @@ impl Session for MsSession {
         {
             return Err(Error::Database(format!("conexão somente leitura: {w} não é permitido (só SELECT/WITH)")));
         }
-        let (tx, mut rx) = oneshot::channel();
-        *self.cancel.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
-        let (log, dispatch) = (self.log.clone(), self.dispatch.clone());
-        let stop = AtomicBool::new(false);
-        let c = self.c()?;
-        let out = {
-            let fut = run(c, sql, fetch_size, &log, &stop).with_subscriber(dispatch);
-            tokio::pin!(fut);
-            tokio::select! {
-                r = &mut fut => Some(r),
-                Ok(()) = &mut rx => {
-                    // linhas chegando: para no próximo item e manda Attention com a
-                    // leitura alinhada; servidor calculando em silêncio: larga a leitura
-                    stop.store(true, Ordering::SeqCst);
-                    tokio::time::timeout(CANCEL_GRACE, &mut fut).await.ok()
-                }
-            }
-        };
-        self.cancel.0.lock().unwrap_or_else(|e| e.into_inner()).take();
-        match out {
-            Some(Ok(Ran { res, broken, stopped })) => {
-                if broken {
-                    // Attention sem confirmação: reabre (o aviso vai em res.notices ou no erro)
-                    if let Error::Database(m) = self.reopen().await
-                        && m != REOPENED
-                    {
-                        return Err(Error::Database(m));
-                    }
-                }
-                match (stopped, broken) {
-                    (false, _) => Ok(res),
-                    (true, false) => Err(Error::Cancelled),
-                    (true, true) => Err(Error::Database(format!("consulta cancelada; {REOPENED}"))),
-                }
-            }
-            Some(Err(e)) => Err(e),
-            None => {
-                // a leitura foi abandonada: Attention + descarte da resposta
-                if attention(self.c()?).await {
-                    Err(Error::Cancelled)
-                } else {
-                    Err(match self.reopen().await {
-                        Error::Database(m) if m == REOPENED => Error::Database(format!("consulta cancelada; {REOPENED}")),
-                        e => e,
-                    })
-                }
+        // SELECT com limite: cursor de API, para "buscar mais" continuar de onde parou
+        // (TOP numérico dentro do limite já basta: o resultado cabe numa página)
+        if let Some(f) = fetch_size
+            && let Some(body) = cursor_select(sql)
+            && limit_select(sql, f as u64 + 1).as_deref() != Some(sql)
+        {
+            let ran = self.guarded(Job::Open(body, f)).await?;
+            if !ran.skip {
+                return Ok(self.keep(ran).await);
             }
         }
+        Ok(self.guarded(Job::Run(sql, fetch_size)).await?.res)
+    }
+
+    async fn fetch_more(&mut self, cursor: u64, n: usize) -> Result<Option<QueryResult>> {
+        let Some(o) = self.cursors.remove(&cursor) else { return Ok(None) };
+        let ran = self.guarded(Job::Fetch(o, n)).await?;
+        if ran.skip {
+            return Ok(None);
+        }
+        Ok(Some(self.keep(ran).await))
+    }
+
+    async fn close_cursor(&mut self, cursor: u64) -> Result<()> {
+        if let Some(o) = self.cursors.remove(&cursor)
+            && !o.done
+            && let Some(c) = self.client.as_mut()
+        {
+            close_handles(c, &[o.handle]).with_subscriber(self.dispatch.clone()).await;
+        }
+        Ok(())
     }
 
     async fn in_transaction(&mut self) -> Result<Option<bool>> {
@@ -694,7 +957,9 @@ impl Session for MsSession {
     }
 
     async fn close(&mut self) -> Result<()> {
-        if let Some(c) = self.client.take() {
+        let open: Vec<i32> = std::mem::take(&mut self.cursors).into_values().filter(|o| !o.done).map(|o| o.handle).collect();
+        if let Some(mut c) = self.client.take() {
+            close_handles(&mut c, &open).with_subscriber(self.dispatch.clone()).await;
             c.close().await.map_err(ms_err)?;
         }
         Ok(())
@@ -1128,6 +1393,34 @@ fn limit_select(sql: &str, n: u64) -> Option<String> {
     Some(format!("{} TOP ({n}){}", &sql[..at], &sql[at..]))
 }
 
+/// `SELECT`/`WITH` de uma instrução só, sem escrita, INTO, FOR XML/JSON/BROWSE, COMPUTE
+/// nem atribuição a variável: candidato a cursor de API. Devolve o texto sem o `;` final.
+/// UNION, OFFSET, TOP PERCENT/WITH TIES entram (o cursor não precisa mexer no texto);
+/// o que o servidor ainda recusar volta ao caminho normal.
+fn cursor_select(sql: &str) -> Option<&str> {
+    let t = tokens(sql);
+    let w = |i: usize| t.get(i).map_or("", |x| x.t.as_str());
+    if !matches!(w(0), "SELECT" | "WITH") {
+        return None;
+    }
+    let end = match t.iter().position(|x| x.t == ";") {
+        Some(p) if p + 1 == t.len() => t[p].start,
+        Some(_) => return None,
+        None => sql.len(),
+    };
+    for (i, x) in t.iter().enumerate() {
+        let deny = match x.t.as_str() {
+            "INTO" | "COMPUTE" | "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "EXEC" | "EXECUTE" => true,
+            "FOR" => matches!(w(i + 1), "XML" | "JSON" | "BROWSE"),
+            v => v.starts_with('@') && w(i + 1) == "=" && x.depth == 0 && !matches!(w(i.wrapping_sub(1)), "=" | "<" | ">" | "!"),
+        };
+        if deny {
+            return None;
+        }
+    }
+    Some(sql[..end].trim_end())
+}
+
 /// O lote altera linhas (INSERT/UPDATE/DELETE/MERGE em qualquer ponto: `SET NOCOUNT ON;
 /// UPDATE`, `IF ... UPDATE`) e pode receber um `SELECT @@ROWCOUNT` no fim? Não em
 /// CREATE/ALTER (procedure, view, trigger e function têm de ser o lote inteiro).
@@ -1206,6 +1499,19 @@ mod tests {
             "select 1; select 2", "exec p", "update t set a = 1", "(select 1)", "select top 5 with ties a from t order by a",
         ] {
             assert_eq!(l(s), None, "{s}");
+        }
+    }
+
+    #[test]
+    fn cursor_select_rules() {
+        assert_eq!(cursor_select("select * from t where a = 'x;' order by 1 ; -- fim"), Some("select * from t where a = 'x;' order by 1"));
+        assert_eq!(cursor_select("with c as (select 1 a) select a from c union all select 2"), Some("with c as (select 1 a) select a from c union all select 2"));
+        assert_eq!(cursor_select("select * from t order by 1 offset 5 rows"), Some("select * from t order by 1 offset 5 rows"));
+        for s in [
+            "select * into x from t", "select * from t for xml auto", "select @a = 1 from t", "select 1; select 2", "exec p",
+            "update t set a = 1", "with c as (select 1 a) delete from t", "(select 1)", "set nocount on; select 1",
+        ] {
+            assert_eq!(cursor_select(s), None, "{s}");
         }
     }
 

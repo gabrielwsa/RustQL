@@ -8,7 +8,7 @@ use dbviwear_core::{Error, Result};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, InterruptHandle, OpenFlags, params};
 
-use crate::common::{base64, folder, folders, obj, wants_more};
+use crate::common::{PageDialect, Pagers, base64, folder, folders, obj, page_sql, pageable_sql, wants_more};
 
 pub struct SqliteDriver;
 
@@ -40,7 +40,7 @@ impl Driver for SqliteDriver {
             .map_err(|e| Error::Database(e.to_string()))?
             .map_err(lite_err)?;
         let interrupt = Arc::new(LiteCancel(conn.get_interrupt_handle()));
-        Ok(Box::new(LiteSession { conn: Some(Arc::new(Mutex::new(conn))), interrupt }))
+        Ok(Box::new(LiteSession { conn: Some(Arc::new(Mutex::new(conn))), interrupt, pagers: Pagers::default() }))
     }
 }
 
@@ -57,6 +57,9 @@ impl CancelHandle for LiteCancel {
 pub struct LiteSession {
     conn: Option<Arc<Mutex<Connection>>>,
     interrupt: Arc<LiteCancel>,
+    /// "buscar mais" por LIMIT/OFFSET: o Statement do rusqlite empresta a conexão,
+    /// não dá para deixá-lo aberto entre chamadas
+    pagers: Pagers,
 }
 
 impl LiteSession {
@@ -88,6 +91,28 @@ fn convert(v: ValueRef<'_>) -> Value {
     }
 }
 
+/// Lê até `fetch + 1` linhas do comando preparado (`has_more` se veio a mais).
+fn read_rows(st: &mut rusqlite::Statement<'_>, fetch_size: Option<usize>) -> Result<QueryResult> {
+    let columns = st
+        .columns()
+        .map(|c| Column { name: c.name().to_string(), type_name: c.decl_type().unwrap_or("").to_lowercase() })
+        .collect::<Vec<_>>();
+    let n = columns.len();
+    let mut rows = Vec::new();
+    let mut q = st.raw_query();
+    while let Some(r) = q.next().map_err(lite_err)? {
+        rows.push((0..n).map(|i| r.get_ref(i).map(convert)).collect::<std::result::Result<Vec<_>, _>>().map_err(lite_err)?);
+        if wants_more(rows.len(), fetch_size) {
+            break;
+        }
+    }
+    let has_more = wants_more(rows.len(), fetch_size);
+    if has_more {
+        rows.pop();
+    }
+    Ok(QueryResult { columns, rows, affected: None, has_more, elapsed_ms: 0, notices: Vec::new(), cursor: None })
+}
+
 const LIST_SQL: &str = "SELECT name, NULL FROM sqlite_master WHERE type = ?1 AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY 1";
 const COLS_SQL: &str = "SELECT name, trim(type || CASE WHEN pk > 0 THEN ' pk' ELSE '' END || CASE WHEN \"notnull\" THEN ' not null' ELSE '' END) \
      FROM pragma_table_info(?1) ORDER BY cid";
@@ -104,8 +129,9 @@ impl Session for LiteSession {
     }
 
     async fn execute(&mut self, sql: &str, fetch_size: Option<usize>) -> Result<QueryResult> {
+        let sql_text = sql;
         let sql = sql.to_string();
-        self.run(move |c| {
+        let mut out = self.run(move |c| {
             // changes() é da última INSERT/UPDATE/DELETE, mesmo que a instrução atual
             // seja DDL/BEGIN/VACUUM: só vale se total_changes() andou
             let before = c.total_changes();
@@ -122,26 +148,42 @@ impl Session for LiteSession {
                 let n = if c.total_changes() != before { c.changes() } else { 0 };
                 return Ok(QueryResult { affected: Some(n), ..Default::default() });
             }
-            let columns = st
-                .columns()
-                .map(|c| Column { name: c.name().to_string(), type_name: c.decl_type().unwrap_or("").to_lowercase() })
-                .collect::<Vec<_>>();
-            let n = columns.len();
-            let mut rows = Vec::new();
-            let mut q = st.raw_query();
-            while let Some(r) = q.next().map_err(lite_err)? {
-                rows.push((0..n).map(|i| r.get_ref(i).map(convert)).collect::<std::result::Result<Vec<_>, _>>().map_err(lite_err)?);
-                if wants_more(rows.len(), fetch_size) {
-                    break;
-                }
-            }
-            let has_more = wants_more(rows.len(), fetch_size);
-            if has_more {
-                rows.pop();
-            }
-            Ok(QueryResult { columns, rows, affected: None, has_more, elapsed_ms: 0, notices: Vec::new() })
+            read_rows(&mut st, fetch_size)
         })
-        .await
+        .await?;
+        // ler só fetch+1 linhas já basta aqui (o passo a passo do SQLite não baixa o
+        // resto); a próxima página refaz a consulta com LIMIT/OFFSET
+        if let Some(f) = fetch_size
+            && out.has_more
+            && let Some(q) = pageable_sql(sql_text, PageDialect::Sqlite)
+        {
+            out.cursor = Some(self.pagers.add(q, f));
+        }
+        Ok(out)
+    }
+
+    async fn fetch_more(&mut self, cursor: u64, n: usize) -> Result<Option<QueryResult>> {
+        let Some((sql, offset)) = self.pagers.take(cursor) else { return Ok(None) };
+        let n = n.max(1);
+        let page = page_sql(&sql, n, offset);
+        let out = self
+            .run(move |c| match c.prepare(&page) {
+                Ok(mut st) => read_rows(&mut st, Some(n)).map(Some),
+                // o teste de paginação errou (não aceita LIMIT): a tela refaz a consulta
+                Err(_) => Ok(None),
+            })
+            .await?;
+        Ok(out.map(|mut out| {
+            if out.has_more {
+                out.cursor = Some(self.pagers.add(&sql, offset + n));
+            }
+            out
+        }))
+    }
+
+    async fn close_cursor(&mut self, cursor: u64) -> Result<()> {
+        self.pagers.take(cursor);
+        Ok(())
     }
 
     async fn in_transaction(&mut self) -> Result<Option<bool>> {
@@ -193,6 +235,7 @@ impl Session for LiteSession {
 
     async fn close(&mut self) -> Result<()> {
         self.conn = None;
+        self.pagers = Pagers::default();
         Ok(())
     }
 }

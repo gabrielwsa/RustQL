@@ -40,6 +40,19 @@ pub trait Session: Send {
     /// `None` busca tudo.
     async fn execute(&mut self, sql: &str, fetch_size: Option<usize>) -> Result<QueryResult>;
 
+    /// Próximas `n` linhas do cursor que `execute` deixou aberto (`QueryResult::cursor`).
+    /// `None`: o cursor não existe mais (outra operação na sessão) ou o driver não
+    /// guarda cursor; quem chamou refaz a consulta com um limite maior.
+    async fn fetch_more(&mut self, _cursor: u64, _n: usize) -> Result<Option<QueryResult>> {
+        Ok(None)
+    }
+
+    /// Fecha o cursor `cursor` se ele ainda for o aberto (chamado pela tela depois de um
+    /// tempo sem "buscar mais", para não segurar transação/recursos no servidor).
+    async fn close_cursor(&mut self, _cursor: u64) -> Result<()> {
+        Ok(())
+    }
+
     /// Filhos de um nó do navegador; caminho vazio = raiz (bancos/schemas).
     async fn children(&mut self, parent: &ObjectPath) -> Result<Vec<DbObject>>;
 

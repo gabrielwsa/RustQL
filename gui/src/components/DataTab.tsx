@@ -85,6 +85,31 @@ export default function DataTab({ conn, path, isConnected, where, orderBy, onFil
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [conn.id, name, isConnected]);
 
+  // +N linhas / rolagem infinita: continua o cursor aberto no servidor; sem cursor
+  // (driver sem suporte, ou outra consulta passou na frente) refaz com limite maior
+  const more = async () => {
+    const n = settings().pageSize;
+    const cur = r?.cursor;
+    if (r && cur != null) {
+      setBusy(true);
+      setErr(null);
+      try {
+        const m = await api.fetchMore(conn.id, cur, n);
+        if (m) {
+          setR({ ...r, rows: [...r.rows, ...m.rows], has_more: m.has_more, cursor: m.cursor, elapsed_ms: m.elapsed_ms });
+          fetchRef.current = (fetchRef.current ?? n) + n;
+          return;
+        }
+      } catch (e) {
+        setErr(friendlyError(String(e)));
+        return;
+      } finally {
+        setBusy(false);
+      }
+    }
+    run(where, orderBy, (fetchRef.current ?? n) + n);
+  };
+
   // desconectou (pelo usuário ou porque caiu): descarrega os dados da tela
   useEffect(() => { if (!isConnected) { setR(null); setSql(""); setErr(null); setClosed(true); } }, [isConnected]);
   // abre já carregado
@@ -175,7 +200,7 @@ export default function DataTab({ conn, path, isConnected, where, orderBy, onFil
             sql={sql}
             connId={conn.id}
             dialect={conn.driver}
-            onFetchMore={() => run(where, orderBy, (fetchRef.current ?? settings().pageSize) + settings().pageSize)}
+            onFetchMore={() => void more()}
             onFetchAll={() => run(where, orderBy, null)}
             onServerSort={serverSort}
             onServerFilter={serverFilter}

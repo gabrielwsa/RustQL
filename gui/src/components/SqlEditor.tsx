@@ -10,6 +10,7 @@ import { api, byteOffset, ConnectionConfig, isReadOnlySql, QueryResult } from ".
 import CodeEditor, { EditorHandle, markError } from "./CodeEditor";
 import { errorSpan, stmtOffset } from "../editor/errspan";
 import ResultGrid, { fmtMs } from "./ResultGrid";
+import { writeClipboard } from "../grid/view";
 import { ask, policyCheck } from "./Confirm";
 import { t, pl } from "../i18n";
 import { matchArea, useKeymap, withKey } from "../keymap";
@@ -66,8 +67,10 @@ interface EdState {
   seq: number;
   busy: boolean;
   histVersion: number;
-  /** aba Log fechada (volta sozinha quando aparece um erro) */
+  /** aba Log fechada */
   logClosed: boolean;
+  /** último erro: faixa vermelha entre o editor e o resultado (também fica no Log) */
+  err: string | null;
 }
 
 // estado por aba fora do React: a consulta continua e o resultado aparece mesmo
@@ -78,7 +81,7 @@ const stores = new Map<number | string, Store>();
 function getStore(key: number | string): Store {
   let st = stores.get(key);
   if (!st) {
-    st = { s: { results: [], log: [], panel: "log", path: null, seq: 1, busy: false, histVersion: 0, logClosed: true }, subs: new Set() };
+    st = { s: { results: [], log: [], panel: "log", path: null, seq: 1, busy: false, histVersion: 0, logClosed: true, err: null }, subs: new Set() };
     stores.set(key, st);
   }
   return st;
@@ -117,11 +120,11 @@ export default function SqlEditor(p: Props) {
   cur.current = p;
 
   const addLog = (sql: string, msg: string, ok: boolean) =>
-    set((x) => ({ log: [{ at: new Date().toLocaleTimeString(), sql, msg: ok ? msg : friendlyError(msg), ok }, ...x.log].slice(0, 500), logClosed: ok ? x.logClosed : false }));
+    set((x) => ({ log: [{ at: new Date().toLocaleTimeString(), sql, msg: ok ? msg : friendlyError(msg), ok }, ...x.log].slice(0, 500), err: ok ? x.err : friendlyError(msg) }));
   /** fecha a aba Log: mostra o último resultado, ou recolhe o painel */
   const closeLog = () => set((x) => ({ logClosed: true, panel: x.panel === "log" ? (x.results[x.results.length - 1]?.id ?? "none") : x.panel }));
 
-  const fail = (msg: string) => { addLog("", msg, false); set(() => ({ panel: "log", logClosed: false })); };
+  const fail = (msg: string) => addLog("", msg, false);
 
   /** Pede valores para ${var} e :param; null = cancelado. */
   const substitute = async (sqls: string[]): Promise<string[] | null> => {
@@ -169,6 +172,36 @@ export default function SqlEditor(p: Props) {
     if (at != null && sp) markError(v, { from: at + sp.from, to: at + sp.to });
   };
 
+  // +N linhas / rolagem infinita: continua o cursor aberto no servidor; sem cursor
+  // (driver sem suporte, ou outra consulta passou na frente) refaz com limite maior
+  const more = async (tab: ResTab) => {
+    const n = page();
+    const cur = tab.r.cursor;
+    if (cur != null && p.conn) {
+      set(() => ({ busy: true, err: null }));
+      let m: QueryResult | null;
+      try {
+        m = await api.fetchMore(p.conn.id, cur, n);
+      } catch (e) {
+        set(() => ({ busy: false }));
+        addLog(tab.sql, String(e), false);
+        return;
+      }
+      set(() => ({ busy: false }));
+      if (m) {
+        const add = m;
+        set((x) => ({
+          results: x.results.map((rt) => rt.id !== tab.id ? rt : {
+            ...rt, fetch: (rt.fetch ?? n) + n,
+            r: { ...rt.r, rows: [...rt.r.rows, ...add.rows], has_more: add.has_more, cursor: add.cursor },
+          }),
+        }));
+        return;
+      }
+    }
+    run([tab.sql], { tab: tab.id }, (tab.fetch ?? n) + n);
+  };
+
   const run = async (raw: string[], mode: Mode, fetch: number | null = page()) => {
     const conn = cur.current.conn;
     if (!conn || raw.length === 0 || store.s.busy) return;
@@ -181,7 +214,7 @@ export default function SqlEditor(p: Props) {
     if (!(await policyCheck(conn, t.prodConfirm, !ro))) return;
     if (store.s.busy) return;
     // o Log fica fechado: só volta quando der erro
-    set((x) => ({ busy: true, logClosed: true, panel: x.panel === "log" ? (x.results[x.results.length - 1]?.id ?? "none") : x.panel }));
+    set((x) => ({ busy: true, logClosed: true, err: null, panel: x.panel === "log" ? (x.results[x.results.length - 1]?.id ?? "none") : x.panel }));
     try {
       const fresh: ResTab[] = [];
       let lastAny: ResTab | null = null;
@@ -193,8 +226,7 @@ export default function SqlEditor(p: Props) {
             : `${r.rows.length}${r.has_more ? "+" : ""} ${pl(r.has_more ? 2 : r.rows.length, t.rows, t.rows1)}, ${fmtMs(r.elapsed_ms)}`, true);
           // avisos do servidor vão para o Log e o deixam aberto (não somem em silêncio)
           if (r.notices?.length) {
-            addLog(sql, r.notices.join("\n"), true);
-            set(() => ({ logClosed: false }));
+            addLog(sql, r.notices.join("\n"), true); // fica no Log, sem abrir a aba
           }
           const tab: ResTab = { id: 0, title: "", r, sql, fetch };
           if (mode === "script") {
@@ -203,7 +235,6 @@ export default function SqlEditor(p: Props) {
           } else place(tab, mode);
         } catch (e) {
           addLog(sql, String(e), false);
-          set(() => ({ panel: "log", logClosed: false }));
           showErrorAt(sql, String(e));
           failed = true;
           break;
@@ -281,7 +312,7 @@ export default function SqlEditor(p: Props) {
     if (writes && !(await ask(t.edAnalyzeConfirm, true))) return;
     if (!(await policyCheck(conn, t.prodConfirm, writes))) return;
     if (store.s.busy) return;
-    set(() => ({ busy: true }));
+    set(() => ({ busy: true, err: null }));
     try {
       const plan = await editorApi.explainPlan(conn.id, sql, analyze, writes);
       addLog(plan.sql, `${t.edPlan}, ${fmtMs(plan.elapsed_ms)}`, true);
@@ -292,7 +323,6 @@ export default function SqlEditor(p: Props) {
       });
     } catch (e) {
       addLog(sql, String(e), false);
-      set(() => ({ panel: "log", logClosed: false }));
     } finally {
       set(() => ({ busy: false }));
     }
@@ -508,6 +538,7 @@ export default function SqlEditor(p: Props) {
         cursorKey={String(p.tabId)}
         onSelection={setHasSel}
       />
+      {s.err && <ErrStrip msg={s.err} onClose={() => set(() => ({ err: null }))} />}
       {collapsed ? (
         // tudo fechado: só uma barra fina para reabrir o Log ou o Histórico
         <div className="panel-tabs result-collapsed">
@@ -553,7 +584,7 @@ export default function SqlEditor(p: Props) {
             showSql
             connId={p.conn?.id ?? null}
             dialect={p.conn?.driver ?? null}
-            onFetchMore={() => run([active.sql], { tab: active.id }, (active.fetch ?? page()) + page())}
+            onFetchMore={() => void more(active)}
             onFetchAll={() => run([active.sql], { tab: active.id }, null)}
             onRefresh={() => run([active.sql], { tab: active.id }, active.fetch)}
           />
@@ -574,6 +605,20 @@ export default function SqlEditor(p: Props) {
       </>}
       {vars && <VarsDialog names={vars.names} params={vars.params} onDone={vars.resolve} />}
       {tplOpen && <TemplatesDialog onClose={() => { setTplOpen(false); handle.view?.focus(); }} />}
+    </div>
+  );
+}
+
+/** erro da execução: uma linha vermelha (expandir, copiar, fechar), como a do grid */
+function ErrStrip({ msg, onClose }: { msg: string; onClose(): void }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className={"grid-err ed-err" + (open ? " open" : "")}>
+      <span className="ge-ic">{"\uf071"}</span>
+      <span className="ge-msg" title={open ? undefined : msg}>{msg}</span>
+      <button className="icon" title={open ? t.geErrLess : t.geErrMore} onClick={() => setOpen((v) => !v)}>{open ? "\uf077" : "\uf078"}</button>
+      <button className="icon" title={t.geErrCopy} onClick={() => void writeClipboard(msg).catch(() => {})}>{"\uf0c5"}</button>
+      <button className="icon" title={t.close} onClick={onClose}>{"\uf00d"}</button>
     </div>
   );
 }

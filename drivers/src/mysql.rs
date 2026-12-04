@@ -11,7 +11,7 @@ use mysql_async::consts::ColumnType as CT;
 use mysql_async::prelude::*;
 use mysql_async::{Conn, Opts, OptsBuilder};
 
-use crate::common::{base64, folder, folders, obj, wants_more};
+use crate::common::{PageDialect, Pagers, base64, folder, folders, obj, page_sql, pageable_sql, wants_more};
 
 /// MySQL e MariaDB falam o mesmo protocolo; só muda o rótulo.
 pub struct MyDriver(DriverKind);
@@ -55,7 +55,7 @@ impl Driver for MyDriver {
             conn.query_drop("SET SESSION TRANSACTION READ ONLY").await.map_err(my_err)?;
         }
         let cancel = Arc::new(MyCancel { opts, id: conn.id(), requested: AtomicBool::new(false) });
-        Ok(Box::new(MySession { conn: Some(conn), cancel, read_only: cfg.read_only }))
+        Ok(Box::new(MySession { conn: Some(conn), cancel, read_only: cfg.read_only, pagers: Pagers::default() }))
     }
 }
 
@@ -92,6 +92,9 @@ pub struct MySession {
     conn: Option<Conn>,
     cancel: Arc<MyCancel>,
     read_only: bool,
+    /// "buscar mais" por LIMIT/OFFSET: o mysql_async não deixa o resultado aberto
+    /// entre chamadas (e largar o resultado no meio baixa o resto inteiro)
+    pagers: Pagers,
 }
 
 impl MySession {
@@ -215,7 +218,26 @@ impl Session for MySession {
         }
         self.cancel.requested.store(false, Ordering::SeqCst);
         let cancel = self.cancel.clone();
-        let mut out = self.run(sql, fetch_size, &cancel).await?;
+        // SELECT simples com limite: LIMIT fetch+1 no servidor. Sem isso o resto do
+        // resultado viria pela rede (ou custaria um KILL QUERY) a cada página
+        let mut page = fetch_size.and_then(|f| pageable_sql(sql, PageDialect::MySql).map(|q| (q.to_string(), f)));
+        let first = match &page {
+            Some((q, f)) => self.run(&page_sql(q, *f, 0), fetch_size, &cancel).await,
+            None => self.run(sql, fetch_size, &cancel).await,
+        };
+        let mut out = match first {
+            // o teste de paginação errou (erro de sintaxe só com o LIMIT): roda o original
+            Err(Error::Database(m)) if page.is_some() && m.starts_with("ERRO 1064 ") => {
+                page = None;
+                self.run(sql, fetch_size, &cancel).await?
+            }
+            r => r?,
+        };
+        if let Some((q, f)) = page
+            && out.has_more
+        {
+            out.cursor = Some(self.pagers.add(&q, f));
+        }
         if self.read_only && touches_session(sql) {
             // CALL/SET podem ter mexido no modo da sessão por caminhos que o texto não mostra
             let ro: Option<i64> = self.c()?.query_first("SELECT @@session.transaction_read_only").await.map_err(my_err)?;
@@ -225,6 +247,25 @@ impl Session for MySession {
             }
         }
         Ok(out)
+    }
+
+    /// Próxima página: a mesma consulta com `LIMIT n+1 OFFSET k` (sem estado no
+    /// servidor; outras instruções no meio não atrapalham).
+    async fn fetch_more(&mut self, cursor: u64, n: usize) -> Result<Option<QueryResult>> {
+        let Some((sql, offset)) = self.pagers.take(cursor) else { return Ok(None) };
+        let n = n.max(1);
+        self.cancel.requested.store(false, Ordering::SeqCst);
+        let cancel = self.cancel.clone();
+        let mut out = self.run(&page_sql(&sql, n, offset), Some(n), &cancel).await?;
+        if out.has_more {
+            out.cursor = Some(self.pagers.add(&sql, offset + n));
+        }
+        Ok(Some(out))
+    }
+
+    async fn close_cursor(&mut self, cursor: u64) -> Result<()> {
+        self.pagers.take(cursor);
+        Ok(())
     }
 
     async fn in_transaction(&mut self) -> Result<Option<bool>> {
@@ -360,6 +401,7 @@ impl Session for MySession {
     }
 
     async fn close(&mut self) -> Result<()> {
+        self.pagers = Pagers::default();
         if let Some(c) = self.conn.take() {
             c.disconnect().await.map_err(my_err)?;
         }

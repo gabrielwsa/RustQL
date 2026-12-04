@@ -58,6 +58,8 @@ export interface QueryResult {
   elapsed_ms: number;
   /** avisos do servidor (PRINT, RAISE NOTICE) e "só o 1º conjunto de resultados aparece" */
   notices?: string[];
+  /** cursor aberto no servidor: "buscar mais" continua dele (api.fetchMore) */
+  cursor?: number;
 }
 
 export interface Statement { text: string; start: number; end: number }
@@ -89,6 +91,8 @@ export const api = {
   /** `fragments`: WHERE/ORDER BY da aba de dados, conferidos no backend (um pedaço só cada) */
   execute: (id: string, sql: string, fetchSize: number | null, fragments?: string[]) =>
     invoke<QueryResult>("execute", { id, sql, fetchSize, fragments: fragments ?? null }),
+  /** próximas `n` linhas do cursor; null = cursor fechado (refazer a consulta com limite maior) */
+  fetchMore: (id: string, cursor: number, n: number) => invoke<QueryResult | null>("fetch_more", { id, cursor, n }),
   cancel: (id: string) => invoke<void>("cancel", { id }),
   /** `driver`: regras do dialeto (GO, DELIMITER, `\` só no MySQL, [ ] do SQL Server) */
   splitSql: (script: string, driver?: DriverKind | null) => invoke<Statement[]>("split_sql", { script, driver: driver ?? null }),

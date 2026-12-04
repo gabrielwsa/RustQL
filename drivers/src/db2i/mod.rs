@@ -198,6 +198,14 @@ impl Session for Db2iSession {
         self.c()?.execute(sql, fetch_size).await
     }
 
+    async fn fetch_more(&mut self, cursor: u64, n: usize) -> Result<Option<QueryResult>> {
+        self.c()?.fetch_more(cursor, n).await
+    }
+
+    async fn close_cursor(&mut self, cursor: u64) -> Result<()> {
+        self.c()?.close_open(cursor).await
+    }
+
     async fn children(&mut self, parent: &ObjectPath) -> Result<Vec<DbObject>> {
         let p: Vec<&str> = parent.iter().map(String::as_str).collect();
         let to = |v: Vec<(String, Option<String>)>, kind, kids| v.into_iter().map(|(n, d)| obj(n, kind, kids, d)).collect::<Vec<_>>();

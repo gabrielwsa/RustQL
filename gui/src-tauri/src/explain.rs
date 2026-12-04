@@ -187,6 +187,8 @@ mod tests {
                 if f != PlanFormat::Text {
                     serde_json::from_str::<serde_json::Value>(&raw).unwrap_or_else(|e| panic!("{url}: {e}\n{raw}"));
                 }
+                // EXPLAIN ANALYZE do MySQL 8 só sai em árvore de texto
+                let expect = if f == PlanFormat::Text && cfg.driver == DriverKind::MySql { "actual time" } else { expect };
                 assert!(raw.contains(expect), "{q}: {raw}");
             }
             s.execute("drop table dbv_explain", None).await.unwrap();

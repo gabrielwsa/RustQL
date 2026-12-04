@@ -1235,11 +1235,9 @@ export default function ResultGrid(props: Props) {
       setCount({ busy: false, text: String(e), err: true });
     }
   };
-  // resultado parcial (has_more): conta o total sozinho, sempre que chega um resultado novo
-  useEffect(() => {
-    if (base.has_more && queryOk) doCount(); else setCount(null);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [base]);
+  // total só pelo botão Contar linhas (COUNT(*) pesa em tabela grande); some quando a
+  // consulta muda ou é refeita. "Buscar mais" mantém as colunas: o total continua valendo
+  useEffect(() => { setCount(null); }, [sql, base.columns]);
 
   if (ncols === 0) {
     return <p className="pad">{r.affected ?? 0} {pl(r.affected ?? 0, t.affected, t.affected1)} ({fmtMs(r.elapsed_ms)})</p>;
@@ -1593,7 +1591,7 @@ export default function ResultGrid(props: Props) {
             <button disabled={busy || pending > 0} onClick={onFetchAll}>{t.fetchAll}</button>
           </>
         )}
-        {/* total que a consulta devolve: tudo carregado = linhas na tela; senão COUNT(*) automático */}
+        {/* total: tudo carregado = linhas na tela; senão só depois de Contar linhas */}
         {!r.has_more && !count && <span className="count">{t.gridTotal}: {r.rows.length.toLocaleString()} {pl(r.rows.length, t.rows, t.rows1)}</span>}
         {count && !count.err && <span className="count">{count.text}</span>}
         {note && !note.err && <span>{note.text}</span>}

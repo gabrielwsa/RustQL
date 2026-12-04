@@ -328,10 +328,13 @@ async fn execute(
         }
     }
     state.policy_guard(id, &sql).await?;
-    let s = state.session(id).await?;
-    let mut s = s.lock().await;
+    let sess = state.session(id).await?;
+    let mut s = sess.lock().await;
     let t0 = Instant::now();
     let mut res = s.execute(&sql, fetch_size).await;
+    if let Some(c) = res.as_ref().ok().and_then(|r| r.cursor) {
+        close_idle_cursor(sess.clone(), c);
+    }
     // a conexão caiu (VPN, servidor, tempo limite do banco): fecha a sessão e avisa a
     // tela, que descarrega os dados; só volta quando o usuário clicar em Conectar
     if res.as_ref().err().is_some_and(|e| e.is_connection_lost()) {
@@ -355,6 +358,53 @@ async fn execute(
     applog::result("execute", t0, &res, |q| q.rows.len());
     let mut r = res?;
     r.elapsed_ms = ms;
+    Ok(r)
+}
+
+/// Cursor sem "buscar mais" por um minuto: fecha no servidor (no PostgreSQL ele segura
+/// uma transação aberta). Se o usuário rolar depois, a tela refaz a consulta.
+fn close_idle_cursor(sess: std::sync::Arc<tokio::sync::Mutex<Box<dyn Session>>>, cursor: u64) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        let _ = sess.lock().await.close_cursor(cursor).await;
+    });
+}
+
+/// "Buscar mais": continua o cursor deixado aberto pelo `execute` (sem refazer a
+/// consulta). `None` = cursor já fechado; a tela refaz a consulta com limite maior.
+#[tauri::command]
+async fn fetch_more(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    id: Uuid,
+    cursor: u64,
+    n: usize,
+) -> Result<Option<QueryResult>> {
+    let sess = state.session(id).await?;
+    let mut s = sess.lock().await;
+    let t0 = Instant::now();
+    let res = s.fetch_more(cursor, n).await;
+    if let Some(c) = res.as_ref().ok().and_then(|r| r.as_ref()).and_then(|r| r.cursor) {
+        close_idle_cursor(sess.clone(), c);
+    }
+    if res.as_ref().err().is_some_and(|e| e.is_connection_lost()) {
+        drop(s);
+        if let Some(open) = state.sessions.lock().await.remove(&id) {
+            open.session.lock().await.close().await.ok();
+        }
+        applog::line("fetch_more: conexão caiu; sessão fechada (reconecta só pelo botão Conectar)");
+        {
+            use tauri::Emitter;
+            let _ = app.emit("conn-lost", id.to_string());
+        }
+        let msg = res.as_ref().err().map(|e| e.to_string()).unwrap_or_default();
+        return Err(Error::Database(format!("a conexão caiu: {msg}")));
+    }
+    applog::result("fetch_more", t0, &res, |q| q.as_ref().map_or(0, |q| q.rows.len()));
+    let mut r = res?;
+    if let Some(r) = r.as_mut() {
+        r.elapsed_ms = t0.elapsed().as_millis() as u64;
+    }
     Ok(r)
 }
 
@@ -435,6 +485,7 @@ fn main() {
             objects::ddl_types, objects::ddl_script,
             ddl,
             execute,
+            fetch_more,
             cancel,
             split_sql,
             sql_read_only,

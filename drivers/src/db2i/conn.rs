@@ -167,6 +167,21 @@ pub struct Conn {
     corr: u32,
     pub attrs: ServerAttributes,
     pub password_level: u8,
+    /// cursor de um SELECT com mais linhas, deixado aberto para "buscar mais"
+    open: Option<OpenCursor>,
+    /// fetch_more em curso: os pedidos dele não fecham o cursor
+    keep: bool,
+    last_cursor: u64,
+}
+
+/// Cursor aberto no servidor (RPB único: qualquer outro pedido o fecha antes).
+struct OpenCursor {
+    id: u64,
+    fields: Vec<Field>,
+    /// linhas já lidas além da página entregue
+    extra: Vec<Vec<Value>>,
+    /// o servidor já chegou ao fim (ou fechou): só sobra `extra`
+    done: bool,
 }
 
 impl Conn {
@@ -183,7 +198,7 @@ impl Conn {
         let std = io.into_std()?;
         let clone = std.try_clone()?;
         let io = TcpStream::from_std(std)?;
-        let mut c = Conn { io, corr: 0, attrs: ServerAttributes::default(), password_level: 0 };
+        let mut c = Conn { io, corr: 0, attrs: ServerAttributes::default(), password_level: 0, open: None, keep: false, last_cursor: 0 };
         c.handshake(o, rand::random::<[u8; 8]>()).await?;
         c.setup(o).await?;
         Ok((c, clone))
@@ -192,7 +207,7 @@ impl Conn {
     #[cfg(test)]
     pub async fn connect_with_seed(o: &Options, seed: [u8; 8]) -> Result<Conn> {
         let io = TcpStream::connect((o.host.as_str(), o.port.unwrap_or(DEFAULT_PORT))).await?;
-        let mut c = Conn { io, corr: 0, attrs: ServerAttributes::default(), password_level: 0 };
+        let mut c = Conn { io, corr: 0, attrs: ServerAttributes::default(), password_level: 0, open: None, keep: false, last_cursor: 0 };
         c.handshake(o, seed).await?;
         c.setup(o).await?;
         Ok(c)
@@ -283,6 +298,7 @@ impl Conn {
 
     /// Pedido com resposta.
     pub async fn request(&mut self, req: DbRequest) -> Result<DbReply> {
+        self.release().await?;
         self.corr += 1;
         let bytes = req.finish(self.corr);
         self.round_trip(bytes).await
@@ -290,6 +306,7 @@ impl Conn {
 
     /// Pedido sem resposta (ORS sem RETURN_DATA).
     pub async fn send(&mut self, req: DbRequest) -> Result<()> {
+        self.release().await?;
         self.corr += 1;
         self.io.write_all(&req.finish(self.corr)).await?;
         Ok(())
@@ -374,16 +391,26 @@ impl Conn {
         }
     }
 
-    /// Abre (ou continua) o cursor e lê até `fetch + 1` linhas; depois fecha.
+    /// Abre o cursor e lê até `fetch + 1` linhas. Com mais linhas, o cursor fica aberto
+    /// para `fetch_more`; senão fecha.
     async fn read_cursor(&mut self, fields: Vec<Field>, fetch: Option<usize>, open: bool) -> Result<QueryResult> {
-        let limit = fetch.map(|f| f.saturating_add(1));
+        let mut rows: Vec<Vec<Value>> = Vec::new();
+        let (end, closed) = self.pull(&fields, &mut rows, fetch.map(|f| f.saturating_add(1)), open).await?;
+        self.page(fields, rows, fetch, end, closed).await
+    }
+
+    /// Lê blocos do cursor até `limit` linhas (contando as que já estão em `rows`) ou o fim.
+    /// Devolve (chegou ao fim, servidor já fechou o cursor).
+    async fn pull(&mut self, fields: &[Field], rows: &mut Vec<Vec<Value>>, limit: Option<usize>, open: bool) -> Result<(bool, bool)> {
         let row_len = fields.iter().map(|f| f.length as usize).sum::<usize>().max(1);
         let max_block = ((512 * 1024) / row_len).clamp(1, 32767);
         let block = |have: usize| limit.map_or(max_block, |l| l.saturating_sub(have).clamp(1, max_block)) as u32;
-        let mut rows: Vec<Vec<Value>> = Vec::new();
         let mut first = open;
         let mut closed = false;
         loop {
+            if !first && limit.is_some_and(|l| rows.len() >= l) {
+                return Ok((false, closed));
+            }
             let req = if first {
                 DbRequest::sql(FN_OPEN_DESCRIBE_FETCH, RPB, ORS_RETURN_DATA | ORS_SQLCA | ORS_CURSOR_ATTRIBUTES | ORS_RESULT_DATA)
                     .byte(0x3809, 0x80)
@@ -408,7 +435,7 @@ impl Conn {
                 Some(d) => {
                     let rb = RowBlock::parse(d).map_err(db_err)?;
                     for i in 0..rb.rows {
-                        rows.push(decode_row(&fields, &rb, i));
+                        rows.push(decode_row(fields, &rb, i));
                     }
                     if rb.rows == 0 {
                         end = true;
@@ -416,19 +443,71 @@ impl Conn {
                 }
                 None => end = true,
             }
-            if end || limit.is_some_and(|l| rows.len() >= l) {
-                break;
+            if end {
+                return Ok((true, closed));
             }
         }
-        if !closed {
+    }
+
+    /// Entrega até `fetch` linhas; com mais linhas o resto fica guardado e o cursor aberto.
+    async fn page(&mut self, fields: Vec<Field>, mut rows: Vec<Vec<Value>>, fetch: Option<usize>, end: bool, closed: bool) -> Result<QueryResult> {
+        if end && !closed {
             self.close_cursor().await?;
         }
         let has_more = wants_more(rows.len(), fetch);
-        if let Some(f) = fetch {
-            rows.truncate(f);
-        }
         let columns = fields.iter().map(|f| Column { name: f.name.clone(), type_name: f.type_name() }).collect();
-        Ok(QueryResult { columns, rows, affected: None, has_more, elapsed_ms: 0, notices: Vec::new() })
+        let mut cursor = None;
+        match fetch {
+            Some(f) if has_more => {
+                let extra = rows.split_off(f);
+                self.last_cursor += 1;
+                cursor = Some(self.last_cursor);
+                self.open = Some(OpenCursor { id: self.last_cursor, fields, extra, done: end || closed });
+            }
+            _ if !end && !closed => self.close_cursor().await?,
+            _ => {}
+        }
+        Ok(QueryResult { columns, rows, affected: None, has_more, elapsed_ms: 0, notices: Vec::new(), cursor })
+    }
+
+    /// Próximas `n` linhas do cursor `id`, sem refazer a consulta. `None`: o cursor
+    /// já foi fechado por outro pedido nesta conexão.
+    pub async fn fetch_more(&mut self, id: u64, n: usize) -> Result<Option<QueryResult>> {
+        if !self.open.as_ref().is_some_and(|o| o.id == id) {
+            return Ok(None);
+        }
+        let OpenCursor { fields, extra: mut rows, done, .. } = self.open.take().expect("conferido acima");
+        let (mut end, mut closed) = (done, done);
+        if !done {
+            self.keep = true;
+            let r = self.pull(&fields, &mut rows, Some(n.saturating_add(1)), false).await;
+            self.keep = false;
+            (end, closed) = r?;
+        }
+        self.page(fields, rows, Some(n), end, closed).await.map(Some)
+    }
+
+    /// Fecha o cursor `id` se ainda for o aberto (tempo sem "buscar mais").
+    pub async fn close_open(&mut self, id: u64) -> Result<()> {
+        if self.open.as_ref().is_some_and(|o| o.id == id) {
+            self.release().await?;
+        }
+        Ok(())
+    }
+
+    /// Antes de qualquer outro pedido: fecha o cursor guardado (o RPB é um só).
+    async fn release(&mut self) -> Result<()> {
+        if self.keep {
+            return Ok(());
+        }
+        if let Some(o) = self.open.take()
+            && !o.done
+        {
+            self.corr += 1;
+            let b = DbRequest::sql(FN_CLOSE, RPB, 0).byte(0x3810, 0xF1).finish(self.corr);
+            self.io.write_all(&b).await?;
+        }
+        Ok(())
     }
 
     async fn close_cursor(&mut self) -> Result<()> {

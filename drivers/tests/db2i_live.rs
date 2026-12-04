@@ -132,3 +132,48 @@ async fn db2i() {
     assert_eq!(s.execute("select 1 from sysibm.sysdummy1", None).await.unwrap().rows.len(), 1);
     s.close().await.unwrap();
 }
+
+/// "Buscar mais" continua o cursor aberto: as páginas somadas batem com uma busca
+/// só; outro pedido na sessão fecha o cursor (fetch_more devolve None).
+#[tokio::test]
+async fn db2i_fetch_more() {
+    let Ok(url) = std::env::var("DBVIWEAR_TEST_DB2I") else { return eprintln!("DBVIWEAR_TEST_DB2I ausente, pulando") };
+    let (cfg, pw) = ConnectionConfig::from_url(&url).unwrap();
+    let drv = dbviwear_drivers::db2i::Db2iDriver;
+    let mut s: Box<dyn Session> = drv.connect(&cfg, pw.as_deref()).await.unwrap();
+    let q = "select table_schema, table_name, column_name, ordinal_position from qsys2.syscolumns \
+             where table_schema = 'QSYS2' order by table_name, ordinal_position";
+    let all = s.execute(q, Some(450)).await.unwrap();
+    assert_eq!(all.rows.len(), 450);
+
+    let t0 = Instant::now();
+    let mut r = s.execute(q, Some(100)).await.unwrap();
+    assert!(r.has_more);
+    let mut rows = r.rows.clone();
+    for _ in 0..3 {
+        let m = s.fetch_more(r.cursor.expect("cursor aberto"), 100).await.unwrap().expect("cursor ainda aberto");
+        assert_eq!(m.rows.len(), 100);
+        assert!(m.has_more);
+        rows.extend(m.rows.clone());
+        r = m;
+    }
+    let m = s.fetch_more(r.cursor.unwrap(), 50).await.unwrap().unwrap();
+    rows.extend(m.rows.clone());
+    println!("5 páginas pelo cursor: {:?}", t0.elapsed());
+    assert_eq!(rows, all.rows, "páginas pelo cursor diferentes da busca única");
+
+    // outro pedido fecha o cursor; a sessão continua boa
+    let cur = m.cursor.unwrap();
+    let one = s.execute("values 1", None).await.unwrap();
+    assert_eq!(one.rows.len(), 1);
+    assert!(s.fetch_more(cur, 10).await.unwrap().is_none());
+
+    // fim do resultado: has_more false e sem cursor
+    let r = s.execute("select * from sysibm.sysdummy1", Some(1)).await.unwrap();
+    assert!(!r.has_more && r.cursor.is_none());
+    let r = s.execute("values 1 union all values 2 union all values 3", Some(2)).await.unwrap();
+    let m = s.fetch_more(r.cursor.unwrap(), 2).await.unwrap().unwrap();
+    assert_eq!(m.rows.len(), 1);
+    assert!(!m.has_more && m.cursor.is_none());
+    s.close().await.unwrap();
+}

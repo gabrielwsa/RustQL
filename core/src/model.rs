@@ -403,6 +403,10 @@ pub struct QueryResult {
     /// RAISE NOTICE, "a instrução devolveu N conjuntos de resultados, só o 1º aparece"
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notices: Vec<String>,
+    /// cursor deixado aberto no servidor (has_more): `Session::fetch_more` continua dele
+    /// sem refazer a consulta. Vale até a próxima operação na mesma sessão.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<u64>,
 }
 
 #[cfg(test)]
