@@ -129,6 +129,8 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 10
     steps:
+      # CHANGELOG.md: as novidades da versão (pt e es) vão para as notas do release
+      - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
         with:
           name: dist
@@ -140,7 +142,18 @@ jobs:
 
       - name: Notas da versão
         run: |
+          # bloco "## VERSAO - data" até a próxima versão; "### pt"/"### es" viram seções
+          block() { awk -v v="$VERSION" -v lang="$1" '
+            /^## / { inv = ($2 == v); sect = ""; next }
+            inv && /^### / { sect = $2; next }
+            inv && sect == lang { sub(/^####/, "###"); print }' CHANGELOG.md; }
           {
+            echo "## Novidades"
+            block pt
+            echo
+            echo "## Novedades"
+            block es
+            echo
             echo "## Downloads"
             echo
             echo "| Sistema | Arquivo | Instalar |"

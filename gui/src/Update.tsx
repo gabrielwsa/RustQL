@@ -1,7 +1,9 @@
 import { useEffect, useState } from "react";
+import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { t } from "./i18n";
+import { langCode } from "./settings";
 import Spinner from "./components/Spinner";
 
 // --- atualizações (gui/src-tauri/src/update.rs) ---
@@ -25,7 +27,119 @@ export const updateApi = {
   install: () => invoke<void>("update_install"),
   openPage: () => invoke<void>("update_open_page"),
   openRepo: () => invoke<void>("update_open_repo"),
+  changelog: () => invoke<ChangelogEntry[]>("update_changelog"),
 };
+
+export type ChangelogEntry = { version: string; date: string; pt: string; es: string };
+
+/** compara versões x.y.z (pré-lançamento ignorado) */
+const newer = (a: string, b: string) => {
+  const p = (v: string) => v.split("-")[0].split(".").map(Number);
+  const x = p(a), y = p(b);
+  for (let i = 0; i < 3; i++) if ((x[i] ?? 0) !== (y[i] ?? 0)) return (x[i] ?? 0) > (y[i] ?? 0);
+  return false;
+};
+
+/** "### título" e "- item" das notas do release */
+function Notes({ text }: { text: string }) {
+  const out: React.ReactNode[] = [];
+  let items: string[] = [];
+  const flush = () => { if (items.length) out.push(<ul key={out.length}>{items.map((x, i) => <li key={i}>{x}</li>)}</ul>); items = []; };
+  for (const raw of text.split("\n")) {
+    const l = raw.trim();
+    if (!l) continue;
+    if (l.startsWith("- ")) { items.push(l.slice(2)); continue; }
+    if (/^\s/.test(raw) && items.length) { items[items.length - 1] += " " + l; continue; }
+    flush();
+    out.push(l.startsWith("#") ? <div key={out.length} className="cl-title">{l.replace(/^#+\s*/, "")}</div> : <p key={out.length}>{l}</p>);
+  }
+  flush();
+  return <>{out}</>;
+}
+
+/** Janela das Novidades (por cima de tudo; Esc, Fechar ou clique fora fecham). */
+export function ChangelogDialog({ current, onClose }: { current: string; onClose(): void }) {
+  useEffect(() => {
+    // Esc fecha só esta janela (não o diálogo de Configurações de baixo)
+    const k = (e: KeyboardEvent) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); onClose(); } };
+    window.addEventListener("keydown", k, true);
+    return () => window.removeEventListener("keydown", k, true);
+  }, [onClose]);
+  return createPortal(
+    <div className="overlay" onMouseDown={(e) => { e.stopPropagation(); onClose(); }}>
+      <div className="dialog changelog-dlg" onMouseDown={(e) => e.stopPropagation()}>
+        <h3>{t.aboutChangelog}</h3>
+        <Changelog current={current} />
+        <div className="buttons">
+          <button className="primary" autoFocus onClick={onClose}>{t.close} <span className="key-hint">(Esc)</span></button>
+        </div>
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
+/** Botão que abre a janela das Novidades. */
+export function ChangelogButton({ className, title, current, label }: { className?: string; title?: string; current: string; label?: React.ReactNode }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <button type="button" className={className} title={title} onClick={() => setOpen(true)}>{label ?? t.aboutChangelog}</button>
+      {open && <ChangelogDialog current={current} onClose={() => setOpen(false)} />}
+    </>
+  );
+}
+
+/** Abre as Novidades sozinho na primeira vez que uma versão é aberta. */
+export function ChangelogOnNewVersion({ current }: { current: string | undefined }) {
+  const [open, setOpen] = useState(false);
+  useEffect(() => {
+    if (!current) return;
+    const seen = localStorage.getItem("changelogSeen");
+    localStorage.setItem("changelogSeen", current);
+    if (seen !== current) setOpen(true);
+  }, [current]);
+  return open && current ? <ChangelogDialog current={current} onClose={() => setOpen(false)} /> : null;
+}
+
+/** Novidades de cada versão (notas dos releases no GitHub); as mais novas que a instalada em destaque. */
+export function Changelog({ current }: { current: string }) {
+  const [list, setList] = useState<ChangelogEntry[] | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const [open, setOpen] = useState<Set<string>>(new Set());
+  useEffect(() => {
+    updateApi.changelog().then((l) => {
+      setList(l);
+      // as 3 mais novas abertas; o resto recolhido
+      setOpen(new Set(l.slice(0, 3).map((e) => e.version)));
+    }, (e) => setErr(updError(String(e))));
+  }, [current]);
+  if (err) return <div className="muted small">{fmt(t.updError, { e: err })}</div>;
+  if (!list) return <div className="muted small"><Spinner size={12} /> {t.clLoading}</div>;
+  return (
+    <div className="changelog">
+      {list.map((e) => {
+        const isNew = !!current && newer(e.version, current);
+        const on = open.has(e.version);
+        return (
+          <div key={e.version} className={"cl-ver" + (isNew ? " new" : "")}>
+            <button type="button" className="cl-head" onClick={() => setOpen((s) => { const n = new Set(s); if (on) n.delete(e.version); else n.add(e.version); return n; })}>
+              <span className="cl-chev">{on ? "\uf078" : "\uf054"}</span>
+              <b>{e.version}</b>
+              {e.version === current && <span className="cl-tag">{t.clInstalled}</span>}
+              {isNew && <span className="cl-tag new">{t.clNew}</span>}
+              <span className="cl-date">{e.date.split("-").reverse().join("/")}</span>
+            </button>
+            {on && (() => {
+              const notes = (langCode() === "es" ? e.es : e.pt) || e.pt || e.es;
+              return <div className="cl-body">{notes ? <Notes text={notes} /> : <span className="muted">{t.clEmpty}</span>}</div>;
+            })()}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
 
 /** troca {chave} pelo valor */
 export const fmt = (s: string, v: Record<string, string | number>) =>
@@ -152,6 +266,10 @@ export function AboutPane() {
         <button type="button" className="link about-link" onClick={() => void updateApi.openRepo()}>
           <span className="upd-ico">{"\uf09b"}</span>github.com/gabrielwsa/RustQL
         </button>
+      </div>
+      <span className="f-label">{t.aboutChangelog}</span>
+      <div className="f-field">
+        <ChangelogButton className="about-news" current={s?.current ?? ""} label={<><span className="upd-ico">{"\uf15c"}</span>{t.clOpen}</>} />
       </div>
     </>
   );

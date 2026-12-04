@@ -19,7 +19,7 @@ import { ask, ConfirmHost, inform } from "./components/Confirm";
 import { t } from "./i18n";
 import { initProfiles } from "./profiles";
 import { binding, match, useKeymap, withKey } from "./keymap";
-import { fmt, gridPendingTotal, pendingTabs, updateApi, UpdatePill, useUpdate } from "./Update";
+import { ChangelogOnNewVersion, fmt, gridPendingTotal, pendingTabs, updateApi, UpdatePill, useUpdate } from "./Update";
 import { TabIdContext } from "./tabctx";
 import CtxMenu, { type MenuEntry } from "./grid/CtxMenu";
 import { listen } from "@tauri-apps/api/event";
@@ -678,6 +678,7 @@ export default function App() {
           <span className="status-right">
             <span className="muted">{tabConn && connected.get(tabConn.id)?.split(" on ")[0]}</span>
             <UpdatePill s={update} onRestart={restartToUpdate} />
+            <ChangelogOnNewVersion current={update?.current} />
           </span>
         </footer>
       </main>

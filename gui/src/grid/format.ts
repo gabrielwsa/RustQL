@@ -60,6 +60,14 @@ function csv(names: string[], rows: Value[][], sep: string, header: boolean): st
   return lines.join("\n") + "\n";
 }
 
+// cópia comum (Ctrl+C): dado bruto, sem aspas, sem os espaços de preenchimento
+// (CHAR do Db2) e sem quebra de linha no fim, para colar direto num campo
+function tsv(names: string[], rows: Value[][], header: boolean): string {
+  const lines = header ? [names.join("\t")] : [];
+  for (const r of rows) lines.push(r.map((v) => (plain(v) ?? "").trim()).join("\t"));
+  return lines.join("\n");
+}
+
 export function quoteIdent(d: DriverKind, name: string): string {
   if (d === "mysql" || d === "mariadb" || d === "clickhouse") return "`" + name.replace(/`/g, "``") + "`";
   if (d === "mssql") return "[" + name.replace(/]/g, "]]") + "]";
@@ -122,7 +130,7 @@ export function formatRows(
   opts: { dialect?: DriverKind | null; table?: string; header?: boolean } = {},
 ): string {
   switch (fmt) {
-    case "tsv": return csv(names, rows, "\t", opts.header ?? false);
+    case "tsv": return tsv(names, rows, opts.header ?? false);
     case "csv": return csv(names, rows, ",", true);
     case "json": {
       const keys = uniqueNames(names);

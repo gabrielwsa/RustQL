@@ -33,7 +33,7 @@ const theme = EditorView.theme({
   "&.cm-focused": { outline: "none" },
   ".cm-scroller": { fontFamily: "inherit", lineHeight: "1.4", overflow: "hidden" },
   ".cm-content": { padding: "3px 0", caretColor: "var(--fg)" },
-  ".cm-line": { padding: "0 8px" },
+  ".cm-line": { padding: "0 24px 0 8px" }, // folga à direita: o cursor no fim não cola na borda
   ".cm-placeholder": { color: "var(--muted)" },
   "&.cm-focused .cm-selectionBackground, .cm-selectionBackground, ::selection": { backgroundColor: "#3a4a5e !important" },
   ".cm-cursor": { borderLeft: "none", width: "1ch", background: "color-mix(in srgb, var(--accent) 65%, transparent)", mixBlendMode: "screen" },
@@ -100,7 +100,23 @@ const SqlField = forwardRef<SqlFieldHandle, Props>(function SqlField(p, ref) {
             // Ctrl+Z/Ctrl+Y do campo não sobem para o grid
             keydown: (e) => { if ((e.ctrlKey || e.metaKey) && /^[zy]$/i.test(e.key)) e.stopPropagation(); return false; },
           }),
-          EditorView.updateListener.of((u) => { if (u.docChanged) cb.current.onChange(u.state.doc.toString()); }),
+          // cursor sempre visível com folga (o cursor é um bloco de 1ch)
+          EditorView.updateListener.of((u) => {
+            if (u.docChanged) cb.current.onChange(u.state.doc.toString());
+            // autocompletar no fim de uma linha longa: leva a rolagem até o cursor
+            if (u.docChanged || u.selectionSet) {
+              const vv = u.view;
+              requestAnimationFrame(() => {
+                if (view.current !== vv) return;
+                // o scroller é overflow:hidden (sem barra): o scrollIntoView do CM não o move
+                const at = vv.coordsAtPos(vv.state.selection.main.head);
+                if (!at) return;
+                const sc = vv.scrollDOM, box = sc.getBoundingClientRect();
+                if (at.right + 24 > box.right) sc.scrollLeft += at.right + 24 - box.right;
+                else if (at.left - 16 < box.left) sc.scrollLeft -= box.left - (at.left - 16);
+              });
+            }
+          }),
         ],
       }),
     });

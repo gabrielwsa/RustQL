@@ -443,6 +443,7 @@ fn main() {
             edit::edit_script, edit::apply_changes, edit::edit_lookup,
             update::update_status, update::update_check, update::update_download,
             update::update_install, update::update_open_page, update::update_open_repo,
+            update::update_changelog,
         ])
         .run(tauri::generate_context!())
         .expect("erro ao iniciar o dbviwear");

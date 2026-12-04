@@ -1,0 +1,349 @@
+# Novidades / Novedades
+
+<!--
+Uma seção por versão, a mais nova em cima: "## X.Y.Z - AAAA-MM-DD", depois "### pt" e
+"### es". Dentro: "#### título" e "- item". O app lê este arquivo (Configurações > Sobre >
+Ver novidades) e o release do GitHub usa a seção da versão como notas.
+-->
+
+## 0.1.21 - 2026-12-04
+
+### pt
+#### Copiar sem aspas, autocompletar visível e novidades no app
+- copiar do grid leva só o dado bruto: sem aspas, sem os espaços de preenchimento e sem quebra de linha no fim
+- WHERE/ORDER BY: depois do autocompletar o campo rola até o cursor
+- novidades de cada versão em Configurações > Sobre; abrem sozinhas na primeira vez que uma versão nova é aberta
+
+### es
+#### Copiar sin comillas, autocompletar visible y novedades en la app
+- copiar del grid lleva solo el dato: sin comillas, sin los espacios de relleno y sin salto de línea al final
+- WHERE/ORDER BY: después del autocompletar el campo se desplaza hasta el cursor
+- novedades de cada versión en Configuración > Acerca de; se abren solas la primera vez que se abre una versión nueva
+
+## 0.1.20 - 2026-12-04
+
+### pt
+#### Conexão caída não reconecta sozinha, rolagem infinita e ajustes no grid
+- conexão caiu ou foi desconectada: fecha a sessão, descarrega as abas dessa conexão e só volta pelo botão Conectar; ao conectar, carrega só a aba visível
+- rolagem infinita no grid (Configurações > Comportamento)
+- aba Histórico com botão de fechar
+- erro da aba de dados só na faixa de baixo do grid
+- célula de FK não passa mais por cima do cabeçalho ao rolar
+
+### es
+#### La conexión caída no se reconecta sola, desplazamiento infinito y ajustes en el grid
+- conexión caída o desconectada: cierra la sesión, descarga las pestañas de esa conexión y solo vuelve con el botón Conectar; al conectar, carga solo la pestaña visible
+- desplazamiento infinito en el grid (Configuración > Comportamiento)
+- pestaña Historial con botón de cerrar
+- error de la pestaña de datos solo en la franja de abajo del grid
+- la celda de FK ya no pasa por encima del encabezado al desplazar
+
+## 0.1.19 - 2026-12-04
+
+### pt
+#### Ctrl+L para o WHERE, nomes de coluna inteiros e atualizar pelo Sobre
+- Ctrl+L leva ao WHERE da aba de dados (atalho configurável, mostrado no campo)
+- nome da coluna sempre inteiro no cabeçalho; o tipo cede espaço antes
+- botão de baixar/reiniciar a atualização também em Configurações > Sobre
+- bolinha da aba alinhada ao texto
+
+### es
+#### Ctrl+L para el WHERE, nombres de columna completos y actualizar desde Acerca de
+- Ctrl+L lleva al WHERE de la pestaña de datos (atajo configurable, mostrado en el campo)
+- nombre de la columna siempre completo en el encabezado; el tipo cede espacio antes
+- botón de descargar/reiniciar la actualización también en Configuración > Acerca de
+- punto de la pestaña alineado con el texto
+
+## 0.1.18 - 2026-12-04
+
+### pt
+#### Célula de FK
+- valor à esquerda e botão da tabela referenciada à direita
+
+### es
+#### Celda de FK
+- valor a la izquierda y botón de la tabla referenciada a la derecha
+
+## 0.1.17 - 2026-12-04
+
+### pt
+#### Tabela carregada
+- bolinha verde/cinza nas abas e na árvore: tabela carregada ou ainda não
+
+### es
+#### Tabla cargada
+- punto verde/gris en las pestañas y en el árbol: tabla cargada o todavía no
+
+## 0.1.16 - 2026-12-04
+
+### pt
+#### Grid
+- botão na célula de FK para abrir a tabela referenciada
+
+### es
+#### Grid
+- botón en la celda de FK para abrir la tabla referenciada
+
+## 0.1.15 - 2026-12-04
+
+### pt
+#### Correções do teste ponta a ponta e abas que não recarregam
+- abas abertas ficam carregadas: trocar de aba não refaz a consulta nem perde o editor e o resultado
+- grid grava dentro da transação aberta no editor (SAVEPOINT), sem COMMIT nem ROLLBACK do trabalho do usuário
+- perfil bloqueado/confirmar e Produção: escrita detectada no texto todo, por dialeto; WHERE/ORDER BY da aba de dados não aceitam outra instrução
+- divisão de instruções: UPDATE/SET em várias linhas, WITH...INSERT, BEGIN...END, DELIMITER, GO
+- PostgreSQL: arrays com aspas, infinity, datas fora do limite, JSON exato, várias instruções, cancelar só a consulta em curso
+- MySQL/SQL Server/SQLite: somente leitura mais forte, limite de linhas, money exato, linhas afetadas, avisos no Log
+- cópia entre bancos: bit(1), unsigned, data zero, TIME, arrays, fusos
+- tela: Cancelar nas Configurações, aba ativa visível, erro de conexão com o motivo, renomear script
+
+### es
+#### Correcciones de la prueba de punta a punta y pestañas que no recargan
+- las pestañas abiertas quedan cargadas: cambiar de pestaña no rehace la consulta ni pierde el editor y el resultado
+- el grid graba dentro de la transacción abierta en el editor (SAVEPOINT), sin COMMIT ni ROLLBACK del trabajo del usuario
+- perfil bloqueado/confirmar y Producción: escritura detectada en todo el texto, por dialecto; WHERE/ORDER BY de la pestaña de datos no aceptan otra instrucción
+- división de instrucciones: UPDATE/SET en varias líneas, WITH...INSERT, BEGIN...END, DELIMITER, GO
+- PostgreSQL: arrays con comillas, infinity, fechas fuera de rango, JSON exacto, varias instrucciones, cancelar solo la consulta en curso
+- MySQL/SQL Server/SQLite: solo lectura más estricto, límite de filas, money exacto, filas afectadas, avisos en el Log
+- copia entre bases: bit(1), unsigned, fecha cero, TIME, arrays, zonas horarias
+- pantalla: Cancelar en Configuración, pestaña activa visible, error de conexión con el motivo, renombrar script
+
+## 0.1.14 - 2026-12-03
+
+### pt
+#### Ctrl+K volta a buscar no MySQL e no Db2 for i
+- MySQL: a busca falhava e a conexão sumia dos resultados
+- Db2 for i: respeita o filtro de bibliotecas da conexão e, sem filtro, deixa de fora as do sistema (Q*, SYS*)
+- conexão ocupada espera 2 s antes de ser pulada
+
+### es
+#### Ctrl+K vuelve a buscar en MySQL y en Db2 for i
+- MySQL: la búsqueda fallaba y la conexión desaparecía de los resultados
+- Db2 for i: respeta el filtro de bibliotecas de la conexión y, sin filtro, deja fuera las del sistema (Q*, SYS*)
+- conexión ocupada espera 2 s antes de saltarla
+
+## 0.1.13 - 2026-12-03
+
+### pt
+#### Editar estrutura da tabela e propriedades
+- aba Colunas do editor de tabela editável: tipo e tamanho, nome, nulo, padrão e comentário; adicionar e excluir colunas, com script antes de aplicar
+- aba Propriedades: duplo clique edita nome, comentário, engine/collation no MySQL e dono no PostgreSQL
+- diagrama ER da tabela no próprio editor e no menu da aba
+- duplo clique na aba mostra a tabela na árvore de conexões
+- DECIMAL/NUMERIC e datas com a cor do tipo, não de texto
+- MySQL: colunas com padrão por expressão voltam a ser editáveis no grid
+
+### es
+#### Editar estructura de la tabla y propiedades
+- pestaña Columnas del editor de tabla editable: tipo y tamaño, nombre, nulo, valor por defecto y comentario; agregar y eliminar columnas, con script antes de aplicar
+- pestaña Propiedades: doble clic edita nombre, comentario, engine/collation en MySQL y dueño en PostgreSQL
+- diagrama ER de la tabla en el propio editor y en el menú de la pestaña
+- doble clic en la pestaña muestra la tabla en el árbol de conexiones
+- DECIMAL/NUMERIC y fechas con el color del tipo, no de texto
+- MySQL: columnas con valor por defecto por expresión vuelven a ser editables en el grid
+
+## 0.1.12 - 2026-12-03
+
+### pt
+#### Diagrama ER, reabrir abas fechadas e conexão da aba no rodapé
+- diagrama ER pelas chaves estrangeiras: de uma tabela (com as ligadas) ou do schema inteiro
+- Ctrl+W volta para a última aba usada; Ctrl+Shift+T e botão para reabrir abas fechadas
+- rodapé mostra usuário@host:porta e o nome da conexão da aba ativa
+- selo FK no cabeçalho e marca nas células de chave estrangeira
+- Ctrl+clique só abre tabela em nomes, não em palavras-chave
+- busca da árvore de conexões fica fixa ao rolar
+
+### es
+#### Diagrama ER, reabrir pestañas cerradas y conexión de la pestaña en el pie
+- diagrama ER por las claves foráneas: de una tabla (con las relacionadas) o del schema entero
+- Ctrl+W vuelve a la última pestaña usada; Ctrl+Shift+T y botón para reabrir pestañas cerradas
+- el pie muestra usuario@host:puerto y el nombre de la conexión de la pestaña activa
+- sello FK en el encabezado y marca en las celdas de clave foránea
+- Ctrl+clic solo abre tabla en nombres, no en palabras clave
+- la búsqueda del árbol de conexiones queda fija al desplazar
+
+## 0.1.11 - 2026-12-03
+
+### pt
+#### Colunas fixas, cores por tipo, script novo pela conexão e perfis mais simples
+- grid: fixar colunas à esquerda; colunas escondidas e fixadas guardadas por tabela
+- dados coloridos pelo tipo (número, texto, booleano, data, binário), desligável em Configurações
+- clique direito na conexão: Novo script SQL já nela
+- confirmações aceitam Enter e cancelam com Esc
+- fundo do perfil mais forte e ajustável (5-60%)
+- perfis em Configurações: clique na linha edita e grava sozinho
+
+### es
+#### Columnas fijas, colores por tipo, script nuevo desde la conexión y perfiles más simples
+- grid: fijar columnas a la izquierda; columnas ocultas y fijadas guardadas por tabla
+- datos coloreados por tipo (número, texto, booleano, fecha, binario), desactivable en Configuración
+- clic derecho en la conexión: Nuevo script SQL ya en ella
+- las confirmaciones aceptan Enter y cancelan con Esc
+- fondo del perfil más fuerte y ajustable (5-60%)
+- perfiles en Configuración: clic en la fila edita y graba solo
+
+## 0.1.10 - 2026-12-03
+
+### pt
+#### Buscar mais, menus e scripts
+- "Buscar mais" carrega +N linhas (N = linhas por busca)
+- menu de contexto fecha ao clicar fora ou quando a janela perde o foco
+- script salvo lembra a conexão em que foi usado
+- abas: fechar todas à esquerda / à direita
+
+### es
+#### Buscar más, menús y scripts
+- "Buscar más" carga +N filas (N = filas por búsqueda)
+- el menú contextual se cierra al hacer clic fuera o cuando la ventana pierde el foco
+- el script guardado recuerda la conexión en la que se usó
+- pestañas: cerrar todas a la izquierda / a la derecha
+
+## 0.1.9 - 2026-12-03
+
+### pt
+#### Grid e editor mais fluidos, transação no Db2 for i e colunas geradas
+- WHERE/ORDER BY como mini editor SQL (cores, parênteses, desfazer, autocompletar)
+- grid: nº da linha fixo ao rolar para o lado, arrastar colunas, largura e ordem guardadas por tabela, células gravadas piscam em verde
+- colunas geradas pelo banco só leitura; salvar no Db2 for i dentro de transação
+- erros com frase curta (SQLCODE/SQLSTATE comuns)
+- JOIN ... ON sugere a condição pela chave estrangeira
+- duplo clique junto de parênteses seleciona o conteúdo
+
+### es
+#### Grid y editor más fluidos, transacción en Db2 for i y columnas generadas
+- WHERE/ORDER BY como mini editor SQL (colores, paréntesis, deshacer, autocompletar)
+- grid: nº de fila fijo al desplazar a los lados, arrastrar columnas, ancho y orden guardados por tabla, celdas grabadas parpadean en verde
+- columnas generadas por la base solo lectura; guardar en Db2 for i dentro de transacción
+- errores con frase corta (SQLCODE/SQLSTATE comunes)
+- JOIN ... ON sugiere la condición por la clave foránea
+- doble clic junto a paréntesis selecciona el contenido
+
+## 0.1.8 - 2026-12-01
+
+### pt
+#### Abas
+- barra de abas sem scrollbar; roda do mouse rola para o lado; aba ativa sempre visível
+- lista de todas as abas com busca (Ctrl+Shift+A)
+- Ctrl+Tab / Ctrl+Shift+Tab para próxima e anterior
+
+### es
+#### Pestañas
+- barra de pestañas sin scrollbar; la rueda del mouse desplaza a los lados; pestaña activa siempre visible
+- lista de todas las pestañas con búsqueda (Ctrl+Shift+A)
+- Ctrl+Tab / Ctrl+Shift+Tab para siguiente y anterior
+
+## 0.1.7 - 2026-12-01
+
+### pt
+#### Reabrir onde parou, ID virtual e faixa de erro no grid
+- abas, textos, cursor e conexões abertas voltam ao reabrir o app
+- tabela sem chave primária: escolher colunas como ID virtual para editar
+- erros do grid numa faixa acima do rodapé
+- executar com a conexão fechada pergunta, conecta e executa
+- clique numa célula destaca a linha inteira
+- botão direito na aba: copiar nome, SELECT, DDL, exportar, fechar as outras
+
+### es
+#### Reabrir donde quedó, ID virtual y franja de error en el grid
+- pestañas, textos, cursor y conexiones abiertas vuelven al reabrir la app
+- tabla sin clave primaria: elegir columnas como ID virtual para editar
+- errores del grid en una franja encima del pie
+- ejecutar con la conexión cerrada pregunta, conecta y ejecuta
+- clic en una celda resalta la fila entera
+- clic derecho en la pestaña: copiar nombre, SELECT, DDL, exportar, cerrar las otras
+
+## 0.1.6 - 2026-12-01
+
+### pt
+#### Listas no tema do app e cursor em bloco
+- listas de escolha escuras, com teclado e grupos
+- editor SQL: cursor em bloco como no terminal
+- grid com cantos retos e destaque no cabeçalho e nos números das linhas
+
+### es
+#### Listas en el tema de la app y cursor en bloque
+- listas de selección oscuras, con teclado y grupos
+- editor SQL: cursor en bloque como en la terminal
+- grid con esquinas rectas y resaltado en el encabezado y en los números de fila
+
+## 0.1.5 - 2026-12-01
+
+### pt
+#### Transação no Db2 for i ao copiar tabela
+- exportar para outro banco sempre com transação; no IBM i confere o journal da tabela
+- botão de nova versão maior na barra de status
+
+### es
+#### Transacción en Db2 for i al copiar tabla
+- exportar a otra base siempre con transacción; en IBM i revisa el journal de la tabla
+- botón de nueva versión más grande en la barra de estado
+
+## 0.1.4 - 2026-12-01
+
+### pt
+#### Exportar tabela e busca em todos os schemas
+- exportar tabela/view para arquivo (CSV, XLSX, JSON, SQL, Markdown) ou para outra conexão
+- busca do navegador procura em todos os schemas/bibliotecas
+- consulta executando: tempo decorrido e cancelar
+- painel de valor: formato Automático/Texto/JSON/XML por coluna
+- autocompletar de colunas no WHERE e ORDER BY
+- Ctrl+G: busca aproximada de coluna
+
+### es
+#### Exportar tabla y búsqueda en todos los schemas
+- exportar tabla/vista a archivo (CSV, XLSX, JSON, SQL, Markdown) o a otra conexión
+- la búsqueda del navegador busca en todos los schemas/bibliotecas
+- consulta ejecutando: tiempo transcurrido y cancelar
+- panel de valor: formato Automático/Texto/JSON/XML por columna
+- autocompletar de columnas en WHERE y ORDER BY
+- Ctrl+G: búsqueda aproximada de columna
+
+## 0.1.3 - 2026-12-01
+
+### pt
+#### Instrução da linha sem ;, executar seleção e total de linhas
+- Ctrl+Enter executa só a instrução do cursor mesmo sem `;`
+- executar só o selecionado (Ctrl+Shift+Enter)
+- rodapé: Recarregar em destaque e total de linhas sempre visível
+
+### es
+#### Instrucción de la línea sin ;, ejecutar selección y total de filas
+- Ctrl+Enter ejecuta solo la instrucción del cursor aun sin `;`
+- ejecutar solo lo seleccionado (Ctrl+Shift+Enter)
+- pie: Recargar destacado y total de filas siempre visible
+
+## 0.1.2 - 2026-12-01
+
+### pt
+#### Ctrl+clique abre tabela no editor e cores do SQL
+- Ctrl+clique em TABELA, SCHEMA.TABELA ou LIB/ARQ abre a tabela
+- cores do SQL mais fortes e realce completo no Db2 for i
+- aba Log com botão de fechar
+
+### es
+#### Ctrl+clic abre tabla en el editor y colores del SQL
+- Ctrl+clic en TABLA, SCHEMA.TABLA o LIB/ARCH abre la tabla
+- colores del SQL más fuertes y resaltado completo en Db2 for i
+- pestaña Log con botón de cerrar
+
+## 0.1.1 - 2026-12-01
+
+### pt
+#### Grid estilo DBeaver e painel de scripts
+- grid: edição em várias células, linhas novas em verde e excluídas em vermelho, F4/Ctrl+clique abre a tabela da chave estrangeira
+- painel Scripts na barra lateral (Ctrl+S grava) e F3 para buscar scripts
+
+### es
+#### Grid estilo DBeaver y panel de scripts
+- grid: edición en varias celdas, filas nuevas en verde y eliminadas en rojo, F4/Ctrl+clic abre la tabla de la clave foránea
+- panel Scripts en la barra lateral (Ctrl+S graba) y F3 para buscar scripts
+
+## 0.1.0 - 2026-12-01
+
+### pt
+#### Primeira versão
+- atualização automática pelos releases do GitHub
+
+### es
+#### Primera versión
+- actualización automática por los releases de GitHub

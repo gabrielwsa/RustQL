@@ -728,3 +728,118 @@ mod tests {
         assert!(pick(list(), Install::Pacman).is_none());
     }
 }
+
+// --- novidades (Configurações > Sobre) ---
+// Fonte: CHANGELOG.md na raiz do repositório (pt e es). Lido da main no GitHub para
+// mostrar versões mais novas que a instalada; sem rede, a cópia embutida no build.
+
+const CHANGELOG_EMBEDDED: &str = include_str!("../../../CHANGELOG.md");
+
+/// Uma versão e o que mudou nela, em cada idioma.
+#[derive(Clone, Serialize, Debug, PartialEq)]
+pub struct ChangelogEntry {
+    version: String,
+    /// AAAA-MM-DD
+    date: String,
+    /// markdown simples: "#### título" e "- item"
+    pt: String,
+    es: String,
+}
+
+/// "## X.Y.Z - data", depois "### pt" e "### es".
+fn parse_changelog(src: &str) -> Vec<ChangelogEntry> {
+    let mut out: Vec<ChangelogEntry> = Vec::new();
+    let mut lang: Option<&str> = None;
+    let mut in_comment = false;
+    for line in src.lines() {
+        let l = line.trim_end();
+        if in_comment {
+            in_comment = !l.contains("-->");
+            continue;
+        }
+        if l.trim_start().starts_with("<!--") {
+            in_comment = !l.contains("-->");
+            continue;
+        }
+        if let Some(h) = l.strip_prefix("## ") {
+            let (v, d) = h.split_once(" - ").unwrap_or((h, ""));
+            out.push(ChangelogEntry { version: v.trim().to_owned(), date: d.trim().to_owned(), pt: String::new(), es: String::new() });
+            lang = None;
+            continue;
+        }
+        if let Some(h) = l.strip_prefix("### ") {
+            lang = match h.trim() {
+                "pt" => Some("pt"),
+                "es" => Some("es"),
+                _ => None,
+            };
+            continue;
+        }
+        let (Some(e), Some(lg)) = (out.last_mut(), lang) else { continue };
+        let buf = if lg == "pt" { &mut e.pt } else { &mut e.es };
+        if l.trim().is_empty() && buf.is_empty() {
+            continue;
+        }
+        buf.push_str(l);
+        buf.push('\n');
+    }
+    for e in &mut out {
+        e.pt = e.pt.trim().to_owned();
+        e.es = e.es.trim().to_owned();
+    }
+    out
+}
+
+#[tauri::command]
+pub async fn update_changelog() -> Vec<ChangelogEntry> {
+    let url = format!("{}/{REPO}/main/CHANGELOG.md", raw_base());
+    let fetched = async {
+        let res = client()?.get(&url).timeout(Duration::from_secs(20)).send().await.map_err(|e| e.to_string())?;
+        if !res.status().is_success() {
+            return Err(format!("HTTP {}", res.status().as_u16()));
+        }
+        res.text().await.map_err(|e| e.to_string())
+    }
+    .await;
+    match fetched.map(|s| parse_changelog(&s)) {
+        Ok(l) if !l.is_empty() => l,
+        other => {
+            if let Err(e) = other {
+                applog::line(&format!("changelog: {e}; usando a cópia do build"));
+            }
+            parse_changelog(CHANGELOG_EMBEDDED)
+        }
+    }
+}
+
+/// `RUSTQL_UPDATE_RAW` aponta para um servidor de teste.
+fn raw_base() -> String {
+    std::env::var("RUSTQL_UPDATE_RAW").unwrap_or_else(|_| "https://raw.githubusercontent.com".into())
+}
+
+#[cfg(test)]
+mod changelog_tests {
+    use super::*;
+
+    #[test]
+    fn le_versoes_e_idiomas() {
+        let src = "# t\n<!--\n## nao\n-->\n## 1.2.0 - 2026-01-02\n\n### pt\n#### A\n- x\n\n### es\n#### B\n- y\n\n## 1.1.0 - 2026-01-01\n### pt\n- z\n";
+        let l = parse_changelog(src);
+        assert_eq!(l.len(), 2);
+        assert_eq!(l[0], ChangelogEntry { version: "1.2.0".into(), date: "2026-01-02".into(), pt: "#### A\n- x".into(), es: "#### B\n- y".into() });
+        assert_eq!(l[1].pt, "- z");
+        assert_eq!(l[1].es, "");
+    }
+
+    #[test]
+    fn arquivo_do_repositorio() {
+        let l = parse_changelog(CHANGELOG_EMBEDDED);
+        assert!(!l.is_empty());
+        for e in &l {
+            assert!(!e.pt.is_empty() && !e.es.is_empty(), "{} sem pt ou es", e.version);
+            assert_eq!(e.date.len(), 10, "{} sem data", e.version);
+        }
+        // a versão do app tem notas
+        assert!(l.iter().any(|e| e.version == env!("CARGO_PKG_VERSION")) || env!("CARGO_PKG_VERSION") == "0.1.0");
+    }
+}
