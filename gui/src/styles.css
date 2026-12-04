@@ -672,3 +672,9 @@ body.erd-dragging, body.erd-dragging * { cursor: grabbing !important; user-selec
 
 .data-filter .df-prof { flex: none; width: 12ch; display: flex; justify-content: flex-end; min-width: 0; }
 .data-filter .df-prof .badge { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* árvore: tabela aberta numa aba (cheia = aba ativa) */
+.navigator .node .open-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; margin-left: 6px; background: #8a919c; }
+.navigator .node .open-dot.cur { background: #4caf6a; }
+.tab .tab-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; margin-right: 6px; background: #8a919c; display: inline-block; vertical-align: middle; }
+.tab .tab-dot.on { background: #4caf6a; }

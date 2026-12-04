@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import ErdView from "./components/ErdView";
 import { moveScriptConn, scriptConn, setScriptConn } from "./scriptConn";
 import TabStrip from "./components/TabStrip";
@@ -397,6 +397,17 @@ export default function App() {
       return n.length > ALIVE_MAX ? n.slice(n.length - ALIVE_MAX) : n;
     });
   }, [active]);
+  // tabelas abertas em abas: indicador na árvore (chave igual à do Navigator)
+  const openObjs = useMemo(() => {
+    const m = new Map<string, boolean>();
+    for (const x of tabs) {
+      const p = x.data?.path ?? x.entity;
+      if (!p || !x.connId) continue;
+      const k = [x.connId, ...p].join("\u0000");
+      m.set(k, m.get(k) || alive.includes(x.id) || x.id === active);
+    }
+    return m;
+  }, [tabs, active, alive]);
   // abas fechadas (mais recente primeiro) para reabrir
   const [closed, setClosed] = useState<ScriptTab[]>([]);
   const closeTab = (id: number) => {
@@ -521,6 +532,7 @@ export default function App() {
           connected={connected}
           connecting={connecting}
           selected={selected}
+          openObjs={openObjs}
           onSelect={setSelected}
           onNew={() => setEditing("new")}
           onImport={importDbeaver}
@@ -559,6 +571,11 @@ export default function App() {
                 const head = o ? `${o.c.name} / ${o.schema ? o.schema + "." : ""}${o.name}` : "";
                 return [head, x.data?.where ? `WHERE ${x.data.where}` : ""].filter(Boolean).join("\n") || undefined;
               })()}>
+                {/* tabela: verde = carregada (montada em segundo plano), cinza = ainda não carregada */}
+                {(x.data || x.entity) && (
+                  <span className={"tab-dot" + (alive.includes(x.id) || x.id === active ? " on" : "")}
+                    title={alive.includes(x.id) || x.id === active ? t.tabLoaded : t.tabNotLoaded} />
+                )}
                 {(() => { const o = tabObj(x); return o?.schema ? <span className="tab-schema">{o.schema}.</span> : null; })()}{x.title}
               </span>
               {isDirty(x) && <span className="tab-dirty" title={t.tabUnsaved}>*</span>}

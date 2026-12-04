@@ -39,6 +39,8 @@ interface Props extends TreeActions {
   connected: Map<string, string>;
   connecting: Set<string>;
   selected: string | null;
+  /** tabelas/views abertas em alguma aba (chave conexão + caminho) e se é a aba ativa */
+  openObjs?: Map<string, boolean>;
   onSelect(id: string): void;
   onNew(): void;
   onImport(): void;
@@ -56,6 +58,7 @@ const nodeKey = (connId: string, path: string[]) => [connId, ...path].join(SEP);
 type Loaded = DbObject[] | "loading" | { error: string };
 
 interface Tree {
+  openObjs: Map<string, boolean>;
   /** nó que pisca (revelado pela aba) */
   flash: string | null;
   cache: Map<string, Loaded>;
@@ -258,7 +261,7 @@ export default function Navigator(p: Props) {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dbHits]);
-  const tree: Tree = { cache, open, load, toggle, filter, hits, actions: p, openObj: setObjDlg, collapsed, toggleConn, copyTable: (conn, path) => setCopySrc({ conn, path }), flash };
+  const tree: Tree = { cache, open, load, toggle, filter, hits, actions: p, openObj: setObjDlg, collapsed, toggleConn, copyTable: (conn, path) => setCopySrc({ conn, path }), flash, openObjs: p.openObjs ?? new Map() };
 
   // depois de executar: recarrega só os nós afetados que já foram carregados
   const objDone = (o: ObjTarget) => {
@@ -499,6 +502,9 @@ function ObjectTree({ conn, path, depth, shown }: { conn: ConnectionConfig; path
               <span className="kind">{KIND_ICON[o.kind] ?? "\uf15b"}</span>
               <span className="name"><Highlight text={label(o)} filter={filter} /></span>
               {o.detail && <span className="muted small detail">{o.detail}</span>}
+              {tree.openObjs.has(ok) && (
+                <span className={"open-dot" + (tree.openObjs.get(ok) ? " cur" : "")} title={t.navOpenInTab} />
+              )}
               {hasMenu && (
                 <button className={"icon more" + (menu?.key === ok ? " open" : "")} title={t.options}
                   onClick={(e) => {
