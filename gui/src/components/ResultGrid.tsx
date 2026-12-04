@@ -1001,8 +1001,12 @@ export default function ResultGrid(props: Props) {
       else setActive(cell);
       return;
     }
-    // Ctrl+clique em célula de chave estrangeira: abre a tabela referenciada
-    if (e.button === 0 && (e.ctrlKey || e.metaKey) && !e.shiftKey && fkOf(cell.c)) {
+    // Ctrl+clique em célula de chave estrangeira, ou clique no elo da esquerda: abre a
+    // tabela referenciada
+    const td = (e.target as HTMLElement).closest?.("td") as HTMLElement | null;
+    const onLink = !!td && td.classList.contains("fk") && !td.classList.contains("null") && !td.classList.contains("def")
+      && e.clientX - td.getBoundingClientRect().left < 20;
+    if (e.button === 0 && !e.shiftKey && fkOf(cell.c) && (onLink || e.ctrlKey || e.metaKey)) {
       e.preventDefault();
       pick(cell, PLAIN);
       openForeign(cell);
