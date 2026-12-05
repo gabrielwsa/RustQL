@@ -442,6 +442,273 @@ pub fn page_sql(src: DriverKind, table: &str, cols: &[String], filter: Option<&s
     q
 }
 
+/// Erro do filtro (WHERE) da exportação/cópia com outra instrução junto.
+pub const FILTER_ERR: &str = "o WHERE aceita só uma condição: tire o ; (outra instrução não roda aqui)";
+
+/// Confere o WHERE digitado no diálogo de exportar/copiar: tem de ser um pedaço só
+/// (`1=1; drop table x` viraria outra instrução no COUNT, na cópia e na exportação).
+/// Vazio = sem filtro.
+pub fn check_filter(src: DriverKind, filter: Option<&str>) -> crate::Result<Option<String>> {
+    match filter.map(str::trim).filter(|w| !w.is_empty()) {
+        None => Ok(None),
+        Some(w) if crate::sql::is_single_fragment(w, Some(src)) => Ok(Some(w.to_string())),
+        Some(_) => Err(crate::Error::Database(FILTER_ERR.into())),
+    }
+}
+
+/// SELECT da origem inteira (uma consulta só, continuada por cursor). Com chave,
+/// ordenado por ela: se o cursor se perder no meio, a leitura segue por keyset.
+pub fn select_sql(src: DriverKind, table: &str, cols: &[String], filter: Option<&str>, order: &[String]) -> String {
+    page_sql(src, table, cols, filter, &[], 0, 0) + &order_by(src, order)
+}
+
+fn order_by(src: DriverKind, order: &[String]) -> String {
+    if order.is_empty() {
+        return String::new();
+    }
+    format!(" ORDER BY {}", order.iter().map(|c| edit::ident(src, c)).collect::<Vec<_>>().join(", "))
+}
+
+/// Próximo bloco por keyset: `WHERE (filtro) AND (chave > última) ORDER BY chave` com
+/// limite. Custo constante por bloco (LIMIT/OFFSET relê tudo que já passou).
+/// `after`: literais da última chave lida (`None` = do começo).
+pub fn keyset_sql(src: DriverKind, table: &str, cols: &[String], filter: Option<&str>, order: &[String], after: Option<&[String]>, limit: u64) -> String {
+    let list = cols.iter().map(|c| edit::ident(src, c)).collect::<Vec<_>>().join(", ");
+    let mut conds = Vec::new();
+    if let Some(w) = filter.map(str::trim).filter(|w| !w.is_empty()) {
+        conds.push(format!("({w})"));
+    }
+    if let Some(v) = after.filter(|v| !v.is_empty() && v.len() == order.len()) {
+        // (a, b) > (x, y) sem comparação de linha (o SQL Server não tem):
+        // a > x OR (a = x AND b > y)
+        let k: Vec<String> = order.iter().map(|c| edit::ident(src, c)).collect();
+        let alts: Vec<String> = (0..k.len())
+            .map(|i| {
+                let mut p: Vec<String> = (0..i).map(|j| format!("{} = {}", k[j], v[j])).collect();
+                p.push(format!("{} > {}", k[i], v[i]));
+                p.join(" AND ")
+            })
+            .collect();
+        conds.push(if alts.len() == 1 { alts[0].clone() } else { format!("({})", alts.join(" OR ")) });
+    }
+    let mut q = match src {
+        DriverKind::MsSql => format!("SELECT TOP ({limit}) {list} FROM {table}"),
+        _ => format!("SELECT {list} FROM {table}"),
+    };
+    if !conds.is_empty() {
+        q.push_str(&format!(" WHERE {}", conds.join(" AND ")));
+    }
+    q.push_str(&order_by(src, order));
+    match src {
+        DriverKind::MsSql => {}
+        DriverKind::Db2i | DriverKind::Db2 | DriverKind::Oracle => q.push_str(&format!(" FETCH FIRST {limit} ROWS ONLY")),
+        _ => q.push_str(&format!(" LIMIT {limit}")),
+    }
+    q
+}
+
+/// Como ler a origem na cópia.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadMode {
+    /// uma consulta só, continuada com `Session::fetch_more`
+    Cursor,
+    /// blocos `chave > última` (precisa de chave)
+    Keyset,
+    /// tudo de uma vez (sem chave e sem cursor possível)
+    All,
+}
+
+/// Escolhe a leitura: cursor do servidor quando existe; MySQL/SQLite só têm o
+/// paginador LIMIT/OFFSET (custo cresce a cada página), então com chave vão de
+/// keyset. Mesma sessão da origem e do destino: os INSERTs fecham o cursor do
+/// PG/Db2 (fica keyset, ou tudo de uma vez sem chave).
+pub fn read_mode(src: DriverKind, has_key: bool, same_session: bool) -> ReadMode {
+    let stateless = matches!(src, DriverKind::MySql | DriverKind::MariaDb | DriverKind::Sqlite);
+    match (has_key, stateless, same_session) {
+        (true, true, _) | (true, _, true) => ReadMode::Keyset,
+        (false, false, true) => ReadMode::All,
+        _ => ReadMode::Cursor,
+    }
+}
+
+/// Leitura da origem em blocos para a cópia (P4): sem LIMIT/OFFSET crescente.
+/// Cursor: uma consulta e `fetch_more` por bloco; se o driver não devolver cursor
+/// (ou ele se perder por outra operação na sessão) segue por keyset a partir da
+/// última chave lida; sem chave, relê tudo de uma vez só se nada foi entregue ainda.
+pub struct Reader {
+    src: DriverKind,
+    table: String,
+    /// colunas lidas: as da cópia e, no fim, as da chave que ficaram de fora
+    cols: Vec<String>,
+    filter: Option<String>,
+    order: Vec<String>,
+    key_idx: Vec<usize>,
+    key_numeric: Vec<bool>,
+    page: usize,
+    pub mode: ReadMode,
+    started: bool,
+    done: bool,
+    cursor: Option<u64>,
+    last_key: Option<Vec<String>>,
+    /// consultas executadas (execute), para os testes: cursor = 1
+    pub queries: u32,
+    /// blocos continuados com `fetch_more`
+    pub fetches: u32,
+}
+
+impl Reader {
+    /// `cols`: colunas da cópia na ordem do INSERT; `keys`: (nome, tipo) da chave.
+    /// O filtro é conferido aqui (B9).
+    pub fn new(src: DriverKind, table: &str, cols: &[String], filter: Option<&str>, keys: &[(String, String)], page: usize, mode: ReadMode) -> crate::Result<Self> {
+        let filter = check_filter(src, filter)?;
+        let mut cols = cols.to_vec();
+        let mut key_idx = Vec::new();
+        for (k, _) in keys {
+            let i = match cols.iter().position(|c| c == k) {
+                Some(i) => i,
+                None => {
+                    cols.push(k.clone());
+                    cols.len() - 1
+                }
+            };
+            key_idx.push(i);
+        }
+        let mode = if keys.is_empty() && mode == ReadMode::Keyset { ReadMode::Cursor } else { mode };
+        Ok(Reader {
+            src,
+            table: table.to_string(),
+            cols,
+            filter,
+            order: keys.iter().map(|(k, _)| k.clone()).collect(),
+            key_idx,
+            key_numeric: keys.iter().map(|(_, t)| classify_from(src, t).numeric()).collect(),
+            page: page.max(1),
+            mode,
+            started: false,
+            done: false,
+            cursor: None,
+            last_key: None,
+            queries: 0,
+            fetches: 0,
+        })
+    }
+
+    /// SQL da leitura de uma vez só (cursor / tudo).
+    pub fn select(&self) -> String {
+        select_sql(self.src, &self.table, &self.cols, self.filter.as_deref(), &self.order)
+    }
+
+    fn keyset(&self) -> String {
+        keyset_sql(self.src, &self.table, &self.cols, self.filter.as_deref(), &self.order, self.last_key.as_deref(), self.page as u64)
+    }
+
+    fn remember(&mut self, rows: &[Vec<Value>]) {
+        if self.key_idx.is_empty() {
+            return;
+        }
+        if let Some(r) = rows.last() {
+            self.last_key = Some(
+                self.key_idx
+                    .iter()
+                    .zip(&self.key_numeric)
+                    .map(|(&i, &num)| match &r[i] {
+                        // DECIMAL que chega como texto: sem aspas (Db2 for i não converte)
+                        Value::Text(s) if num && is_number(s) => s.trim().to_string(),
+                        v => edit::literal(self.src, v),
+                    })
+                    .collect(),
+            );
+        }
+    }
+
+    /// Próximo bloco (`None` = acabou). As linhas podem trazer colunas de chave
+    /// extras no fim: quem grava usa só as primeiras.
+    pub async fn next(&mut self, s: &mut dyn crate::driver::Session) -> crate::Result<Option<Vec<Vec<Value>>>> {
+        if self.done {
+            return Ok(None);
+        }
+        let rows = loop {
+            break match self.mode {
+                ReadMode::All => {
+                    self.done = true;
+                    self.queries += 1;
+                    s.execute(&self.select(), None).await?.rows
+                }
+                ReadMode::Keyset => {
+                    self.queries += 1;
+                    let r = s.execute(&self.keyset(), None).await?;
+                    if r.rows.len() < self.page {
+                        self.done = true;
+                    }
+                    r.rows
+                }
+                ReadMode::Cursor => {
+                    let r = if !self.started {
+                        self.started = true;
+                        self.queries += 1;
+                        let r = s.execute(&self.select(), Some(self.page)).await?;
+                        if r.has_more && r.cursor.is_none() && self.key_idx.is_empty() {
+                            // o driver não continua esta consulta e não há chave: tudo de uma vez
+                            // (nada foi entregue ainda)
+                            self.queries += 1;
+                            self.done = true;
+                            let all = s.execute(&self.select(), None).await?.rows;
+                            self.remember(&all);
+                            return Ok(Some(all));
+                        }
+                        Some(r)
+                    } else if let Some(c) = self.cursor.take() {
+                        self.fetches += 1;
+                        s.fetch_more(c, self.page).await?
+                    } else {
+                        None
+                    };
+                    match r {
+                        Some(r) => {
+                            self.cursor = r.cursor;
+                            if !r.has_more {
+                                self.done = true;
+                            } else if r.cursor.is_none() {
+                                // sem cursor para continuar: próximo bloco por keyset
+                                self.mode = ReadMode::Keyset;
+                            }
+                            r.rows
+                        }
+                        // cursor perdido (outra operação na sessão da origem)
+                        None if !self.key_idx.is_empty() => {
+                            self.mode = ReadMode::Keyset;
+                            continue;
+                        }
+                        None => {
+                            return Err(crate::Error::Database(
+                                "a leitura da origem foi interrompida por outra operação na conexão e a tabela não tem chave para continuar; copie de novo".into(),
+                            ));
+                        }
+                    }
+                }
+            };
+        };
+        self.remember(&rows);
+        if rows.is_empty() && self.done {
+            return Ok(None);
+        }
+        Ok(Some(rows))
+    }
+
+    /// Fecha o cursor que ficou aberto (cópia cancelada ou com erro).
+    pub async fn close(&mut self, s: &mut dyn crate::driver::Session) {
+        if let Some(c) = self.cursor.take() {
+            s.close_cursor(c).await.ok();
+        }
+        self.done = true;
+    }
+
+    /// Ainda tem cursor aberto na sessão da origem.
+    pub fn has_cursor(&self) -> bool {
+        self.cursor.is_some()
+    }
+}
+
 /// INSERTs com várias linhas cada: no máximo `max_rows` linhas e ~`max_bytes` por instrução.
 pub fn insert_batches(dst: DriverKind, table: &str, cols: &[String], cats: &[Cat], rows: &[Vec<Value>], max_rows: usize, max_bytes: usize) -> crate::Result<Vec<String>> {
     let head = format!("INSERT INTO {table} ({}) VALUES ", cols.join(", "));
@@ -613,6 +880,185 @@ mod tests {
         );
         assert_eq!(page_sql(DriverKind::Postgres, "t", &["id".into()], None, &[], 0, 50), "SELECT \"id\" FROM t");
         assert!(page_sql(DriverKind::Sqlite, "t", &["id".into()], None, &["id".into()], 0, 5).ends_with("LIMIT 5 OFFSET 0"));
+    }
+
+    #[test]
+    fn filter_must_be_one_fragment() {
+        // B9: `1=1; drop table` não pode virar outra instrução (COUNT, cópia, arquivo)
+        for d in [DriverKind::Postgres, DriverKind::MySql, DriverKind::Sqlite, DriverKind::MsSql, DriverKind::Db2i] {
+            assert!(check_filter(d, Some("1=1; drop table e2e_gui.pedido")).is_err(), "{d:?}");
+            assert!(check_filter(d, Some("a = 'x")).is_err(), "{d:?}");
+            assert_eq!(check_filter(d, Some("  nome like 'a;%' ")).unwrap().as_deref(), Some("nome like 'a;%'"));
+            assert_eq!(check_filter(d, Some("  ")).unwrap(), None);
+            assert_eq!(check_filter(d, None).unwrap(), None);
+            assert!(Reader::new(d, "t", &["id".into()], Some("1=1; delete from t"), &[], 10, ReadMode::Cursor).is_err());
+        }
+    }
+
+    #[test]
+    fn keyset_by_dialect() {
+        let c = vec!["id".to_string(), "nome".to_string()];
+        let k = vec!["id".to_string()];
+        assert_eq!(keyset_sql(DriverKind::Postgres, "t", &c, None, &k, None, 10), "SELECT \"id\", \"nome\" FROM t ORDER BY \"id\" LIMIT 10");
+        assert_eq!(
+            keyset_sql(DriverKind::Postgres, "t", &c, Some("a = 1 or b = 2"), &k, Some(&["5".into()]), 10),
+            "SELECT \"id\", \"nome\" FROM t WHERE (a = 1 or b = 2) AND \"id\" > 5 ORDER BY \"id\" LIMIT 10"
+        );
+        let k2 = vec!["a".to_string(), "b".to_string()];
+        assert_eq!(
+            keyset_sql(DriverKind::MsSql, "t", &k2, None, &k2, Some(&["1".into(), "'x'".into()]), 7),
+            r#"SELECT TOP (7) "a", "b" FROM t WHERE ("a" > 1 OR "a" = 1 AND "b" > 'x') ORDER BY "a", "b""#
+        );
+        assert!(keyset_sql(DriverKind::Db2i, "L.T", &k, None, &k, None, 3).ends_with(" FETCH FIRST 3 ROWS ONLY"));
+        assert_eq!(select_sql(DriverKind::MySql, "t", &k, Some("x > 1"), &k), "SELECT `id` FROM t WHERE x > 1 ORDER BY `id`");
+        assert_eq!(read_mode(DriverKind::Postgres, true, false), ReadMode::Cursor);
+        assert_eq!(read_mode(DriverKind::MsSql, false, false), ReadMode::Cursor);
+        assert_eq!(read_mode(DriverKind::MySql, true, false), ReadMode::Keyset);
+        assert_eq!(read_mode(DriverKind::Sqlite, false, false), ReadMode::Cursor);
+        assert_eq!(read_mode(DriverKind::Postgres, true, true), ReadMode::Keyset);
+        assert_eq!(read_mode(DriverKind::Postgres, false, true), ReadMode::All);
+    }
+
+    // --- origem de mentira: ids 0..n, cursor opcional ---
+    use crate::entity::Entity;
+    use crate::model::{DbObject, ObjectPath, QueryResult};
+
+    struct Src {
+        n: i64,
+        cursors: bool,
+        /// fetch_more devolve None a partir deste bloco (cursor perdido)
+        lose_at: Option<u32>,
+        pos: i64,
+        fetched: u32,
+        log: Vec<String>,
+    }
+
+    impl Src {
+        fn res(&self, from: i64, to: i64, more: bool, cursor: Option<u64>) -> QueryResult {
+            QueryResult {
+                rows: (from..to).map(|i| vec![Value::Int(i)]).collect(),
+                has_more: more,
+                cursor,
+                ..Default::default()
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::driver::Session for Src {
+        async fn server_version(&mut self) -> crate::Result<String> {
+            Ok("src".into())
+        }
+        fn cancel_handle(&self) -> Option<std::sync::Arc<dyn crate::driver::CancelHandle>> {
+            None
+        }
+        async fn execute(&mut self, sql: &str, f: Option<usize>) -> crate::Result<QueryResult> {
+            self.log.push(sql.to_string());
+            // keyset: "id" > k ... LIMIT m
+            let after = sql.split("\"id\" > ").nth(1).and_then(|r| r.split(' ').next()).and_then(|x| x.parse::<i64>().ok());
+            let lim = sql.split(" LIMIT ").nth(1).and_then(|x| x.parse::<i64>().ok());
+            let from = after.map_or(0, |a| a + 1);
+            let to = match (lim, f) {
+                (Some(l), _) => (from + l).min(self.n),
+                (None, Some(f)) => (from + f as i64).min(self.n),
+                (None, None) => self.n,
+            };
+            let more = to < self.n && f.is_some() && lim.is_none();
+            self.pos = to;
+            Ok(self.res(from, to, more, (more && self.cursors).then_some(1)))
+        }
+        async fn fetch_more(&mut self, c: u64, n: usize) -> crate::Result<Option<QueryResult>> {
+            self.fetched += 1;
+            if c != 1 || self.lose_at.is_some_and(|l| self.fetched >= l) {
+                return Ok(None);
+            }
+            let (from, to) = (self.pos, (self.pos + n as i64).min(self.n));
+            self.pos = to;
+            let more = to < self.n;
+            Ok(Some(self.res(from, to, more, more.then_some(1))))
+        }
+        async fn children(&mut self, _p: &ObjectPath) -> crate::Result<Vec<DbObject>> {
+            Ok(vec![])
+        }
+        async fn ddl(&mut self, _p: &ObjectPath) -> crate::Result<String> {
+            Ok(String::new())
+        }
+        async fn entity(&mut self, _p: &ObjectPath) -> crate::Result<Entity> {
+            Err(crate::Error::Database("x".into()))
+        }
+        async fn close(&mut self) -> crate::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn block_on<F: std::future::Future>(f: F) -> F::Output {
+        let mut f = std::pin::pin!(f);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        loop {
+            if let std::task::Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+                return v;
+            }
+        }
+    }
+
+    fn read_all(s: &mut Src, keys: &[(String, String)], mode: ReadMode) -> (Vec<i64>, Reader) {
+        let mut r = Reader::new(DriverKind::Postgres, "t", &["id".into()], None, keys, 10, mode).unwrap();
+        let mut ids = Vec::new();
+        block_on(async {
+            while let Some(rows) = r.next(s).await.unwrap() {
+                ids.extend(rows.iter().map(|r| match r[0] {
+                    Value::Int(i) => i,
+                    _ => -1,
+                }));
+            }
+        });
+        (ids, r)
+    }
+
+    #[test]
+    fn reader_uses_one_query_and_cursor() {
+        // P4: uma consulta só, o resto por fetch_more
+        let key = vec![("id".to_string(), "integer".to_string())];
+        let mut s = Src { n: 95, cursors: true, lose_at: None, pos: 0, fetched: 0, log: vec![] };
+        let (ids, r) = read_all(&mut s, &key, ReadMode::Cursor);
+        assert_eq!(ids, (0..95).collect::<Vec<_>>());
+        assert_eq!((r.queries, r.fetches), (1, 9));
+        assert!(!s.log[0].contains("LIMIT") && !s.log[0].contains("OFFSET"), "{:?}", s.log);
+        // cursor perdido no meio: segue por keyset da última chave, sem repetir nem pular
+        let mut s = Src { n: 95, cursors: true, lose_at: Some(3), pos: 0, fetched: 0, log: vec![] };
+        let (ids, r) = read_all(&mut s, &key, ReadMode::Cursor);
+        assert_eq!(ids, (0..95).collect::<Vec<_>>());
+        assert_eq!(r.mode, ReadMode::Keyset);
+        assert!(s.log.iter().any(|q| q.contains("\"id\" > 29")), "{:?}", s.log);
+        assert!(s.log.iter().all(|q| !q.contains("OFFSET")));
+        // driver sem cursor e com chave: keyset desde o 2º bloco
+        let mut s = Src { n: 25, cursors: false, lose_at: None, pos: 0, fetched: 0, log: vec![] };
+        let (ids, _) = read_all(&mut s, &key, ReadMode::Cursor);
+        assert_eq!(ids, (0..25).collect::<Vec<_>>());
+        // sem cursor e sem chave: relê tudo de uma vez antes de entregar qualquer linha
+        let mut s = Src { n: 25, cursors: false, lose_at: None, pos: 0, fetched: 0, log: vec![] };
+        let (ids, r) = read_all(&mut s, &[], ReadMode::Cursor);
+        assert_eq!(ids, (0..25).collect::<Vec<_>>());
+        assert_eq!(r.queries, 2);
+        // sem chave e cursor perdido: erro (não dá para continuar sem repetir/pular)
+        let mut s = Src { n: 95, cursors: true, lose_at: Some(2), pos: 0, fetched: 0, log: vec![] };
+        let mut r = Reader::new(DriverKind::Postgres, "t", &["id".into()], None, &[], 10, ReadMode::Cursor).unwrap();
+        let e = block_on(async {
+            loop {
+                match r.next(&mut s).await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => break None,
+                    Err(e) => break Some(e),
+                }
+            }
+        });
+        assert!(e.is_some_and(|e| e.to_string().contains("interrompida")));
+        // keyset puro (MySQL/SQLite): limite constante, nunca OFFSET
+        let mut s = Src { n: 30, cursors: false, lose_at: None, pos: 0, fetched: 0, log: vec![] };
+        let (ids, r) = read_all(&mut s, &key, ReadMode::Keyset);
+        assert_eq!(ids, (0..30).collect::<Vec<_>>());
+        assert_eq!(r.queries, 4);
+        assert!(s.log.iter().all(|q| q.ends_with("LIMIT 10")), "{:?}", s.log);
     }
 
     #[test]

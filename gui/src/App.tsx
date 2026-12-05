@@ -171,11 +171,23 @@ export default function App() {
     inform(`${t.connectFailed}: ${name}\n\n${target}${detail ? `\n${detail}` : ""}`);
   };
 
+  // tentativa de conexão em andamento por conexão: Cancelar no diálogo de senha avança o
+  // número e o resultado da tentativa antiga é ignorado (se ela conectar, desconecta)
+  const connGen = useRef(new Map<string, number>());
+  const cancelConnect = (id: string) => {
+    connGen.current.set(id, (connGen.current.get(id) ?? 0) + 1);
+    setConnecting((s) => { const n = new Set(s); n.delete(id); return n; });
+    setStatus("");
+  };
   const doConnect = async (c: ConnectionConfig, password?: string, remember?: boolean, ssh?: { password?: string; trust?: string }) => {
+    const gen = (connGen.current.get(c.id) ?? 0) + 1;
+    connGen.current.set(c.id, gen);
+    const stale = () => connGen.current.get(c.id) !== gen;
     setConnecting((s) => new Set(s).add(c.id));
     setStatus(`${t.connecting} ${c.name}...`);
     try {
       const r = await api.connect(c.id, password, remember, ssh?.password, ssh?.trust);
+      if (stale()) { api.disconnect(c.id).catch(() => {}); return; }
       setAskingSsh(null);
       setConnected((m) => new Map(m).set(c.id, r.version));
       setAsking(null);
@@ -184,6 +196,7 @@ export default function App() {
       setTabs((ts) => ts.map((x) => (x.connId ? x : { ...x, connId: c.id })));
       if (remember) reload();
     } catch (e) {
+      if (stale()) return;
       const msg = String(e);
       // túnel SSH: servidor novo, senha SSH, erro com a senha digitada
       if (isHostKey(msg)) {
@@ -206,7 +219,7 @@ export default function App() {
       else if (isAuthError(msg)) { setStatus(""); setAsking({ conn: c, error: msg }); }
       else { setStatus(msg); inform(`${t.connectFailed}: ${c.name}\n\n${msg}`); }
     } finally {
-      setConnecting((s) => { const n = new Set(s); n.delete(c.id); return n; });
+      if (!stale()) setConnecting((s) => { const n = new Set(s); n.delete(c.id); return n; });
     }
   };
 
@@ -250,8 +263,34 @@ export default function App() {
     return () => window.removeEventListener("rustql:connect", h);
   });
 
+  // transação aberta pelo usuário: pergunta Commit / Rollback / Cancelar. `false` = não seguir
+  const [txAsk, setTxAsk] = useState<{ name: string; resolve(v: "commit" | "rollback" | null): void } | null>(null);
+  const settleTx = async (connId: string): Promise<boolean> => {
+    let open: boolean | null = null;
+    try { open = await api.txPending(connId); } catch { return true; }
+    if (!open) return true;
+    const name = conns.find((x) => x.id === connId)?.name ?? "";
+    const choice = await new Promise<"commit" | "rollback" | null>((resolve) => setTxAsk({ name, resolve }));
+    setTxAsk(null);
+    if (!choice) return false;
+    try { await api.txFinish(connId, choice === "commit"); return true; } catch (e) { fail(e); return false; }
+  };
+
+  // Ctrl+A fora de campo de texto (e não tratado pelo grid/editor) não seleciona a tela inteira
+  useEffect(() => {
+    const k = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || !(e.ctrlKey || e.metaKey) || e.altKey || e.key.toLowerCase() !== "a") return;
+      const el = e.target as HTMLElement | null;
+      if (el && (el.isContentEditable || el.closest("input, textarea, [contenteditable]"))) return;
+      e.preventDefault();
+    };
+    window.addEventListener("keydown", k);
+    return () => window.removeEventListener("keydown", k);
+  }, []);
+
   const toggleConnect = async (c: ConnectionConfig) => {
     if (!connected.has(c.id)) return doConnect(c);
+    if (!(await settleTx(c.id))) return;
     try {
       await api.disconnect(c.id);
       setConnected((m) => { const n = new Map(m); n.delete(c.id); return n; });
@@ -412,7 +451,19 @@ export default function App() {
   }, [tabs, active, alive, connected]);
   // abas fechadas (mais recente primeiro) para reabrir
   const [closed, setClosed] = useState<ScriptTab[]>([]);
-  const closeTab = (id: number) => {
+  /** fecha várias abas; a conexão que fica sem nenhuma aba e tem transação aberta pergunta antes */
+  const closeTabs = async (ids: number[]): Promise<boolean> => {
+    const gone = new Set(ids);
+    const conIds = [...new Set(tabs.filter((x) => gone.has(x.id) && x.connId).map((x) => x.connId!))];
+    for (const cid of conIds) {
+      if (!connected.has(cid) || tabs.some((x) => !gone.has(x.id) && x.connId === cid)) continue;
+      if (!(await settleTx(cid))) return false;
+    }
+    ids.forEach(dropTab);
+    return true;
+  };
+  const closeTab = (id: number) => { void closeTabs([id]); };
+  const dropTab = (id: number) => {
     dropEditorState(id);
     setTabs((ts) => {
       const gone = ts.find((x) => x.id === id);
@@ -528,7 +579,8 @@ export default function App() {
   const stripItems = tabs.map((x) => {
     const o = tabObj(x);
     const c = conns.find((k) => k.id === x.connId);
-    return { id: x.id, label: o?.schema ? `${o.schema}.${x.title}` : x.title, hint: [c?.name, x.data?.where ? `WHERE ${x.data.where}` : ""].filter(Boolean).join("\n") || undefined, dirty: isDirty(x) };
+    const title = x.entity ? x.title.replace(ENTITY_IC, "") : x.title;
+    return { id: x.id, label: o?.schema ? `${o.schema}.${title}` : title, hint: [c?.name, x.data?.where ? `WHERE ${x.data.where}` : ""].filter(Boolean).join("\n") || undefined, dirty: isDirty(x) };
   });
   const [tabMenu, setTabMenu] = useState<{ x: number; y: number; id: number } | null>(null);
   const tabMenuItems = (id: number): MenuEntry[] => {
@@ -551,9 +603,9 @@ export default function App() {
       o && { label: t.trMenu, icon: "\uf019", onClick: () => window.dispatchEvent(new CustomEvent("rustql:export", { detail: { connId: o.c.id, path: o.path } })) },
       "sep",
       { label: t.tabClose, icon: "\uf00d", onClick: () => closeTab(id) },
-      others.length > 0 && { label: t.tabCloseOthers, onClick: () => { others.forEach((k) => closeTab(k.id)); setActive(id); } },
-      left.length > 0 && { label: t.tabCloseLeft, icon: "\uf100", onClick: () => { left.forEach((k) => closeTab(k.id)); if (left.some((k) => k.id === active)) setActive(id); } },
-      right.length > 0 && { label: t.tabCloseRight, icon: "\uf101", onClick: () => { right.forEach((k) => closeTab(k.id)); if (right.some((k) => k.id === active)) setActive(id); } },
+      others.length > 0 && { label: t.tabCloseOthers, onClick: () => void closeTabs(others.map((k) => k.id)).then((ok) => ok && setActive(id)) },
+      left.length > 0 && { label: t.tabCloseLeft, icon: "\uf100", onClick: () => void closeTabs(left.map((k) => k.id)).then((ok) => ok && left.some((k) => k.id === active) && setActive(id)) },
+      right.length > 0 && { label: t.tabCloseRight, icon: "\uf101", onClick: () => void closeTabs(right.map((k) => k.id)).then((ok) => ok && right.some((k) => k.id === active) && setActive(id)) },
     ];
   };
 
@@ -611,7 +663,9 @@ export default function App() {
                   const on = (alive.includes(x.id) || x.id === active) && !!x.connId && connected.has(x.connId);
                   return <span className={"tab-dot" + (on ? " on" : "")} title={on ? t.tabLoaded : t.tabNotLoaded} />;
                 })()}
-                {(() => { const o = tabObj(x); return o?.schema ? <span className="tab-schema">{o.schema}.</span> : null; })()}{x.title}
+                {/* editor de entidade: o ícone vem antes do schema (não entre schema e nome) */}
+                {x.entity && <span className="tab-ic">{ENTITY_IC.trim()}</span>}
+                {(() => { const o = tabObj(x); return o?.schema ? <span className="tab-schema">{o.schema}.</span> : null; })()}{x.entity ? x.title.replace(ENTITY_IC, "") : x.title}
               </span>
               {isDirty(x) && <span className="tab-dirty" title={t.tabUnsaved}>*</span>}
               <button className="icon" onClick={(e) => { e.stopPropagation(); closeTab(x.id); }}>{"\uf00d"}</button>
@@ -719,15 +773,47 @@ export default function App() {
         onClose={() => setPicker(false)} onError={fail} />}
       {quick && <QuickOpen connectedCount={connected.size} conns={conns} onOpen={openHit} onClose={() => setQuick(false)} />}
       <ConfirmHost />
+      {txAsk && <TxAskDialog name={txAsk.name} onDone={txAsk.resolve} />}
       {asking && (
         <PasswordPrompt
           conn={asking.conn}
           error={asking.error}
           busy={connecting.has(asking.conn.id)}
-          onClose={() => setAsking(null)}
+          onClose={() => { if (connecting.has(asking.conn.id)) cancelConnect(asking.conn.id); setAsking(null); }}
           onSubmit={(pw, remember) => doConnect(asking.conn, pw, remember)}
         />
       )}
+    </div>
+  );
+}
+
+/** prefixo do título das abas do editor de entidade */
+const ENTITY_IC = "\uf0ce ";
+
+/** Transação aberta ao fechar a última aba da conexão ou desconectar: Commit / Rollback / Cancelar.
+ *  Enter = Commit, Esc = Cancelar (captura: vale com o foco em qualquer lugar). */
+function TxAskDialog({ name, onDone }: { name: string; onDone(v: "commit" | "rollback" | null): void }) {
+  useEffect(() => {
+    const k = (e: KeyboardEvent) => {
+      if (e.key !== "Enter" && e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation();
+      onDone(e.key === "Enter" ? "commit" : null);
+    };
+    window.addEventListener("keydown", k, true);
+    return () => window.removeEventListener("keydown", k, true);
+  }, [onDone]);
+  return (
+    <div className="overlay" onMouseDown={() => onDone(null)}>
+      <div className="dialog narrow" onMouseDown={(e) => e.stopPropagation()}>
+        <h3 className="alert-title">{"\uf071"} {t.txOpenTitle}</h3>
+        <p className="confirm-text">{t.txOpenMsg.replace("{0}", name)}</p>
+        <div className="buttons">
+          <button onClick={() => onDone(null)}>{t.cancel} <span className="key-hint">(Esc)</span></button>
+          <button className="danger" onClick={() => onDone("rollback")}>{t.txRollback}</button>
+          <button className="primary" autoFocus onClick={() => onDone("commit")}>{t.txCommit} <span className="key-hint">(Enter)</span></button>
+        </div>
+      </div>
     </div>
   );
 }

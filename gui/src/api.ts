@@ -94,10 +94,16 @@ export const api = {
   /** próximas `n` linhas do cursor; null = cursor fechado (refazer a consulta com limite maior) */
   fetchMore: (id: string, cursor: number, n: number) => invoke<QueryResult | null>("fetch_more", { id, cursor, n }),
   cancel: (id: string) => invoke<void>("cancel", { id }),
+  /** transação aberta pelo usuário? `null`: não dá para saber (ocupada, driver sem suporte) */
+  txPending: (id: string) => invoke<boolean | null>("tx_pending", { id }),
+  /** COMMIT (`commit`) ou ROLLBACK da transação aberta pelo usuário */
+  txFinish: (id: string, commit: boolean) => invoke<void>("tx_finish", { id, commit }),
   /** `driver`: regras do dialeto (GO, DELIMITER, `\` só no MySQL, [ ] do SQL Server) */
   splitSql: (script: string, driver?: DriverKind | null) => invoke<Statement[]>("split_sql", { script, driver: driver ?? null }),
   /** só leitura no dialeto (mesma regra do perfil bloqueado no backend) */
   sqlReadOnly: (sqls: string[], driver?: DriverKind | null) => invoke<boolean>("sql_read_only", { sqls, driver: driver ?? null }),
+  /** `${var}` e `:param` de todas as instruções numa chamada só: [variáveis, parâmetros] */
+  sqlPlaceholders: (sqls: string[]) => invoke<[string[], string[]]>("sql_placeholders", { sqls }),
   statementAt: (script: string, offset: number, driver?: DriverKind | null) =>
     invoke<Statement | null>("statement_at", { script, offset, driver: driver ?? null }),
 };
@@ -127,6 +133,11 @@ export function qualifiedName(driver: DriverKind, path: string[], props: Record<
   const q = (s: string) =>
     mysqlLike ? "`" + s.replace(/`/g, "``") + "`"
     : /^[a-z_][a-z0-9_]*$/.test(s) ? s : '"' + s.replace(/"/g, '""') + '"';
+  // SQL Server, outro banco do servidor: [banco, schema, pasta, objeto]
+  if (driver === "mssql" && path.length >= 4) {
+    const b = (s: string) => "[" + s.replace(/]/g, "]]") + "]";
+    return `${b(path[0])}.${b(path[1])}.${b(path[3])}`;
+  }
   // [schema, pasta, objeto] ou, no SQLite, [pasta, objeto]
   return path.length >= 3 ? `${q(path[0])}.${q(path[2])}` : q(path[path.length - 1]);
 }

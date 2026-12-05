@@ -6,6 +6,7 @@ import { t } from "../i18n";
 import { settings } from "../settings";
 import ResultGrid from "./ResultGrid";
 import { colIdent } from "../grid/sqlfilter";
+import { entityApi } from "../entity/api";
 import type { SortDir } from "../grid/view";
 import Spinner from "./Spinner";
 import { RunOverlay } from "./RunIndicator";
@@ -27,6 +28,10 @@ interface Props {
   onFilter(where: string, orderBy: string): void;
   onOpenScript(title: string, text: string): void;
 }
+
+/** nome de coluna dentro de um ORDER BY (sem aspas, sem diferenciar maiúsculas) */
+const mentions = (ob: string, col: string) =>
+  ` ${ob.replace(/[`"[\]]/g, " ").toLowerCase()} `.split(/[^\w$#@]+/).includes(col.toLowerCase());
 
 const clean = (s: string) => s.trim().replace(/;+\s*$/, "").replace(/^where\s+/i, "").replace(/^order\s+by\s+/i, "");
 
@@ -56,10 +61,32 @@ export default function DataTab({ conn, path, isConnected, where, orderBy, onFil
   const [cols, setCols] = useState<FieldCol[]>([]);
   useEffect(() => { if (r?.columns.length) setCols(r.columns.map((c) => ({ name: c.name, type_name: c.type_name }))); }, [r]);
 
-  const build = (wh: string, ob: string) => {
+  // chave primária: sem ORDER BY a aba ordena por ela (o PG devolve a linha editada no fim),
+  // e no MySQL/SQLite ela desempata o ORDER BY (páginas com LIMIT/OFFSET não repetem/pulam linhas)
+  const pkRef = useRef<{ key: string; p: Promise<string[]> } | null>(null);
+  const pkCols = () => {
+    const key = `${conn.id}\u0000${path.join("\u0000")}`;
+    if (pkRef.current?.key !== key) {
+      const p = entityApi.get(conn.id, path)
+        .then((e) => (e.kind === "table" ? e.columns.filter((c) => c.pk).map((c) => c.name) : []))
+        .catch(() => { if (pkRef.current?.p === p) pkRef.current = null; return [] as string[]; });
+      pkRef.current = { key, p };
+    }
+    return pkRef.current.p;
+  };
+  const pkKnown = useRef<string[]>([]);
+
+  const build = (wh: string, ob: string, pk: string[] = pkKnown.current) => {
     let q = `SELECT * FROM ${name}`;
     if (clean(wh)) q += ` WHERE ${clean(wh)}`;
-    if (clean(ob)) q += ` ORDER BY ${clean(ob)}`;
+    const ord = clean(ob);
+    const keys = pk.map((c) => colIdent(conn.driver, c));
+    const stateless = conn.driver === "mysql" || conn.driver === "mariadb" || conn.driver === "sqlite";
+    if (!ord) { if (keys.length) q += ` ORDER BY ${keys.join(", ")}`; }
+    else {
+      const extra = stateless ? keys.filter((_, i) => !mentions(ord, pk[i])) : [];
+      q += ` ORDER BY ${[ord, ...extra].join(", ")}`;
+    }
     return q;
   };
 
@@ -68,11 +95,12 @@ export default function DataTab({ conn, path, isConnected, where, orderBy, onFil
     setClosed(false);
     // WHERE / ORDER BY são um pedaço da consulta: `;` fora de string seria outra instrução
     if (!isSingleFragment(wh, conn.driver) || !isSingleFragment(ob, conn.driver)) { setErr(t.dfOneStmt); return; }
-    const q = build(wh, ob);
     setBusy(true);
     setErr(null);
     fetchRef.current = fetch;
     try {
+      pkKnown.current = await pkCols();
+      const q = build(wh, ob);
       const res = await api.execute(conn.id, q, fetch, [wh, ob]);
       setR(res);
       setSql(q);

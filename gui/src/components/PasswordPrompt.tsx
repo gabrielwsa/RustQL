@@ -6,7 +6,7 @@ import { t } from "../i18n";
 interface Props {
   conn: ConnectionConfig;
   error: string | null;
-  /** conexão em andamento: trava o formulário e mostra o progresso */
+  /** conexão em andamento: trava o formulário e mostra o progresso (Cancelar continua ativo) */
   busy: boolean;
   onSubmit(password: string, remember: boolean): void;
   onClose(): void;
@@ -23,7 +23,8 @@ export default function PasswordPrompt({ conn, error, busy, onSubmit, onClose }:
         {error && !busy && <div className="msg err">{error}</div>}
         <div className="buttons">
           {busy && <span className="connecting grow"><Spinner size={12} /> {t.connectingShort}</span>}
-          <button type="button" disabled={busy} onClick={onClose}>{t.cancel}</button>
+          {/* conectando: Cancelar abandona a tentativa (o resultado dela é ignorado) */}
+          <button type="button" onClick={onClose}>{t.cancel}</button>
           <button type="submit" className="primary" disabled={busy}>{t.connect}</button>
         </div>
       </form>

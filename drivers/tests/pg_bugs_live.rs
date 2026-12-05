@@ -67,7 +67,8 @@ async fn pg_arrays_quoted_and_multidim() {
     let Some(mut s) = open().await else { return };
     let r = s.execute(r#"select '{"com,virgula","x\"y",NULL,"NULL",""," a"}'::text[]"#, None).await.unwrap();
     assert_eq!(r.rows[0][0], Value::Text(r#"{"com,virgula","x\"y",NULL,"NULL",""," a"}"#.into()));
-    assert_eq!(r.columns[0].type_name, "_text");
+    // B4: nome como se escreve, não o interno `_text`
+    assert_eq!(r.columns[0].type_name, "text[]");
     let r = s.execute("select array[[1,2],[3,4]]::int[]", None).await.unwrap();
     assert_eq!(r.rows[0][0], Value::Text("{{1,2},{3,4}}".into()));
     same_as_server(&mut s, &[

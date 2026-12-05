@@ -39,6 +39,13 @@ pub fn base64(data: &[u8]) -> String {
     out
 }
 
+/// Tamanho de página efetivo: pedir 0 linhas vale 1. Página vazia com cursor faria a
+/// tela pedir a próxima sem sair do lugar (laço); igual em todos os drivers.
+#[allow(dead_code)] // nem todo driver está em toda build
+pub fn page_size(n: usize) -> usize {
+    n.max(1)
+}
+
 /// Quantas linhas buscar: uma a mais que o limite, para saber se há mais.
 pub fn wants_more(len: usize, fetch: Option<usize>) -> bool {
     fetch.is_some_and(|f| len > f)

@@ -99,6 +99,9 @@ struct Scan {
     kinds: Vec<u8>,
     /// trechos crus entre separadores (`;`, delimitador próprio, linhas GO/DELIMITER)
     segs: Vec<(usize, usize)>,
+    /// paralelo a `segs`: 0 = termina em `;`/delimitador; n >= 1 = fecha um lote
+    /// (linha GO/DELIMITER ou fim do texto) que roda n vezes (`GO n` do SQL Server)
+    reps: Vec<u32>,
     /// separadores encontrados, incluindo linhas GO/DELIMITER
     seps: usize,
     /// `;` no código em qualquer profundidade (também dentro de BEGIN...END)
@@ -117,7 +120,12 @@ fn scan(script: &str, d: Dialect) -> Scan {
     let n = b.len();
     let mut k = vec![CODE; n];
     let mut segs = Vec::new();
+    let mut reps = Vec::new();
     let (mut seg, mut seps, mut semis, mut unterminated) = (0, 0, 0, false);
+    // a instrução atual já tem código (o cliente mysql só aceita DELIMITER com o buffer vazio)
+    let mut stmt_code = false;
+    // último byte de código que não é espaço (`w` = palavra, `'` = string)
+    let mut prev_code = b';';
     // DELIMITER próprio (MySQL); None = `;`
     let mut delim: Option<Vec<u8>> = None;
     let mut depth = 0u32;
@@ -130,14 +138,15 @@ fn scan(script: &str, d: Dialect) -> Scan {
     while i < n {
         let start = i;
         if (i == 0 || b[i - 1] == b'\n') && !exec
-            && let Some((eol, dir)) = directive(script, i, d) {
+            && let Some((eol, dir, times)) = directive(script, i, d, !stmt_code) {
                 segs.push((seg, i));
+                reps.push(times);
                 seps += 1;
                 k[i..eol].fill(COMMENT);
                 if let Some(x) = dir {
                     delim = if x == b";" { None } else { Some(x) };
                 }
-                (seg, i, depth, words, skip_word) = (eol, eol, 0, 0, false);
+                (seg, i, depth, words, skip_word, stmt_code, prev_code) = (eol, eol, 0, 0, false, false, b';');
                 continue;
             }
         let c = b[i];
@@ -147,16 +156,18 @@ fn scan(script: &str, d: Dialect) -> Scan {
         if let Some(dl) = &delim {
             if b[i..].starts_with(dl) {
                 segs.push((seg, i));
+                reps.push(0);
                 seps += 1;
                 i += dl.len();
-                (seg, words) = (i, 0);
+                (seg, words, stmt_code, prev_code) = (i, 0, false, b';');
                 continue;
             }
         } else if c == b';' && depth == 0 {
             segs.push((seg, i));
+            reps.push(0);
             seps += 1;
             i += 1;
-            (seg, words, skip_word) = (i, 0, false);
+            (seg, words, skip_word, stmt_code, prev_code) = (i, 0, false, false, b';');
             continue;
         }
         let next = b.get(i + 1).copied();
@@ -211,6 +222,9 @@ fn scan(script: &str, d: Dialect) -> Scan {
         };
         if let Some((e, kind, ok)) = skipped {
             unterminated |= !ok;
+            if kind == QUOTED {
+                (stmt_code, prev_code) = (true, b'\'');
+            }
             k[i..e].fill(kind);
             i = e;
         } else if is_word_byte(c) {
@@ -224,9 +238,10 @@ fn scan(script: &str, d: Dialect) -> Scan {
                 if skip_word {
                     skip_word = false;
                 } else if !after_dot {
-                    if w.eq_ignore_ascii_case("begin") {
+                    // `(begin int, ...)`, `a, begin`: nome de coluna
+                    if w.eq_ignore_ascii_case("begin") && !matches!(prev_code, b'(' | b',') {
                         let (n1, n2) = next_words(b, j, d);
-                        if begin_opens(&n1, &n2, words == 0, d) {
+                        if begin_opens(&n1, &n2, words == 0, depth > 0, d) {
                             depth += 1;
                         }
                     } else if depth > 0 && w.eq_ignore_ascii_case("case") {
@@ -243,8 +258,12 @@ fn scan(script: &str, d: Dialect) -> Scan {
                 }
             }
             words += 1;
+            (stmt_code, prev_code) = (true, b'w');
             i = j;
         } else {
+            if !c.is_ascii_whitespace() {
+                (stmt_code, prev_code) = (true, c);
+            }
             i += 1;
         }
         if depth > 0 || delim.is_some() {
@@ -252,39 +271,67 @@ fn scan(script: &str, d: Dialect) -> Scan {
         }
     }
     segs.push((seg, n));
-    Scan { kinds: k, segs, seps, semis, unterminated: unterminated || exec }
+    reps.push(1);
+    Scan { kinds: k, segs, reps, seps, semis, unterminated: unterminated || exec }
 }
 
 /// Linha `GO [n]` (SQL Server) ou `DELIMITER x` (MySQL) começando em `i`:
-/// (fim da linha sem o `\n`, novo delimitador).
-fn directive(script: &str, i: usize, d: Dialect) -> Option<(usize, Option<Vec<u8>>)> {
+/// (fim da linha sem o `\n`, novo delimitador, vezes que o lote roda).
+/// `empty`: a instrução atual ainda não tem código (o cliente mysql só aceita
+/// DELIMITER assim; fora disso é, por exemplo, uma coluna chamada `delimiter`).
+fn directive(script: &str, i: usize, d: Dialect, empty: bool) -> Option<(usize, Option<Vec<u8>>, u32)> {
     if !matches!(d.f, Fam::MsSql | Fam::MySql) {
         return None;
     }
     let eol = script[i..].find('\n').map_or(script.len(), |p| i + p);
     let line = script[i..eol].trim();
     if d.f == Fam::MsSql {
-        // GO não vai ao servidor; a contagem (`GO 5`) é ignorada: roda uma vez
-        let code = line.split("--").next().unwrap_or("");
+        // `GO`, `GO 5`, `GO -- x`, `GO /* x */`: comentários da linha não contam
+        let code = strip_line_comments(line);
         let mut it = code.split_whitespace();
         if it.next().is_some_and(|w| w.eq_ignore_ascii_case("go")) {
             let rest: Vec<&str> = it.collect();
-            if rest.is_empty() || (rest.len() == 1 && rest[0].bytes().all(|c| c.is_ascii_digit())) {
-                return Some((eol, None));
+            if rest.is_empty() {
+                return Some((eol, None, 1));
+            }
+            if rest.len() == 1 && let Ok(t) = rest[0].parse::<u32>() && t >= 1 {
+                return Some((eol, None, t));
             }
         }
-    } else {
+    } else if empty {
         let mut it = line.split_whitespace();
         if it.next().is_some_and(|w| w.eq_ignore_ascii_case("delimiter"))
             && let Some(x) = it.next() {
-                return Some((eol, Some(x.as_bytes().to_vec())));
+                return Some((eol, Some(x.as_bytes().to_vec()), 1));
             }
     }
     None
 }
 
+/// Linha sem comentários `--` e `/* */` (só para reconhecer `GO`).
+fn strip_line_comments(line: &str) -> String {
+    let b = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i..].starts_with(b"--") {
+            break;
+        }
+        if b[i..].starts_with(b"/*") {
+            let (e, _) = skip_block_comment(b, i, true);
+            out.push(' ');
+            i = e;
+            continue;
+        }
+        let c = line[i..].chars().next().unwrap_or(' ');
+        out.push(c);
+        i += c.len_utf8();
+    }
+    out
+}
+
 /// BEGIN abre corpo (até END) ou é início de transação?
-fn begin_opens(n1: &str, n2: &str, at_start: bool, d: Dialect) -> bool {
+fn begin_opens(n1: &str, n2: &str, at_start: bool, in_body: bool, d: Dialect) -> bool {
     const TX: &[&str] =
         &["transaction", "tran", "work", "deferred", "immediate", "exclusive", "distributed", "isolation", "read", "dialog", "conversation"];
     if n1.is_empty() || TX.contains(&n1) {
@@ -292,6 +339,9 @@ fn begin_opens(n1: &str, n2: &str, at_start: bool, d: Dialect) -> bool {
     }
     if n1 == "not" {
         return n2 == "atomic"; // MariaDB BEGIN NOT ATOMIC
+    }
+    if in_body && n1 == "end" {
+        return true; // `begin end` vazio dentro de um corpo
     }
     if at_start {
         // PG/MySQL/SQLite: BEGIN no começo da instrução é transação
@@ -377,21 +427,56 @@ struct Cur {
     /// WITH já tem a instrução principal (fora dos parênteses)
     with_main: bool,
     depth: i32,
+    /// T-SQL com DECLARE/IF/WHILE...: não separa por linha nem por `;` até o GO
+    batch: bool,
 }
 
 /// Como `split`, mas também separa instruções sem `;` (modo do editor, como o DBeaver):
 /// linha em branco termina a instrução, e uma linha que começa com SELECT, UPDATE...
 /// começa outra, a não ser que continue a anterior (UNION, `,`, parênteses abertos,
-/// INSERT ... SELECT, CREATE ... AS SELECT, UPDATE ... SET, WITH ... INSERT).
+/// INSERT ... SELECT, CREATE ... AS SELECT, UPDATE ... SET, WITH ... INSERT,
+/// ON CONFLICT DO UPDATE, ON DUPLICATE KEY UPDATE, ALTER TABLE ... ALTER COLUMN).
 /// Corpos BEGIN...END e regiões com DELIMITER próprio não são separados por linha.
+/// T-SQL com variáveis ou controle de fluxo (DECLARE, IF, WHILE...) vai como um lote
+/// só até o próximo GO (as variáveis valem só dentro do lote).
 pub fn split_smart(script: &str, driver: Option<DriverKind>) -> Vec<Statement> {
+    smart(script, driver, false)
+}
+
+/// `split_smart` para rodar o script inteiro: o lote antes de `GO n` (SQL Server)
+/// aparece n vezes, como no sqlcmd/SSMS.
+pub fn split_script(script: &str, driver: Option<DriverKind>) -> Vec<Statement> {
+    smart(script, driver, true)
+}
+
+/// Palavras T-SQL que fazem do trecho um lote (variáveis, controle de fluxo).
+const TSQL_BATCH: &[&str] = &["declare", "if", "while", "else", "goto", "return"];
+/// Segunda palavra de `ALTER/DROP/ADD x` que indica instrução nova (e não uma
+/// cláusula de ALTER TABLE, como `ALTER COLUMN`, `DROP CONSTRAINT`).
+const OBJECT_KINDS: &[&str] = &[
+    "table", "view", "index", "sequence", "schema", "database", "function", "procedure", "proc", "trigger", "user", "role",
+    "type", "domain", "materialized", "extension", "login", "server", "event", "tablespace", "owned", "policy", "rule",
+    "publication", "subscription", "aggregate", "operator", "collation", "conversion", "foreign", "unique", "or",
+    "statistics", "synonym", "assembly", "certificate", "group", "language", "routine", "text", "transform",
+];
+
+fn smart(script: &str, driver: Option<DriverKind>, repeat: bool) -> Vec<Statement> {
     let b = script.as_bytes();
-    let sc = scan(script, Dialect::of(driver));
+    let d = Dialect::of(driver);
+    let tsql = d.f == Fam::MsSql;
+    let sc = scan(script, d);
     let k = &sc.kinds;
     let mut out = Vec::new();
-    for &(s0, s1) in &sc.segs {
-        let mut seg = s0;
-        let mut cur = Cur::default();
+    // início (em `out`) do lote atual, para repetir com `GO n`
+    let mut batch = 0;
+    let mut seg = 0;
+    let mut cur = Cur::default();
+    let mut carry = false;
+    for (si, &(s0, s1)) in sc.segs.iter().enumerate() {
+        if !carry {
+            seg = s0;
+            cur = Cur::default();
+        }
         let mut word: Option<usize> = None;
         let mut blank_before = false;
         let finish = |cur: &mut Cur, word: &mut Option<usize>, i: usize| {
@@ -401,6 +486,9 @@ pub fn split_smart(script: &str, driver: Option<DriverKind>) -> Vec<Statement> {
                     cur.head = w.clone();
                 } else if cur.head == "with" && cur.depth == 0 && DML.contains(&w.as_str()) {
                     cur.with_main = true;
+                }
+                if tsql && TSQL_BATCH.contains(&w.as_str()) {
+                    cur.batch = true;
                 }
                 cur.last_word = Some(w);
                 cur.last_ch = b[i - 1];
@@ -434,8 +522,8 @@ pub fn split_smart(script: &str, driver: Option<DriverKind>) -> Vec<Statement> {
                 }
                 _ => finish(&mut cur, &mut word, i),
             }
-            // só olha começos de linha fora de string/comentário, parênteses e blocos
-            if b[i] != b'\n' || kind != CODE || k[i] & QUIET != 0 || cur.depth > 0 {
+            // só olha começos de linha fora de string/comentário, parênteses, blocos e lotes T-SQL
+            if b[i] != b'\n' || kind != CODE || k[i] & QUIET != 0 || cur.depth > 0 || cur.batch {
                 continue;
             }
             let ls = i + 1;
@@ -455,8 +543,9 @@ pub fn split_smart(script: &str, driver: Option<DriverKind>) -> Vec<Statement> {
             }
             let fw = first_word(line);
             let head = cur.head.as_str();
-            let continues = match &cur.last_word {
-                Some(w) => CONTINUES.contains(&w.as_str()),
+            let last = cur.last_word.as_deref();
+            let continues = match last {
+                Some(w) => CONTINUES.contains(&w),
                 None => matches!(cur.last_ch, b',' | b'(' | b'=' | b'+' | b'-' | b'|' | b'*' | b'/' | b'<' | b'>'),
             };
             let nested = (matches!(fw.as_str(), "select" | "with" | "values")
@@ -464,7 +553,13 @@ pub fn split_smart(script: &str, driver: Option<DriverKind>) -> Vec<Statement> {
                 || (head == "with" && !cur.with_main && (DML.contains(&fw.as_str()) || fw == "with"));
             // UPDATE t\nSET ..., INSERT ... SET (MySQL), ALTER ... SET DEFAULT
             let set_cont = fw == "set" && matches!(head, "update" | "insert" | "replace" | "merge" | "alter" | "create" | "with");
-            let starts = STARTERS.contains(&fw.as_str()) && !continues && !nested && !set_cont;
+            // ON CONFLICT ... DO\nUPDATE (PG), ON DUPLICATE KEY\nUPDATE (MySQL)
+            let upsert = matches!(fw.as_str(), "update" | "set") && matches!(last, Some("do" | "key"));
+            // ALTER TABLE t\nALTER COLUMN a / DROP CONSTRAINT x / ADD b int
+            let clause = head == "alter"
+                && matches!(fw.as_str(), "alter" | "drop" | "add" | "rename")
+                && !OBJECT_KINDS.contains(&first_word(&line.trim_start()[fw.len()..]).as_str());
+            let starts = STARTERS.contains(&fw.as_str()) && !continues && !nested && !set_cont && !upsert && !clause;
             if blank_before || starts {
                 push(script, k, seg, i, &mut out);
                 seg = ls;
@@ -472,7 +567,25 @@ pub fn split_smart(script: &str, driver: Option<DriverKind>) -> Vec<Statement> {
             }
             blank_before = false;
         }
+        finish(&mut cur, &mut word, s1);
+        let reps = sc.reps[si];
+        // lote T-SQL (DECLARE, IF...) continua depois do `;` até o GO
+        carry = tsql && cur.batch && reps == 0 && si + 1 < sc.segs.len();
+        if carry {
+            cur.last_ch = b';';
+            cur.last_word = None;
+            continue;
+        }
         push(script, k, seg, s1, &mut out);
+        if reps >= 1 {
+            if repeat && reps > 1 {
+                let one: Vec<Statement> = out[batch..].to_vec();
+                for _ in 1..reps {
+                    out.extend(one.iter().cloned());
+                }
+            }
+            batch = out.len();
+        }
     }
     out
 }
@@ -684,23 +797,79 @@ fn next_code_byte(b: &[u8], k: &[u8], mut i: usize) -> Option<u8> {
     None
 }
 
-fn read_only_with(sql: &str, d: Dialect, first_ok: &[&str]) -> bool {
+/// T-SQL: também estas, em qualquer posição (o lote não exige `;`): transação,
+/// troca de banco/contexto, BULK, Service Broker, WAITFOR, OPENXML.
+const TSQL_WRITE: &[&str] = &[
+    "commit", "rollback", "use", "setuser", "revert", "bulk", "waitfor", "move", "get", "add", "conversation", "openxml",
+];
+/// Funções com efeito colateral: contam seguidas de `(`, também entre aspas
+/// (`"setval"(...)`) ou qualificadas (`pg_catalog.setval`).
+const WRITE_FUNCS: &[&str] = &[
+    "setval", "nextval", "set_config", "dblink", "dblink_exec", "dblink_send_query", "pg_terminate_backend",
+    "pg_cancel_backend", "pg_reload_conf", "lo_import", "lo_export", "lo_unlink", "lo_from_bytea", "lo_create", "lo_creat",
+    "lo_put", "lo_truncate", "lo_truncate64", "lo_open", "lowrite", "pg_switch_wal", "pg_switch_xlog", "pg_promote",
+    "pg_create_restore_point", "pg_rotate_logfile", "pg_logical_emit_message", "pg_notify", "pg_backup_start",
+    "pg_backup_stop", "pg_start_backup", "pg_stop_backup", "pg_wal_replay_pause", "pg_wal_replay_resume",
+    "pg_create_physical_replication_slot", "pg_create_logical_replication_slot", "pg_drop_replication_slot",
+    "pg_replication_slot_advance", "pg_file_write", "pg_file_unlink", "pg_file_rename", "pg_import_system_collations",
+    "pg_log_backend_memory_contexts",
+    // SQLite, MySQL
+    "load_extension", "get_lock", "release_lock", "release_all_locks",
+];
+/// Prefixos de famílias de funções com efeito (advisory locks, reset de estatísticas...).
+const WRITE_FUNC_PREFIX: &[&str] = &["pg_advisory", "pg_try_advisory", "pg_stat_reset", "pg_replication_origin", "pg_wal_replay"];
+
+fn write_func(name: &str) -> bool {
+    WRITE_FUNCS.contains(&name) || WRITE_FUNC_PREFIX.iter().any(|p| name.starts_with(p))
+}
+
+/// Palavra colada a um literal numérico/money (`1e0delete`, `1.e0delete`, `$1delete`,
+/// `€delete`, `0xdelete`): T-SQL separa o número da palavra seguinte, então a
+/// palavra inteira é suspeita se contiver qualquer palavra de escrita.
+fn glued(sql: &str, words: &[(String, usize, usize)], n: usize) -> bool {
+    let (w, a, _) = &words[n];
+    let first = w.chars().next().unwrap_or(' ');
+    if first.is_ascii_digit() || first == '$' || (!first.is_ascii() && !first.is_alphabetic()) {
+        return true;
+    }
+    // `1.e0delete`: a palavra vem logo depois de `<número>.`
+    *a > 0
+        && sql.as_bytes()[a - 1] == b'.'
+        && n > 0
+        && words[n - 1].2 == a - 1
+        && words[n - 1].0.starts_with(|c: char| c.is_ascii_digit() || c == '$')
+}
+
+/// Primeira violação de somente leitura (palavra em maiúsculas), ou None.
+fn write_with(sql: &str, d: Dialect, first_ok: &[&str]) -> Option<String> {
     let sc = scan(sql, d);
     if sc.unterminated {
-        return false;
+        return Some("STRING/COMENTÁRIO SEM FECHAR".into());
     }
     let b = sql.as_bytes();
     let k = &sc.kinds;
+    let tsql = d.f == Fam::MsSql;
     // palavras de código: (texto minúsculo, início, fim)
     let mut words: Vec<(String, usize, usize)> = Vec::new();
     let mut i = 0;
     while i < b.len() {
-        if k[i] & KIND == CODE && is_word_byte(b[i]) {
+        let kind = k[i] & KIND;
+        if kind == CODE && is_word_byte(b[i]) {
             let a = i;
             while i < b.len() && k[i] & KIND == CODE && is_word_byte(b[i]) {
                 i += 1;
             }
             words.push((sql[a..i].to_lowercase(), a, i));
+        } else if kind == QUOTED && matches!(b[i], b'"' | b'`' | b'[') {
+            // identificador entre aspas chamado como função: `"setval"(...)`
+            let a = i;
+            let close = if b[i] == b'[' { b']' } else { b[i] };
+            let z = skip_quoted(b, i, close, false).0.min(b.len());
+            let name = sql[a + 1..z.saturating_sub(1).max(a + 1)].to_lowercase();
+            if next_code_byte(b, k, z) == Some(b'(') && write_func(&name) {
+                return Some(name.to_uppercase());
+            }
+            i = z.max(a + 1);
         } else {
             i += 1;
         }
@@ -708,29 +877,40 @@ fn read_only_with(sql: &str, d: Dialect, first_ok: &[&str]) -> bool {
     // cada instrução começa com uma palavra de leitura
     for st in statements(sql, &sc) {
         let first = words.iter().find(|w| w.1 >= st.start && w.1 < st.end).map(|w| w.0.as_str());
-        if !first.is_some_and(|f| first_ok.contains(&f)) {
-            return false;
+        match first {
+            Some(f) if first_ok.contains(&f) => {}
+            Some(f) => return Some(f.to_uppercase()),
+            None => return Some(st.text.chars().take(20).collect::<String>().to_uppercase()),
         }
     }
+    let word = |n: usize| words.get(n).map_or("", |x| x.0.as_str());
     for (n, (w, _, z)) in words.iter().enumerate() {
         let prev = n.checked_sub(1).map(|p| words[p].0.as_str());
-        let hit = if w.as_bytes()[0].is_ascii_digit() {
-            // T-SQL lê `1delete` como `1 delete`
-            WRITE_WORDS.iter().chain(ON_WORDS).any(|x| w.contains(x))
+        let hit = if glued(sql, &words, n) {
+            WRITE_WORDS.iter().chain(ON_WORDS).chain(if tsql { TSQL_WRITE } else { &[] }).any(|x| w.contains(x))
+                || (tsql && (w.contains("begin") || w.contains("save")))
         } else if ON_WORDS.contains(&w.as_str()) {
-            words.get(n + 1).is_some_and(|x| x.0 == "on")
+            word(n + 1) == "on"
         } else if WRITE_WORDS.contains(&w.as_str()) {
             !(FUNC_OK.contains(&w.as_str()) && next_code_byte(b, k, *z) == Some(b'('))
                 // CHARACTER SET utf8 (CAST/CONVERT)
                 && !(w == "set" && matches!(prev, Some("character" | "char")))
+        } else if tsql && TSQL_WRITE.contains(&w.as_str()) {
+            true
+        } else if tsql && matches!(w.as_str(), "begin" | "save") {
+            // BEGIN TRAN / SAVE TRAN (sem `;`: `select 1 begin tran`)
+            matches!(word(n + 1), "tran" | "transaction" | "distributed")
+        } else if w == "next" {
+            // NEXT VALUE FOR seq (SQL Server, Db2) incrementa a sequência
+            word(n + 1) == "value" && word(n + 2) == "for"
         } else {
-            false
+            write_func(w) && next_code_byte(b, k, *z) == Some(b'(')
         };
         if hit {
-            return false;
+            return Some(w.to_uppercase());
         }
     }
-    true
+    None
 }
 
 /// Só leitura: toda instrução começa com SELECT/WITH/VALUES/TABLE (ou uma das
@@ -738,9 +918,16 @@ fn read_only_with(sql: &str, d: Dialect, first_ok: &[&str]) -> bool {
 /// e comentários, em todas as leituras possíveis de `\` no dialeto. Texto sem
 /// instrução nenhuma (vazio, só comentários) conta como leitura.
 pub fn is_read_only(sql: &str, driver: Option<DriverKind>, extra: &[&str]) -> bool {
+    write_word(sql, driver, extra).is_none()
+}
+
+/// Mesma regra de `is_read_only`, devolvendo a palavra que impede (para a mensagem
+/// de erro). Classificador único: perfil (guard/Confirmar) e conexão somente
+/// leitura do SQL Server usam este.
+pub fn write_word(sql: &str, driver: Option<DriverKind>, extra: &[&str]) -> Option<String> {
     let mut ok: Vec<&str> = vec!["select", "with", "values", "table"];
     ok.extend_from_slice(extra);
-    Dialect::of(driver).variants().into_iter().all(|d| read_only_with(sql, d, &ok))
+    Dialect::of(driver).variants().into_iter().find_map(|d| write_with(sql, d, &ok))
 }
 
 /// Só leitura de dados (SELECT/WITH sem DML/VALUES/TABLE): ANALYZE do explain pode
@@ -827,6 +1014,26 @@ fn after_identified(b: &[u8], mut j: usize) -> Option<usize> {
     }
 }
 
+/// `PASSWORD FOR usuário@host =` (MySQL): posição do `=` depois do usuário.
+fn after_for(b: &[u8], mut j: usize) -> Option<usize> {
+    while j < b.len() && b[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    if !(b.len() >= j + 3 && b[j..j + 3].eq_ignore_ascii_case(b"for") && !b.get(j + 3).is_some_and(|c| is_word_byte(*c))) {
+        return None;
+    }
+    j += 3;
+    while j < b.len() {
+        match b[j] {
+            b'=' => return Some(j),
+            q @ (b'\'' | b'"' | b'`') => j = skip_quoted(b, j, q, true).0,
+            c if c.is_ascii_whitespace() || is_word_byte(c) || matches!(c, b'@' | b'.' | b'%' | b'-') => j += 1,
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// Esconde a senha depois de PASSWORD / IDENTIFIED BY / IDENTIFIED WITH x BY / SECRET
 /// (histórico não guarda senhas).
 pub fn redact_secrets(sql: &str) -> String {
@@ -846,7 +1053,11 @@ pub fn redact_secrets(sql: &str) -> String {
         }
         let w = sql[i..j].to_ascii_lowercase();
         let found = match w.as_str() {
+            // MySQL SET PASSWORD FOR u@h = '...'
+            "password" if let Some(e) = after_for(b, j) => secret_value(b, e, false),
             "password" | "old_password" | "secret" => secret_value(b, j, false),
+            // CHANGE REPLICATION SOURCE TO SOURCE_PASSWORD = '...' (MASTER_PASSWORD...)
+            x if x.ends_with("_password") => secret_value(b, j, false),
             "identified" => after_identified(b, j).and_then(|p| secret_value(b, p, true)),
             _ => None,
         };
@@ -1140,7 +1351,8 @@ mod tests {
         }
         // SET sozinho continua começando instrução
         assert_eq!(smart("select 1\nset @x = 1", Some(MsSql)).len(), 2);
-        assert_eq!(smart("declare @x int\nset @x = 1", Some(MsSql)).len(), 2);
+        // T-SQL com DECLARE é um lote só (a variável vale no lote inteiro)
+        assert_eq!(smart("declare @x int\nset @x = 1", Some(MsSql)).len(), 1);
         assert_eq!(smart("insert into t\nset a = 1", Some(MySql)).len(), 1);
         // WITH completo seguido de outra instrução
         assert_eq!(smart("with c as (select 1) select * from c\nupdate t set a = 1", None).len(), 2);
@@ -1309,5 +1521,138 @@ mod tests {
         assert_eq!(redact_secrets("create user a identified by segredo"), "create user a identified by '***'");
         assert_eq!(redact_secrets("set password = 'a\\'b'"), "set password = '***'");
         assert_eq!(redact_secrets("CREATE CREDENTIAL c WITH IDENTITY = 'u', SECRET = 'x'"), "CREATE CREDENTIAL c WITH IDENTITY = 'u', SECRET = '***'");
+    }
+
+    #[test]
+    fn tsql_glued_literals_are_writes() {
+        // K1/K2: literal numérico/money colado à palavra seguinte
+        for s in [
+            "select 1.e0delete from dbo.t where id=1", "select 1e0delete from dbo.t where id=1", "select 1.e0update dbo.t set id=40 where id=4",
+            "select 1.e0drop table dbo.t", "select $1delete from dbo.t where id=2", "select 1.5delete from t", "select 0xdelete from t",
+            "select 1E+0delete from t", "select 1.e0insert into t values (1)", "select $delete from t", "select \u{20ac}1delete from t",
+            "select 1.e0exec('x')", "select 1.e0begin tran",
+        ] {
+            assert!(!is_read_only(s, Some(MsSql), &[]), "{s}");
+            assert!(write_word(s, Some(MsSql), &[]).is_some(), "{s}");
+        }
+        assert_eq!(write_word("select 1.e0delete from t", Some(MsSql), &[]).as_deref(), Some("E0DELETE"));
+        // leituras comuns com números e qualificações continuam liberadas
+        for s in ["select 1.5e3, $10, 0x1F, t1.e0x from t1", "select a.[delete], 1.0 as x from a", "select 1.e0 as v"] {
+            assert!(is_read_only(s, Some(MsSql), &[]), "{s}");
+        }
+    }
+
+    #[test]
+    fn minor_writes_are_detected() {
+        let ro = |s: &str, d: DriverKind| is_read_only(s, Some(d), &[]);
+        for s in ["select 1 commit", "select 1 rollback", "select 1 begin tran", "select 1 begin transaction", "select 1 save tran x",
+            "select 1 use master", "select 1 setuser 'x'", "select next value for seq", "select 1 waitfor delay '00:00:05'"] {
+            assert!(!ro(s, MsSql), "{s}");
+        }
+        assert!(!ro("select next value for seq from sysibm.sysdummy1", Db2i));
+        for s in [
+            "select \"setval\"('s', 500)", "select pg_catalog.setval('s', 1)", "select lo_from_bytea(0, 'x')", "select lo_create(0)",
+            "select pg_advisory_lock(1)", "select pg_try_advisory_xact_lock(1)", "select pg_switch_wal()", "select pg_promote()",
+            "select \"pg_advisory_lock\" (1)", "select pg_stat_reset()",
+        ] {
+            assert!(!ro(s, Postgres), "{s}");
+        }
+        assert!(!ro("select load_extension('x')", Sqlite));
+        assert!(!ro("select `load_extension`('x')", Sqlite));
+        assert!(!ro("select get_lock('a', 1)", MySql));
+        // nomes de coluna iguais continuam liberados
+        assert!(ro("select commit, rollback from t", Postgres));
+        assert!(ro("select \"setval\" from t", Postgres));
+        assert!(ro("select [commit], [use] from t", MsSql));
+        assert!(ro("select next_value, value from t", MsSql));
+    }
+
+    #[test]
+    fn begin_as_column_name() {
+        // K9: coluna `begin` não abre bloco
+        let s = "create table t (begin int, x int);\ninsert into t values (1, 2);\nselect * from t;";
+        for d in [Some(Postgres), Some(MySql), Some(Sqlite), None] {
+            assert_eq!(st(s, d).len(), 3, "{d:?}");
+            assert_eq!(smart(s, d).len(), 3, "{d:?}");
+            assert_eq!(st("insert into t (x, begin) values (1, 2); select 2", d).len(), 2, "{d:?}");
+        }
+        let pos = s.find("select *").unwrap();
+        assert_eq!(statement_at(s, pos + 3, Some(Postgres)).unwrap().text, "select * from t");
+    }
+
+    #[test]
+    fn continuations_without_semicolon() {
+        // K10
+        let one = |s: &str, d: DriverKind| assert_eq!(smart(s, Some(d)).len(), 1, "{s}");
+        one("insert into t values (1) on conflict (id) do\nupdate set a = 1", Postgres);
+        one("insert into t values (1) on duplicate key\nupdate a = 1", MySql);
+        one("alter table t\nalter column a\nset default 7", Postgres);
+        one("alter table t\ndrop constraint c", Postgres);
+        one("alter table t\nadd b int", MySql);
+        one("declare @x int\nset @x = 5\nselect @x", MsSql);
+        one("if exists (select 1 from t)\nselect 2\nelse\nselect 3", MsSql);
+        one("declare @x int = 1;\nselect @x;\nselect @x + 1", MsSql);
+        one("declare @x int\n\nselect @x", MsSql);
+        // instruções novas continuam separadas
+        assert_eq!(smart("alter table a add x int\nalter table b add y int", Some(Postgres)).len(), 2);
+        assert_eq!(smart("alter table a add x int\ndrop table b", Some(Postgres)).len(), 2);
+        assert_eq!(smart("select 1\nselect 2", Some(MsSql)).len(), 2);
+        assert_eq!(smart("select 1; select 2", Some(MsSql)).len(), 2);
+        // o GO fecha o lote T-SQL
+        assert_eq!(smart("declare @x int\nselect @x\nGO\nselect 1\nselect 2", Some(MsSql)).len(), 3);
+    }
+
+    #[test]
+    fn splitter_minor_cases() {
+        // BEGIN/END vazio aninhado
+        let p = "delimiter //\ncreate procedure p()\nbegin\n  if 1 then begin end; end if;\n  select 1;\nend //\ndelimiter ;\nselect 2";
+        assert_eq!(st(p, Some(MySql)).len(), 2);
+        let p2 = "create procedure p()\nbegin\n  if 1 then begin end; end if;\n  select 1;\nend;\nselect 2";
+        assert_eq!(st(p2, Some(MySql)).len(), 2);
+        assert_eq!(smart(p2, Some(MySql)).len(), 2);
+        // linha começando com coluna `delimiter` não é comando
+        let s = "select a,\ndelimiter\nfrom t; select 2";
+        assert_eq!(st(s, Some(MySql)), ["select a,\ndelimiter\nfrom t", "select 2"]);
+        // GO com comentário de bloco
+        assert_eq!(st("select 1\nGO /* x */\nselect 2", Some(MsSql)), ["select 1", "select 2"]);
+        assert_eq!(st("select 1\n/* a */ GO -- b\nselect 2", Some(MsSql)), ["select 1", "select 2"]);
+    }
+
+    #[test]
+    fn go_count_repeats_batch() {
+        let s = "delete from t\nselect 2\nGO 3\nselect 9\ngo";
+        let t: Vec<String> = split_script(s, Some(MsSql)).into_iter().map(|x| x.text).collect();
+        assert_eq!(t, ["delete from t", "select 2", "delete from t", "select 2", "delete from t", "select 2", "select 9"]);
+        // sem repetir no Ctrl+Enter / split comum
+        assert_eq!(smart(s, Some(MsSql)).len(), 3);
+        assert_eq!(split_script("select 1\nGO 2", Some(MsSql)).len(), 2);
+        assert_eq!(split_script("select 1\nGO 0", Some(MsSql)).len(), 1, "GO 0 não é diretiva");
+    }
+
+    #[test]
+    fn mysql_password_forms_are_redacted() {
+        assert_eq!(redact_secrets("SET PASSWORD FOR u = 'x'"), "SET PASSWORD FOR u = '***'");
+        assert_eq!(redact_secrets("set password for 'u'@'%' = 'x'"), "set password for 'u'@'%' = '***'");
+        assert_eq!(redact_secrets("SET PASSWORD FOR `u`@`localhost` = PASSWORD('x')"), "SET PASSWORD FOR `u`@`localhost` = PASSWORD('***')");
+        assert_eq!(
+            redact_secrets("CHANGE REPLICATION SOURCE TO SOURCE_HOST='h', SOURCE_PASSWORD='x', SOURCE_USER='u'"),
+            "CHANGE REPLICATION SOURCE TO SOURCE_HOST='h', SOURCE_PASSWORD='***', SOURCE_USER='u'"
+        );
+        assert_eq!(redact_secrets("change master to master_password = \"x\""), "change master to master_password = '***'");
+        assert_eq!(redact_secrets("set password for u to random"), "set password for u to random");
+    }
+
+    #[test]
+    fn big_script_is_fast() {
+        // P7: 6000 INSERTs: divisão e classificação em uma fração de segundo (debug)
+        let mut s = String::new();
+        for i in 0..6000 {
+            s.push_str(&format!("insert into t (id, nome, valor) values ({i}, 'nome {i}; x', {i}.5);\n"));
+        }
+        let t0 = std::time::Instant::now();
+        let v = split_script(&s, Some(Sqlite));
+        assert_eq!(v.len(), 6000);
+        assert!(v.iter().all(|x| !is_read_only(&x.text, Some(Sqlite), &[])));
+        assert!(t0.elapsed().as_millis() < 2000, "{:?}", t0.elapsed());
     }
 }

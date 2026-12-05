@@ -3,11 +3,11 @@ import { friendlyError } from "../errors";
 import { toast } from "./Toast";
 import VirtualKeyDialog from "../grid/VirtualKeyDialog";
 import { save, settings, subscribe } from "../settings";
-import { useContext, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { TabIdContext } from "../tabctx";
 import { api, DriverKind, QueryResult, Value } from "../api";
 import { t, pl } from "../i18n";
-import { cellText, CopyFormat, countSql, formatRows, isQuerySql, plain, sourceTable } from "../grid/format";
+import { cellText, CopyFormat, countSql, formatRows, isQuerySql, plain, searchText, sourceTable } from "../grid/format";
 import {
   buildView, FilterOp, inRects, norm, parseTsv, readClipboard, Rect, selectionAxes, Sort, SortDir, ValueFilter, writeClipboard,
 } from "../grid/view";
@@ -96,18 +96,23 @@ const COPY_AS: { f: CopyFormat; label: string }[] = [
 
 // só desenha as linhas visíveis: aguenta dezenas de milhares sem travar
 const PAGE_SIZES = [50, 100, 200, 500, 1000, 5000];
+/** Buscar tudo acima disto (ou sem total conhecido) pede confirmação: memória do webview */
+const FETCH_ALL_WARN = 200_000;
 
 /** linhas por busca: digitável (Enter/sair aplica), com sugestões */
-function PageSize() {
+function PageSize({ onApply }: { onApply?(): void }) {
   const [n, setN] = useState(() => settings().pageSize);
   const [txt, setTxt] = useState(String(n));
   useEffect(() => subscribe((x) => { setN(x.pageSize); setTxt(String(x.pageSize)); }), []);
+  /** `true`: o tamanho mudou */
   const commit = () => {
     const v = Math.round(Number(txt.replace(/\D/g, "")));
-    if (!v || v < 1) { setTxt(String(n)); return; }
+    if (!v || v < 1) { setTxt(String(n)); return false; }
     const c = Math.min(v, 1_000_000);
     setTxt(String(c));
-    if (c !== n) save({ ...settings(), pageSize: c });
+    if (c === n) return false;
+    save({ ...settings(), pageSize: c });
+    return true;
   };
   return (
     <label className="page-size" title={t.setPageSizeHint}>
@@ -117,7 +122,8 @@ function PageSize() {
         onFocus={(e) => e.currentTarget.select()}
         onBlur={commit}
         onKeyDown={(e) => {
-          if (e.key === "Enter") { e.preventDefault(); commit(); e.currentTarget.blur(); }
+          // Enter com tamanho novo: recarrega já com ele
+          if (e.key === "Enter") { e.preventDefault(); const ch = commit(); e.currentTarget.blur(); if (ch) onApply?.(); }
           else if (e.key === "Escape") { setTxt(String(n)); e.currentTarget.blur(); }
           e.stopPropagation();
         }} />
@@ -182,7 +188,6 @@ export default function ResultGrid(props: Props) {
   const [top, setTop] = useState(0);
   const [height, setHeight] = useState(400);
   const [quick, setQuick] = useState("");
-  const deferredQuick = useDeferredValue(quick);
   const [filters, setFilters] = useState<ValueFilter[]>([]);
   const [sort, setSort] = useState<Sort | null>(null);
   const [rects, setRects] = useState<Rect[]>([]);
@@ -195,7 +200,11 @@ export default function ResultGrid(props: Props) {
   const [hidden, setHidden] = useState<Set<number>>(() => new Set());
   const [widths, setWidths] = useState<Record<number, number>>({});
   const [askTable, setAskTable] = useState<string | null>(null);
-  const [count, setCount] = useState<{ busy: boolean; text: string; err: boolean } | null>(null);
+  const [count, setCount] = useState<{ busy: boolean; text: string; err: boolean; n?: number } | null>(null);
+  const toolsRef = useRef<HTMLDivElement>(null);
+  const measureRef = useRef<HTMLSpanElement>(null);
+  const [fit, setFit] = useState(99);
+  const [moreMenu, setMoreMenu] = useState<{ x: number; y: number } | null>(null);
   const [exporting, setExporting] = useState(false);
   const [note, setNote] = useState<{ text: string; err: boolean } | null>(null);
   const dragging = useRef(false);
@@ -300,7 +309,44 @@ export default function ResultGrid(props: Props) {
   }, []);
 
   // na aba de dados a ordem vem do ORDER BY (servidor)
-  const view = useMemo(() => buildView(r.rows, deferredQuick, filters, server ? null : sort), [r.rows, deferredQuick, filters, sort, server]);
+  const baseView = useMemo(() => buildView(r.rows, "", filters, server ? null : sort), [r.rows, filters, sort, server]);
+  // filtro rápido: espera ~250 ms sem digitar e filtra em pedaços (1 milhão de linhas leva
+  // segundos); texto novo cancela o filtro em andamento. Enquanto roda: "filtrando..."
+  const quickNorm = quick.trim().toLowerCase();
+  const [quickQ, setQuickQ] = useState("");
+  useEffect(() => {
+    const h = setTimeout(() => setQuickQ(quickNorm), quickNorm ? 250 : 0);
+    return () => clearTimeout(h);
+  }, [quickNorm]);
+  const [qv, setQv] = useState<{ base: number[]; q: string; idx: number[] } | null>(null);
+  const lastQv = useRef(qv);
+  useLayoutEffect(() => {
+    if (!quickQ) { lastQv.current = null; setQv(null); return; }
+    const rows = r.rows, q = quickQ, b = baseView;
+    // texto que só cresceu sobre o mesmo resultado: filtra só o que já tinha passado
+    const prev = lastQv.current;
+    const src = prev && prev.base === b && q.includes(prev.q) ? prev.idx : b;
+    let stop = false, i = 0, h = 0;
+    const out: number[] = [];
+    const step = () => {
+      if (stop) return;
+      const t0 = performance.now();
+      while (i < src.length) {
+        const k = src[i++];
+        if (rows[k].some((v) => searchText(v).toLowerCase().includes(q))) out.push(k);
+        if ((i & 1023) === 0 && performance.now() - t0 > 12) break;
+      }
+      if (i < src.length) { h = window.setTimeout(step, 0); return; }
+      const res = { base: b, q, idx: out };
+      lastQv.current = res;
+      setQv(res);
+    };
+    step();
+    return () => { stop = true; clearTimeout(h); };
+  }, [quickQ, baseView, r.rows]);
+  // enquanto filtra mostra o resultado anterior (mesmas linhas) ou tudo
+  const view = !quickQ || !quickNorm ? baseView : qv && qv.base === baseView ? qv.idx : baseView;
+  const filtering = !!quickNorm && (quickQ !== quickNorm || !qv || qv.base !== baseView || qv.q !== quickQ);
   const filtered = view.length !== r.rows.length;
 
   // linhas originais da visão com as novas intercaladas
@@ -1155,6 +1201,16 @@ export default function ResultGrid(props: Props) {
   };
 
   const refresh = () => { if (onRefresh && !busy) guarded(onRefresh); };
+  // Buscar tudo: total desconhecido ou grande pode estourar a memória do app; pergunta antes
+  const fetchAll = async () => {
+    const n = count?.n;
+    if (n == null || n > FETCH_ALL_WARN) {
+      const msg = n == null ? t.gridFetchAllUnknown
+        : t.gridFetchAllMany.replace("{0}", n.toLocaleString()).replace("{1}", Math.ceil((n * Math.max(1, ncols) * 220) / 1048576).toLocaleString());
+      if (!(await ask(msg))) return;
+    }
+    onFetchAll();
+  };
 
   const onKey = (e: React.KeyboardEvent) => {
     const tag = (e.target as HTMLElement).tagName;
@@ -1230,7 +1286,7 @@ export default function ResultGrid(props: Props) {
       const res = await api.execute(connId, countSql(sql), null);
       const v = res.rows[0]?.[0];
       const n = v ? Number(cellText(v)) : NaN;
-      setCount({ busy: false, text: `${t.gridTotal}: ${Number.isFinite(n) ? n.toLocaleString() : v ? cellText(v) : "?"} ${t.rows}`, err: !v });
+      setCount({ busy: false, text: `${t.gridTotal}: ${Number.isFinite(n) ? n.toLocaleString() : v ? cellText(v) : "?"} ${t.rows}`, err: !v, n: Number.isFinite(n) ? n : undefined });
     } catch (e) {
       setCount({ busy: false, text: String(e), err: true });
     }
@@ -1238,6 +1294,48 @@ export default function ResultGrid(props: Props) {
   // total só pelo botão Contar linhas (COUNT(*) pesa em tabela grande); some quando a
   // consulta muda ou é refeita. "Buscar mais" mantém as colunas: o total continua valendo
   useEffect(() => { setCount(null); }, [sql, base.columns]);
+
+  // ---- ações da barra (Adicionar linha, Visão registro, ...): as que não cabem vão para "..." ----
+  const actions: { key: string; label: string; icon: string; title: string; on?: boolean; disabled?: boolean; onClick(): void }[] = [
+    ...(meta ? [{ key: "add", label: t.geAddRow, icon: "\uf067", title: withKey(t.geAddRow, "grid.addRow"), onClick: () => addRow() }] : []),
+    { key: "rec", label: t.gridRecord, icon: record ? "\uf0ce" : "\uf03a", title: t.gridRecord, on: record, onClick: () => setRecord((x) => !x) },
+    { key: "val", label: t.gridValuePanel, icon: "\uf0db", title: t.gridValuePanel, on: showValue, onClick: () => setShowValue((x) => !x) },
+    { key: "cnt", label: t.gridCount, icon: "\uf1ec", title: queryOk ? t.gridCount : t.gridCountOnlyQuery, disabled: !queryOk || busy || !!count?.busy, onClick: () => void doCount() },
+    { key: "exp", label: t.gridExport, icon: "\uf019", title: t.gridExport, onClick: () => setExporting(true) },
+  ];
+  const actionKeys = actions.map((a) => a.key + a.label).join("|");
+  useLayoutEffect(() => {
+    const tools = toolsRef.current, ms = measureRef.current;
+    if (!tools || !ms) return;
+    const calc = () => {
+      const cs = getComputedStyle(tools);
+      const gap = parseFloat(cs.columnGap) || 8;
+      const pad = parseFloat(cs.paddingLeft) + parseFloat(cs.paddingRight);
+      // o que fica à esquerda (filtro, chips, ID virtual); o filtro tem largura fixa
+      let left = 0;
+      for (const el of Array.from(tools.children) as HTMLElement[]) {
+        if (el.classList.contains("gt-act") || el.classList.contains("gt-measure") || el.classList.contains("spacer")) continue;
+        const w = el.getBoundingClientRect().width;
+        left += w + gap;
+      }
+      const ws = (Array.from(ms.children) as HTMLElement[]).map((b) => b.getBoundingClientRect().width);
+      const more = ws.pop() ?? 30;
+      // folga de 4px: arredondamento e borda dos botões
+      const room = tools.clientWidth - pad - left - 4;
+      let used = 0, n = 0;
+      for (let k = 0; k < ws.length; k++) {
+        const rest = k < ws.length - 1 ? more + gap : 0; // lugar para o "..." se nem tudo couber
+        if (used + ws[k] + gap + rest > room) break;
+        used += ws[k] + gap;
+        n++;
+      }
+      setFit(n);
+    };
+    calc();
+    const ro = new ResizeObserver(calc);
+    ro.observe(tools);
+    return () => ro.disconnect();
+  }, [actionKeys, filters.length, hidden.size, !!needKey, !!meta?.virtual, !!roHint, !!props.showSql]);
 
   if (ncols === 0) {
     return <p className="pad">{r.affected ?? 0} {pl(r.affected ?? 0, t.affected, t.affected1)} ({fmtMs(r.elapsed_ms)})</p>;
@@ -1421,7 +1519,7 @@ export default function ResultGrid(props: Props) {
 
   return (
     <div className="grid-box" ref={box}>
-      <div className="grid-tools">
+      <div className="grid-tools" ref={toolsRef}>
         {props.showSql && props.sql && (
           <span className="grid-sql" title={props.sql + "\n\n" + t.gridSqlCopy}
             onClick={() => navigator.clipboard.writeText(props.sql!).catch(() => {})}>
@@ -1434,7 +1532,7 @@ export default function ResultGrid(props: Props) {
           <input className="grid-filter" placeholder={t.gridFilter} value={quick} spellCheck={false}
             onChange={(e) => setQuick(e.target.value)}
             onKeyDown={(e) => { if (e.key === "Escape" && quick) { e.stopPropagation(); setQuick(""); } }} />
-          {quick && <span className="gf-count">{view.length}/{r.rows.length}</span>}
+          {quick && <span className="gf-count">{filtering ? t.gridFiltering : `${view.length}/${r.rows.length}`}</span>}
           {quick && <button type="button" className="gf-clear" title={t.gridClearFilters} onClick={() => setQuick("")}>{"\uf00d"}</button>}
         </label>
         {filters.map((f) => (
@@ -1473,19 +1571,23 @@ export default function ResultGrid(props: Props) {
             onDone={(saved) => { setVkOpen(false); if (saved) setVkRev((n) => n + 1); }} />
         )}
         <span className="spacer" />
-        {meta && (
-          <button title={withKey(t.geAddRow, "grid.addRow")} onClick={() => addRow()}>{"\uf067"}<span className="lbl"> {t.geAddRow}</span></button>
+        {/* ações: as que não cabem vão para o menu "..." (a barra nunca quebra linha) */}
+        {actions.slice(0, fit).map((a) => (
+          <button key={a.key} className={"gt-act" + (a.on ? " on" : "")} disabled={a.disabled} title={a.title} onClick={a.onClick}>
+            {a.icon}<span className="lbl"> {a.label}</span>
+          </button>
+        ))}
+        {fit < actions.length && (
+          <button className="gt-act gt-more" title={t.gridMore}
+            onClick={(e) => { const b = e.currentTarget.getBoundingClientRect(); setMoreMenu({ x: b.right - 220, y: b.bottom + 2 }); }}>
+            {"\uf141"}
+          </button>
         )}
-        <button className={record ? "on" : ""} title={t.gridRecord} onClick={() => setRecord((x) => !x)}>
-          {record ? "\uf0ce" : "\uf03a"}<span className="lbl"> {t.gridRecord}</span>
-        </button>
-        <button className={showValue ? "on" : ""} title={t.gridValuePanel} onClick={() => setShowValue((x) => !x)}>
-          {"\uf0db"}<span className="lbl"> {t.gridValuePanel}</span>
-        </button>
-        <button disabled={!queryOk || busy || !!count?.busy} title={queryOk ? t.gridCount : t.gridCountOnlyQuery} onClick={doCount}>
-          {"\uf1ec"}<span className="lbl"> {t.gridCount}</span>
-        </button>
-        <button onClick={() => setExporting(true)} title={t.gridExport}>{"\uf019"}<span className="lbl"> {t.gridExport}</span></button>
+        {/* medida das ações (invisível): quanto cada botão ocupa com o texto */}
+        <span className="gt-measure" ref={measureRef} aria-hidden>
+          {actions.map((a) => <button key={a.key} tabIndex={-1}>{a.icon}<span className="lbl"> {a.label}</span></button>)}
+          <button tabIndex={-1}>{"\uf141"}</button>
+        </span>
       </div>
       <div className="grid-body" onKeyDown={onKey}>
         {record ? (
@@ -1588,15 +1690,19 @@ export default function ResultGrid(props: Props) {
           <>
             {/* buscar mais relê a consulta: com mudanças pendentes elas se perderiam */}
             <button disabled={busy || pending > 0} onClick={onFetchMore} title={t.fetchMore}>+{settings().pageSize.toLocaleString()} {t.rows}</button>
-            <button disabled={busy || pending > 0} onClick={onFetchAll}>{t.fetchAll}</button>
+            <button disabled={busy || pending > 0} onClick={() => void fetchAll()}>{t.fetchAll}</button>
           </>
         )}
         {/* total: tudo carregado = linhas na tela; senão só depois de Contar linhas */}
         {!r.has_more && !count && <span className="count">{t.gridTotal}: {r.rows.length.toLocaleString()} {pl(r.rows.length, t.rows, t.rows1)}</span>}
         {count && !count.err && <span className="count">{count.text}</span>}
         {note && !note.err && <span>{note.text}</span>}
-        <PageSize />
+        <PageSize onApply={onRefresh ? refresh : undefined} />
       </div>
+      {moreMenu && (
+        <CtxMenu x={moreMenu.x} y={moreMenu.y} onClose={() => setMoreMenu(null)}
+          items={actions.slice(fit).map((a) => ({ label: a.label, icon: a.on ? "\uf00c" : a.icon, disabled: a.disabled, onClick: a.onClick }))} />
+      )}
       {menu && (
         <CtxMenu x={menu.x} y={menu.y} onClose={() => setMenu(null)}
           items={menu.kind === "cell" ? cellMenu(menu.cell) : headMenu(menu.col)} />

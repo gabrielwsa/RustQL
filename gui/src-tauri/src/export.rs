@@ -42,6 +42,10 @@ pub struct ExportRequest {
 pub struct Rerun {
     pub id: Uuid,
     pub sql: String,
+    /// WHERE do diálogo de exportar tabela: conferido aqui (um pedaço só, B9)
+    /// antes de juntar ao `sql`
+    #[serde(default)]
+    pub filter: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -58,9 +62,16 @@ pub async fn export_result(state: tauri::State<'_, AppState>, req: ExportRequest
             if !is_query(&r.sql) {
                 return Err(Error::Database("só consultas (SELECT/WITH/VALUES) podem ser reexecutadas para exportar".into()));
             }
+            let mut sql = r.sql.clone();
+            if r.filter.as_deref().is_some_and(|w| !w.trim().is_empty()) {
+                let driver = state.store.lock().await.get(r.id)?.driver;
+                if let Some(w) = dbviwear_core::transfer::check_filter(driver, r.filter.as_deref())? {
+                    sql.push_str(&format!(" WHERE {w}"));
+                }
+            }
             let s = state.session(r.id).await?;
             let mut s = s.lock().await;
-            let res = s.execute(&r.sql, None).await?;
+            let res = s.execute(&sql, None).await?;
             (res.columns, res.rows)
         }
         None => (req.columns, req.rows),

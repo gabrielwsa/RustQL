@@ -316,6 +316,20 @@ pub fn transaction(d: DriverKind) -> Option<(&'static str, &'static str, &'stati
     }
 }
 
+/// Encerra a transação que o USUÁRIO abriu no editor (fechar a última aba da conexão
+/// ou desconectar com transação aberta): COMMIT (`true`) ou ROLLBACK. No SQL Server
+/// `BEGIN TRAN` aninhado soma em @@TRANCOUNT e um COMMIT só desce um nível, então
+/// confirma até zerar. `None`: o banco não tem transação do usuário a encerrar.
+pub fn end_user_tx(d: DriverKind, commit: bool) -> Option<&'static str> {
+    match (d, commit) {
+        (DriverKind::MsSql, true) => Some("WHILE @@TRANCOUNT > 0 COMMIT TRANSACTION"),
+        (DriverKind::MsSql, false) => Some("IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION"),
+        (DriverKind::Postgres | DriverKind::Sqlite | DriverKind::MySql | DriverKind::MariaDb, true) => Some("COMMIT"),
+        (DriverKind::Postgres | DriverKind::Sqlite | DriverKind::MySql | DriverKind::MariaDb, false) => Some("ROLLBACK"),
+        _ => None,
+    }
+}
+
 /// Confere as linhas afetadas de uma instrução.
 pub fn check_affected(st: &EditStatement, affected: Option<u64>) -> Result<()> {
     if !st.expect_one || affected == Some(1) {
@@ -335,18 +349,25 @@ pub struct ApplyReport {
     pub in_user_tx: bool,
 }
 
+/// Nome do SAVEPOINT das gravações do grid: improvável num script do usuário (um
+/// SAVEPOINT dele com o mesmo nome seria substituído e o ROLLBACK TO dele falharia).
+/// Até 32 caracteres (limite do SAVE TRANSACTION do SQL Server).
+pub const GRID_SAVEPOINT: &str = "rustql_grid_sp_7c41e9";
+
 /// SAVEPOINT para gravar dentro da transação do usuário: (criar, desfazer até ele, liberar).
 /// SQL Server não libera savepoint (some no COMMIT/ROLLBACK da transação).
 pub fn savepoint(d: DriverKind) -> Option<(&'static str, &'static str, Option<&'static str>)> {
     match d {
-        DriverKind::Postgres | DriverKind::MySql | DriverKind::MariaDb | DriverKind::Sqlite => {
-            Some(("SAVEPOINT rustql_grid", "ROLLBACK TO SAVEPOINT rustql_grid", Some("RELEASE SAVEPOINT rustql_grid")))
-        }
-        DriverKind::MsSql => Some(("SAVE TRANSACTION rustql_grid", "ROLLBACK TRANSACTION rustql_grid", None)),
+        DriverKind::Postgres | DriverKind::MySql | DriverKind::MariaDb | DriverKind::Sqlite => Some((
+            "SAVEPOINT rustql_grid_sp_7c41e9",
+            "ROLLBACK TO SAVEPOINT rustql_grid_sp_7c41e9",
+            Some("RELEASE SAVEPOINT rustql_grid_sp_7c41e9"),
+        )),
+        DriverKind::MsSql => Some(("SAVE TRANSACTION rustql_grid_sp_7c41e9", "ROLLBACK TRANSACTION rustql_grid_sp_7c41e9", None)),
         DriverKind::Db2i | DriverKind::Db2 => Some((
-            "SAVEPOINT rustql_grid ON ROLLBACK RETAIN CURSORS",
-            "ROLLBACK TO SAVEPOINT rustql_grid",
-            Some("RELEASE SAVEPOINT rustql_grid"),
+            "SAVEPOINT rustql_grid_sp_7c41e9 ON ROLLBACK RETAIN CURSORS",
+            "ROLLBACK TO SAVEPOINT rustql_grid_sp_7c41e9",
+            Some("RELEASE SAVEPOINT rustql_grid_sp_7c41e9"),
         )),
         _ => None,
     }
@@ -378,12 +399,20 @@ impl TxMode {
 /// Abre a proteção da gravação. Antes de qualquer BEGIN pergunta ao driver se o
 /// usuário já tem transação aberta: no PG um ROLLBACK nosso desfaria o trabalho dele
 /// e no MySQL o START TRANSACTION faria COMMIT implícito dele. `None` do driver
-/// (não sabe; Db2 for i) mantém o caminho de sempre.
+/// (não sabe): no MySQL/MariaDB testa com o próprio SAVEPOINT (ver [`mysql_probe`]);
+/// nos demais (Db2 for i) mantém o caminho de sempre.
 pub async fn tx_open(s: &mut dyn Session, d: DriverKind, no_tx: bool) -> Result<TxMode> {
     if no_tx {
         return Ok(TxMode::None);
     }
-    if s.in_transaction().await? == Some(true) {
+    let in_tx = s.in_transaction().await?;
+    if in_tx.is_none()
+        && is_mysql(d)
+        && let Some(m) = mysql_probe(s, d).await?
+    {
+        return Ok(m);
+    }
+    if in_tx == Some(true) {
         let Some((begin, rollback, release)) = savepoint(d) else {
             return Err(Error::Database(
                 "há uma transação aberta nesta conexão e este banco não tem SAVEPOINT: faça COMMIT ou ROLLBACK no editor antes de gravar".into(),
@@ -397,6 +426,22 @@ pub async fn tx_open(s: &mut dyn Session, d: DriverKind, no_tx: bool) -> Result<
         return Ok(TxMode::Sql(begin, commit, rollback));
     }
     Ok(if s.tx_begin().await? { TxMode::Driver } else { TxMode::None })
+}
+
+/// MySQL sem como saber se há transação (usuário sem acesso ao performance_schema e
+/// sem PROCESS): cria o SAVEPOINT da gravação e volta até ele. Dentro de uma transação
+/// (ou com autocommit=0) o ROLLBACK TO funciona e o SAVEPOINT continua valendo: a
+/// gravação segue nele, sem START TRANSACTION (que faria COMMIT implícito do usuário).
+/// Fora de transação o SAVEPOINT some com o autocommit e o ROLLBACK TO dá erro 1305:
+/// `None`, e o caminho normal (START TRANSACTION) é seguro.
+async fn mysql_probe(s: &mut dyn Session, d: DriverKind) -> Result<Option<TxMode>> {
+    let Some((begin, rollback, release)) = savepoint(d) else { return Ok(None) };
+    s.execute(begin, None).await?;
+    match s.execute(rollback, None).await {
+        Ok(_) => Ok(Some(TxMode::Savepoint(begin, rollback, release))),
+        Err(e) if e.is_connection_lost() => Err(e),
+        Err(_) => Ok(None),
+    }
 }
 
 /// Fecha a proteção: `ok` confirma (COMMIT, ou só libera o SAVEPOINT), senão desfaz
@@ -506,6 +551,20 @@ mod tests {
         ]);
         assert_eq!(s.iter().map(|x| x.expect_one).collect::<Vec<_>>(), [true, true, false]);
         assert!(script(&s).ends_with("'o''k');\n"));
+    }
+
+    #[test]
+    fn end_user_tx_por_banco() {
+        // B1: fechar a última aba / desconectar com transação aberta
+        for d in [DriverKind::Postgres, DriverKind::Sqlite, DriverKind::MySql, DriverKind::MariaDb] {
+            assert_eq!(end_user_tx(d, true), Some("COMMIT"));
+            assert_eq!(end_user_tx(d, false), Some("ROLLBACK"));
+        }
+        // SQL Server: BEGIN TRAN aninhado; COMMIT até zerar o @@TRANCOUNT
+        assert_eq!(end_user_tx(DriverKind::MsSql, true), Some("WHILE @@TRANCOUNT > 0 COMMIT TRANSACTION"));
+        assert_eq!(end_user_tx(DriverKind::MsSql, false), Some("IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION"));
+        // Db2 for i: autocommit (*NONE), sem transação do usuário a encerrar
+        assert_eq!(end_user_tx(DriverKind::Db2i, true), None);
     }
 
     #[test]
@@ -643,6 +702,10 @@ mod tests {
         }
     }
 
+    const SP: &str = "SAVEPOINT rustql_grid_sp_7c41e9";
+    const SP_BACK: &str = "ROLLBACK TO SAVEPOINT rustql_grid_sp_7c41e9";
+    const SP_REL: &str = "RELEASE SAVEPOINT rustql_grid_sp_7c41e9";
+
     #[test]
     fn apply_respects_user_transaction() {
         let st = |sql: &str| EditStatement { sql: sql.into(), expect_one: true };
@@ -656,23 +719,37 @@ mod tests {
         let (r, log) = run(DriverKind::Postgres, Some(false), None);
         assert!(!r.unwrap().in_user_tx);
         assert_eq!(log, ["BEGIN", "UPDATE a", "UPDATE b", "COMMIT"]);
-        // driver não sabe (None): igual
-        let (_, log) = run(DriverKind::MySql, None, None);
-        assert_eq!(log, ["START TRANSACTION", "UPDATE a", "UPDATE b", "COMMIT"]);
+        // driver não sabe (None), PG: igual
+        let (_, log) = run(DriverKind::Postgres, None, None);
+        assert_eq!(log, ["BEGIN", "UPDATE a", "UPDATE b", "COMMIT"]);
+        // K3: MySQL sem saber e fora de transação: o SAVEPOINT de teste some no autocommit
+        // (ROLLBACK TO falha com 1305) e aí o START TRANSACTION é seguro
+        let (_, log) = run(DriverKind::MySql, None, Some("ROLLBACK TO"));
+        assert_eq!(log, [SP, SP_BACK, "START TRANSACTION", "UPDATE a", "UPDATE b", "COMMIT"]);
+        // K3: MySQL sem saber e DENTRO da transação do usuário: grava no SAVEPOINT, sem
+        // START TRANSACTION (COMMIT implícito) nem COMMIT
+        let (r, log) = run(DriverKind::MySql, None, None);
+        assert!(r.unwrap().in_user_tx);
+        assert_eq!(log, [SP, SP_BACK, "UPDATE a", "UPDATE b", SP_REL]);
+        let (r, log) = run(DriverKind::MariaDb, None, Some("UPDATE b"));
+        assert!(r.unwrap_err().to_string().contains("continua pendente"));
+        assert_eq!(log, [SP, SP_BACK, "UPDATE a", "UPDATE b", SP_BACK, SP_REL]);
         // transação aberta no editor: SAVEPOINT, sem COMMIT
         let (r, log) = run(DriverKind::MySql, Some(true), None);
         let r = r.unwrap();
         assert!(r.in_user_tx && r.transactional);
-        assert_eq!(log, ["SAVEPOINT rustql_grid", "UPDATE a", "UPDATE b", "RELEASE SAVEPOINT rustql_grid"]);
+        assert_eq!(log, [SP, "UPDATE a", "UPDATE b", SP_REL]);
         // falha: volta só até o SAVEPOINT, sem ROLLBACK da transação do usuário
         let (r, log) = run(DriverKind::Postgres, Some(true), Some("UPDATE b"));
         let e = r.unwrap_err().to_string();
         assert!(e.contains("nada foi gravado") && e.contains("continua pendente"), "{e}");
-        assert_eq!(log, ["SAVEPOINT rustql_grid", "UPDATE a", "UPDATE b", "ROLLBACK TO SAVEPOINT rustql_grid", "RELEASE SAVEPOINT rustql_grid"]);
+        assert_eq!(log, [SP, "UPDATE a", "UPDATE b", SP_BACK, SP_REL]);
         assert!(!log.iter().any(|l| l == "ROLLBACK" || l == "COMMIT"));
         // SQL Server: SAVE TRANSACTION / ROLLBACK TRANSACTION nome, sem release
         let (_, log) = run(DriverKind::MsSql, Some(true), Some("UPDATE a"));
-        assert_eq!(log, ["SAVE TRANSACTION rustql_grid", "UPDATE a", "ROLLBACK TRANSACTION rustql_grid"]);
+        assert_eq!(log, ["SAVE TRANSACTION rustql_grid_sp_7c41e9", "UPDATE a", "ROLLBACK TRANSACTION rustql_grid_sp_7c41e9"]);
+        // nome improvável (um SAVEPOINT rustql_grid do usuário não é mais destruído)
+        assert!(savepoint(DriverKind::MySql).unwrap().0.ends_with(GRID_SAVEPOINT) && GRID_SAVEPOINT.len() <= 32);
         // sem transação do usuário e falha: ROLLBACK completo
         let (r, log) = run(DriverKind::Sqlite, Some(false), Some("UPDATE a"));
         assert!(r.unwrap_err().to_string().ends_with("(nada foi gravado)"));

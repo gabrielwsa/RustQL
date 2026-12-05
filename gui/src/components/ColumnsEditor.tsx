@@ -1,6 +1,6 @@
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
-import { useEffect, useMemo, useState } from "react";
-import { api, ConnectionConfig } from "../api";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { ConnectionConfig } from "../api";
 import { Entity, EntityColumn } from "../entity/api";
 import { t, pl } from "../i18n";
 import { ColumnDef, DdlOp, joinScript, objectsApi, TypeInfo } from "../objects/api";
@@ -95,36 +95,55 @@ export default function ColumnsEditor({ conn, ent, onApplied }: Props) {
   const [genErr, setGenErr] = useState<string | null>(null);
   const [runErr, setRunErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  /** instruções de cada operação (mesma ordem de `ops`) */
+  const [opStmts, setOpStmts] = useState<string[][]>([]);
+  // aplicou só parte (sem transação): ao recarregar, as pendências que não rodaram
+  // voltam por cima da estrutura nova, com o erro
+  const pending = useRef<{ rows: Row[]; keys: Set<string>; err: string } | null>(null);
 
   useEffect(() => { objectsApi.types(drv).then(setTypes, () => setTypes([])); }, [drv]);
-  useEffect(() => { setRows(ent.columns.map((c) => fromEntity(c, drv))); setRunErr(null); }, [ent, drv]);
+  useEffect(() => {
+    const fresh = ent.columns.map((c) => fromEntity(c, drv));
+    const p = pending.current;
+    pending.current = null;
+    if (!p) { setRows(fresh); setRunErr(null); return; }
+    const out = fresh.map((f) => {
+      const o = p.rows.find((r) => r.orig && p.keys.has(r.key) && r.orig.name === f.orig!.name);
+      return o ? { ...f, cur: o.drop ? f.cur : { ...o.cur }, drop: o.drop } : f;
+    });
+    for (const r of p.rows) if (!r.orig && p.keys.has(r.key)) out.push(r);
+    setRows(out);
+    setRunErr(p.err);
+  }, [ent, drv]);
 
   const schema = ent.schema ?? null;
   const table = ent.name;
 
-  // operações na ordem: excluir, alterar, adicionar
-  const ops = useMemo((): DdlOp[] => {
+  // operações na ordem: excluir, alterar, adicionar (opKeys: a linha de cada uma)
+  const [ops, opKeys] = useMemo((): [DdlOp[], string[]] => {
     const out: DdlOp[] = [];
-    for (const r of rows) if (r.orig && r.drop) out.push({ op: "drop_column", schema, table, column: r.orig.name, cascade: false });
+    const keys: string[] = [];
+    for (const r of rows) if (r.orig && r.drop) { out.push({ op: "drop_column", schema, table, column: r.orig.name, cascade: false }); keys.push(r.key); }
     for (const r of rows) if (r.orig && !r.drop && !same(r.cur, r.orig)) {
       out.push({ op: "alter_column", schema, table, from: r.orig, to: r.cur, from_type: r.rawType ?? null, extra: r.extra ?? null,
         from_charset: r.charset ?? null, from_collation: r.collation ?? null, generation_expr: r.genExpr ?? null });
+      keys.push(r.key);
     }
-    for (const r of rows) if (!r.orig && !r.drop && r.cur.name.trim()) out.push({ op: "add_column", schema, table, column: r.cur });
-    return out;
+    for (const r of rows) if (!r.orig && !r.drop && r.cur.name.trim()) { out.push({ op: "add_column", schema, table, column: r.cur }); keys.push(r.key); }
+    return [out, keys];
   }, [rows, schema, table]);
 
   // script ao vivo
   useEffect(() => {
-    if (!ops.length) { setStmts([]); setGenErr(null); return; }
+    if (!ops.length) { setStmts([]); setOpStmts([]); setGenErr(null); return; }
     let alive = true;
     const h = setTimeout(async () => {
       try {
-        const all: string[] = [];
-        for (const op of ops) all.push(...(await objectsApi.script(conn.id, op)));
-        if (alive) { setStmts(all); setGenErr(null); }
+        const per: string[][] = [];
+        for (const op of ops) per.push(await objectsApi.script(conn.id, op));
+        if (alive) { setStmts(per.flat()); setOpStmts(per); setGenErr(null); }
       } catch (e) {
-        if (alive) { setStmts([]); setGenErr(String(e)); }
+        if (alive) { setStmts([]); setOpStmts([]); setGenErr(String(e)); }
       }
     }, 150);
     return () => { alive = false; clearTimeout(h); };
@@ -139,7 +158,8 @@ export default function ColumnsEditor({ conn, ent, onApplied }: Props) {
     return { ...r, cur };
   }));
   const addRow = () => {
-    const ty = types[0];
+    // B6: coluna nova nasce texto (aceita padrão numérico ou texto), não integer
+    const ty = types.find((x) => x.name.toLowerCase() === (isLite ? "text" : "varchar")) ?? types[0];
     setRows((rs) => [...rs, {
       key: `new-${Date.now()}`, orig: null, drop: false, pk: false,
       cur: { name: "", data_type: ty?.name ?? "", params: ty?.default_params ?? "", suffix: null, nullable: true, default: null, pk: false, comment: null },
@@ -160,14 +180,26 @@ export default function ColumnsEditor({ conn, ent, onApplied }: Props) {
     } else if (drops && !(await ask(t.objConfirmDrop + `\n\n${script}`, true))) return;
     setBusy(true);
     setRunErr(null);
-    let done = 0;
+    // B5: o backend roda numa transação (PG/SQLite/SQL Server) ou para no 1º erro
+    // (MySQL/Db2); o erro sempre aparece e o que não rodou continua pendente
+    const run = stmts, per = opStmts, keys = opKeys;
     try {
-      for (const st of stmts) { await api.execute(conn.id, st, null); done++; }
-      toast(t.ceApplied.replace("{0}", String(done)));
-      onApplied();
+      const r = await objectsApi.apply(conn.id, run);
+      if (!r.error) {
+        toast(t.ceApplied.replace("{0}", String(r.done)) + (r.in_user_tx ? ` (${t.geInUserTx})` : ""));
+        onApplied();
+      } else if (!r.done) {
+        setRunErr(r.error);
+      } else {
+        // parte aplicada: operações que rodaram inteiras saem das pendências
+        let n = 0;
+        const left = new Set<string>();
+        per.forEach((s, i) => { n += s.length; if (n > r.done) left.add(keys[i]); });
+        pending.current = { rows, keys: left, err: `${r.error}\n(${t.objPartial})` };
+        onApplied();
+      }
     } catch (e) {
-      setRunErr(stmts.length > 1 ? `${t.objStmtFailed} ${done + 1}/${stmts.length}${done ? ` (${t.objPartial})` : ""}:\n${e}` : String(e));
-      if (done) onApplied();
+      setRunErr(String(e));
     } finally {
       setBusy(false);
     }

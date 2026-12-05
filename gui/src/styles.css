@@ -705,3 +705,11 @@ body.erd-dragging, body.erd-dragging * { cursor: grabbing !important; user-selec
 .changelog-dlg { width: min(720px, 90vw); }
 .changelog-dlg h3 { margin: 0 0 10px; }
 .about-news { display: inline-flex; align-items: center; gap: 6px; }
+/* Ctrl+A fora de campo não seleciona a interface inteira: o chrome não é selecionável;
+   texto continua selecionável em editores, campos, mensagens/erros, log e DDL */
+body { user-select: none; -webkit-user-select: none; }
+input, textarea, [contenteditable], .cm-content, .cm-content *, pre, code, .log, .msg, .confirm-text,
+.alert-detail, .df-err, .grid-err .ge-msg, .vp-json, table:not(.grid) td { user-select: text; -webkit-user-select: text; }
+.history-list td { user-select: none; -webkit-user-select: none; }
+/* ícone do editor de entidade na aba: antes do schema */
+.tab .tab-ic { display: inline-block; width: 1.4em; }

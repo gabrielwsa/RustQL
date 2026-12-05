@@ -35,7 +35,12 @@ export type DdlOp =
 export const objectsApi = {
   types: (driver: DriverKind) => invoke<TypeInfo[]>("ddl_types", { driver }),
   script: (connId: string, op: DdlOp) => invoke<string[]>("ddl_script", { connId, op }),
+  /** roda o script: transação onde o DDL é transacional, senão para no 1º erro */
+  apply: (connId: string, stmts: string[]) => invoke<ScriptRun>("ddl_apply", { connId, stmts }),
 };
+
+/** espelha core::ddlgen::ScriptRun */
+export interface ScriptRun { done: number; total: number; transactional: boolean; in_user_tx: boolean; error: string | null }
 
 /** bancos com gerador de DDL (core::ddlgen) */
 export const ddlSupported = (d: DriverKind) => ["postgres", "mysql", "mariadb", "sqlite", "db2i"].includes(d);

@@ -1,7 +1,9 @@
 //! SQL Server via tiberius (TDS puro em Rust, TLS por rustls).
 //!
-//! Navegador: só o banco da conexão (`database`, padrão o do login);
-//! `[]` -> schemas, `[schema]` -> pastas, `[schema, "tables", t]` -> colunas/índices.
+//! Navegador: o banco da conexão (`database`, padrão o do login) na raiz;
+//! `[]` -> schemas + os outros bancos do servidor, `[schema]` -> pastas,
+//! `[schema, "tables", t]` -> colunas/índices; `[banco, ...]` -> o mesmo dentro do
+//! outro banco (`USE` só durante a leitura do catálogo, ver [`MsSession::other_db`]).
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,7 +22,7 @@ use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
-use crate::common::{base64, folder, folders, obj, wants_more};
+use crate::common::{base64, folder, folders, obj, page_size, wants_more};
 
 type Conn = Client<Compat<TcpStream>>;
 
@@ -139,15 +141,19 @@ struct Opened {
 }
 
 fn ms_err(e: tiberius::error::Error) -> Error {
+    use tiberius::error::Error as E;
     match e {
-        tiberius::error::Error::Server(t) => {
+        E::Server(t) => {
             let mut s = format!("Msg {}, Nível {}, Estado {}", t.code(), t.class(), t.state());
             if !t.procedure().is_empty() {
                 s.push_str(&format!(", Procedimento {}", t.procedure()));
             }
             s.push_str(&format!(", Linha {}: {}", t.line(), t.message()));
-            Error::Database(s)
+            // nível 20+ é fatal: o servidor fecha a conexão (596 = sessão em KILL)
+            if t.code() == 596 || t.class() >= 20 { Error::ConnectionLost(s) } else { Error::Database(s) }
         }
+        // socket/TLS quebrado: a sessão acabou
+        e @ (E::Io { .. } | E::Tls(_)) => Error::ConnectionLost(e.to_string()),
         e => Error::Database(e.to_string()),
     }
 }
@@ -203,6 +209,32 @@ impl MsSession {
 
     async fn pairs(&mut self, sql: &str, params: &[&str]) -> Result<Vec<(String, Option<String>)>> {
         Ok(self.rows(sql, params).await?.iter().map(|r| (txt(&r[0]).unwrap_or_default(), r.get(1).and_then(txt))).collect())
+    }
+
+    /// `x` (1º nível de um caminho do navegador) é OUTRO banco do servidor e não um
+    /// schema do banco atual? (schema ganha no empate: os caminhos de sempre não mudam)
+    async fn other_db(&mut self, x: &str) -> Result<bool> {
+        let r = self.rows(
+            "SELECT CAST(CASE WHEN SCHEMA_ID(@P1) IS NULL AND DB_ID(@P1) IS NOT NULL AND DB_ID(@P1) <> DB_ID() \
+             THEN 1 ELSE 0 END AS int)",
+            &[x],
+        ).await?;
+        Ok(r.first().is_some_and(|r| r[0] == Value::Int(1)))
+    }
+
+    /// Troca o banco da sessão (`USE`, em lote simples: dentro do sp_executesql o USE
+    /// valeria só lá dentro). Devolve o banco de antes, para voltar com [`Self::use_db`].
+    async fn use_db(&mut self, db: &str) -> Result<String> {
+        let before = self.rows("SELECT DB_NAME()", &[]).await?.first().and_then(|r| txt(&r[0])).unwrap_or_default();
+        let s = self.c()?.simple_query(format!("USE {}", q(db))).await.map_err(ms_err)?;
+        s.into_results().await.map_err(ms_err)?;
+        Ok(before)
+    }
+
+    /// Schemas do banco atual; schemas das roles fixas (db_owner…) só poluem a árvore.
+    async fn schemas(&mut self) -> Result<Vec<DbObject>> {
+        let v = self.pairs("SELECT name, NULL FROM sys.schemas WHERE name NOT LIKE 'db[_]%' ORDER BY name", &[]).await?;
+        Ok(v.into_iter().map(|(n, d)| obj(n, ObjectKind::Schema, true, d)).collect())
     }
 
     /// object_id e tipo (U, V, P, FN…) de schema.nome.
@@ -795,6 +827,8 @@ impl Session for MsSession {
         {
             return Err(Error::Database(format!("conexão somente leitura: {w} não é permitido (só SELECT/WITH)")));
         }
+        // limite 0 = 1 linha (ver `page_size`)
+        let fetch_size = fetch_size.map(page_size);
         // SELECT com limite: cursor de API, para "buscar mais" continuar de onde parou
         // (TOP numérico dentro do limite já basta: o resultado cabe numa página)
         if let Some(f) = fetch_size
@@ -806,12 +840,24 @@ impl Session for MsSession {
                 return Ok(self.keep(ran).await);
             }
         }
+        // UNION/EXCEPT/INTERSECT sem cursor: com o limite por fora o servidor para no
+        // limite em vez de mandar tudo para ser lido e descartado. Se o servidor não aceitar
+        // a tabela derivada (coluna sem nome ou repetida, ORDER BY por expressão), vale o
+        // texto original
+        if let Some(f) = fetch_size
+            && let Some(u) = union_top(sql, f as u64 + 1)
+        {
+            match self.guarded(Job::Run(&u, fetch_size)).await {
+                Err(Error::Database(m)) if m.starts_with("Msg ") => {}
+                r => return Ok(r?.res),
+            }
+        }
         Ok(self.guarded(Job::Run(sql, fetch_size)).await?.res)
     }
 
     async fn fetch_more(&mut self, cursor: u64, n: usize) -> Result<Option<QueryResult>> {
         let Some(o) = self.cursors.remove(&cursor) else { return Ok(None) };
-        let ran = self.guarded(Job::Fetch(o, n)).await?;
+        let ran = self.guarded(Job::Fetch(o, page_size(n))).await?;
         if ran.skip {
             return Ok(None);
         }
@@ -836,9 +882,27 @@ impl Session for MsSession {
     async fn children(&mut self, parent: &ObjectPath) -> Result<Vec<DbObject>> {
         let p: Vec<&str> = parent.iter().map(String::as_str).collect();
         let to = |v: Vec<(String, Option<String>)>, kind, kids| v.into_iter().map(|(n, d)| obj(n, kind, kids, d)).collect::<Vec<_>>();
+        // B13: os outros bancos do servidor, navegáveis dentro do mesmo caminho
+        if let [db, rest @ ..] = parent.as_slice()
+            && self.other_db(db).await?
+        {
+            let back = self.use_db(db).await?;
+            let r = if rest.is_empty() { self.schemas().await } else { self.children(&rest.to_vec()).await };
+            let restored = self.use_db(&back).await;
+            return r.and_then(|v| restored.map(|_| v));
+        }
         Ok(match p.as_slice() {
-            // schemas das roles fixas (db_owner…) só poluem a árvore
-            [] => to(self.pairs("SELECT name, NULL FROM sys.schemas WHERE name NOT LIKE 'db[_]%' ORDER BY name", &[]).await?, ObjectKind::Schema, true),
+            // schemas do banco da conexão e, depois, os outros bancos que o login acessa
+            [] => {
+                let mut v = self.schemas().await?;
+                let dbs = self.pairs(
+                    "SELECT name, NULL FROM sys.databases WHERE database_id <> DB_ID() AND state = 0 \
+                     AND HAS_DBACCESS(name) = 1 ORDER BY name",
+                    &[],
+                ).await?;
+                v.extend(to(dbs, ObjectKind::Database, true));
+                v
+            }
             [_] => folders(&[folder::TABLES, folder::VIEWS, folder::FUNCTIONS, folder::PROCEDURES, folder::SEQUENCES]),
             [s, folder::TABLES] => to(self.pairs(TABLES_SQL, &[s]).await?, ObjectKind::Table, true),
             [s, folder::VIEWS] => to(self.pairs(&objs_sql("'V'"), &[s]).await?, ObjectKind::View, true),
@@ -854,6 +918,15 @@ impl Session for MsSession {
     }
 
     async fn ddl(&mut self, path: &ObjectPath) -> Result<String> {
+        if let [db, rest @ ..] = path.as_slice()
+            && !rest.is_empty()
+            && self.other_db(db).await?
+        {
+            let back = self.use_db(db).await?;
+            let r = self.ddl(&rest.to_vec()).await;
+            let restored = self.use_db(&back).await;
+            return r.and_then(|v| restored.map(|_| v));
+        }
         let p: Vec<&str> = path.iter().map(String::as_str).collect();
         match p.as_slice() {
             [s, folder::TABLES, t, ..] => self.table_ddl(s, t).await,
@@ -880,6 +953,15 @@ impl Session for MsSession {
     }
 
     async fn entity(&mut self, path: &ObjectPath) -> Result<Entity> {
+        if let [db, rest @ ..] = path.as_slice()
+            && rest.len() >= 3
+            && self.other_db(db).await?
+        {
+            let back = self.use_db(db).await?;
+            let r = self.entity(&rest.to_vec()).await;
+            let restored = self.use_db(&back).await;
+            return r.and_then(|v| restored.map(|_| v));
+        }
         let (s, t) = match path.as_slice() {
             [s, f, t, ..] if f == folder::TABLES || f == folder::VIEWS => (s.clone(), t.clone()),
             _ => return Err(Error::Database("editor de entidade só para tabelas e views".into())),
@@ -1187,7 +1269,8 @@ fn cell(d: ColumnData<'static>, t: ColumnType) -> Value {
         ColumnData::I64(v) => opt(v.map(Int)),
         // real: pelo texto do f32 (0.1, não 0.10000000149011612)
         ColumnData::F32(v) => opt(v.map(|x| x.to_string().parse().map(Float).unwrap_or(Float(x as f64)))),
-        // money chega como f64 (valor/10⁴); com 4 casas o texto é exato até ~9·10¹¹
+        // money/smallmoney vêm exatos como Numeric (vendor/tiberius); f64 só se um dia
+        // vier da biblioteca original (exato até ~9·10¹¹ com 4 casas)
         ColumnData::F64(v) if matches!(t, ColumnType::Money | ColumnType::Money4) => opt(v.map(|x| Text(format!("{x:.4}")))),
         ColumnData::F64(v) => opt(v.map(Float)),
         ColumnData::Bit(v) => opt(v.map(Bool)),
@@ -1421,6 +1504,34 @@ fn cursor_select(sql: &str) -> Option<&str> {
     Some(sql[..end].trim_end())
 }
 
+/// SELECT com UNION/EXCEPT/INTERSECT no nível de cima (o cursor de API não aceita e
+/// `TOP` num ramo só limitaria aquele ramo): `SELECT TOP (n) * FROM (<união>) AS x`,
+/// com o ORDER BY final da união levado para fora e o WITH mantido na frente. `None`
+/// sem operador de conjunto ou com OFFSET/OPTION/FOR no fim (não dá para mover).
+fn union_top(sql: &str, n: u64) -> Option<String> {
+    let body = cursor_select(sql)?;
+    let t = tokens(body);
+    let w = |i: usize| t.get(i).map_or("", |x| x.t.as_str());
+    let top0 = |x: &Tok, ws: &[&str]| x.depth == 0 && ws.contains(&x.t.as_str());
+    let last_set = t.iter().rposition(|x| top0(x, &["UNION", "EXCEPT", "INTERSECT"]))?;
+    if t.iter().any(|x| top0(x, &["OFFSET", "OPTION", "FOR"])) {
+        return None;
+    }
+    let sel = match w(0) {
+        "SELECT" => 0,
+        "WITH" => t.iter().position(|x| top0(x, &["SELECT"]))?,
+        _ => return None,
+    };
+    let start = t[sel].start;
+    let order = (last_set..t.len()).find(|&i| top0(&t[i], &["ORDER"]) && w(i + 1) == "BY").map(|i| t[i].start);
+    let (core, tail) = match order {
+        Some(o) => (&body[start..o], &body[o..]),
+        None => (&body[start..], ""),
+    };
+    let tail = if tail.is_empty() { String::new() } else { format!(" {tail}") };
+    Some(format!("{}SELECT TOP ({n}) * FROM (\n{}\n) AS __dbviwear_u{tail}", &body[..start], core.trim_end()))
+}
+
 /// O lote altera linhas (INSERT/UPDATE/DELETE/MERGE em qualquer ponto: `SET NOCOUNT ON;
 /// UPDATE`, `IF ... UPDATE`) e pode receber um `SELECT @@ROWCOUNT` no fim? Não em
 /// CREATE/ALTER (procedure, view, trigger e function têm de ser o lote inteiro).
@@ -1432,28 +1543,14 @@ fn dml_words(sql: &str) -> usize {
     words(sql).iter().filter(|x| matches!(x.as_str(), "INSERT" | "UPDATE" | "DELETE" | "MERGE")).count()
 }
 
-/// Somente leitura é checado aqui (o SQL Server não tem sessão read-only):
-/// o lote tem de começar com SELECT/WITH e não conter, em ponto nenhum fora de
-/// strings/comentários/[identificadores], palavras que alteram dados, estado do
-/// servidor ou executam código. Conservador: pode recusar lotes inofensivos.
+/// Somente leitura é checado aqui (o SQL Server não tem sessão read-only): o mesmo
+/// classificador do perfil (`sql::write_word`): o lote tem de começar com SELECT/WITH
+/// e não conter, em ponto nenhum fora de strings/comentários/[identificadores],
+/// palavras que alteram dados, estado do servidor ou executam código, inclusive
+/// coladas a literais (`1.e0delete`, `$1delete`). Conservador: pode recusar lotes inofensivos.
 fn read_only_check(sql: &str) -> std::result::Result<(), String> {
-    const DENY: [&str; 40] = [
-        "INSERT", "UPDATE", "DELETE", "MERGE", "INTO", "CREATE", "ALTER", "DROP", "TRUNCATE", "EXEC", "EXECUTE",
-        "GRANT", "REVOKE", "DENY", "BULK", "DBCC", "BACKUP", "RESTORE", "KILL", "SHUTDOWN", "RECONFIGURE",
-        "OPENQUERY", "OPENROWSET", "OPENDATASOURCE", "USE",
-        // DISABLE/ENABLE TRIGGER, CHECKPOINT, texto/imagem legados, Service Broker,
-        // assinatura de módulos, troca de contexto de segurança, cursores de escrita
-        "DISABLE", "ENABLE", "CHECKPOINT", "UPDATETEXT", "WRITETEXT", "RECEIVE", "SEND", "CONVERSATION",
-        "ADD", "SETUSER", "REVERT", "MOVE", "GET", "WAITFOR", "OPENXML",
-    ];
-    let w = words(sql);
-    match w.first().map(String::as_str) {
-        Some("SELECT" | "WITH") => {}
-        Some(x) => return Err(x.to_string()),
-        None => return Ok(()),
-    }
-    match w.iter().find(|x| DENY.contains(&x.as_str())) {
-        Some(x) => Err(x.clone()),
+    match dbviwear_core::sql::write_word(sql, Some(DriverKind::MsSql), &[]) {
+        Some(w) => Err(w),
         None => Ok(()),
     }
 }
@@ -1503,6 +1600,25 @@ mod tests {
     }
 
     #[test]
+    fn union_top_rules() {
+        let u = |s: &str| union_top(s, 201);
+        assert_eq!(u("select a from t union all select a from u").as_deref(),
+            Some("SELECT TOP (201) * FROM (\nselect a from t union all select a from u\n) AS __dbviwear_u"));
+        // ORDER BY final da união vai para fora; o WITH fica na frente
+        assert_eq!(u("with c as (select 1 a) select a from c union select a from t order by a desc;").as_deref(),
+            Some("with c as (select 1 a) SELECT TOP (201) * FROM (\nselect a from c union select a from t\n) AS __dbviwear_u order by a desc"));
+        // ORDER BY dentro de um ramo entre parênteses não é o da união
+        assert_eq!(u("select a from (select top 5 a from t order by a) x except select 1").as_deref(),
+            Some("SELECT TOP (201) * FROM (\nselect a from (select top 5 a from t order by a) x except select 1\n) AS __dbviwear_u"));
+        for s in [
+            "select a from t", "select a from t union select 1 order by 1 offset 0 rows", "select 1 union select 2 option (recompile)",
+            "select 1 union select 2 for xml auto", "select * into x from t union select * from u", "exec p", "select 1; select 2 union select 3",
+        ] {
+            assert_eq!(u(s), None, "{s}");
+        }
+    }
+
+    #[test]
     fn cursor_select_rules() {
         assert_eq!(cursor_select("select * from t where a = 'x;' order by 1 ; -- fim"), Some("select * from t where a = 'x;' order by 1"));
         assert_eq!(cursor_select("with c as (select 1 a) select a from c union all select 2"), Some("with c as (select 1 a) select a from c union all select 2"));
@@ -1535,5 +1651,11 @@ mod tests {
         assert_eq!(read_only_check("select 1 dbcc checkident('t', reseed, 0)"), Err("DBCC".into()));
         assert_eq!(read_only_check("select 1 kill 52"), Err("KILL".into()));
         assert!(read_only_check("select 'disable trigger' as [enable], dateadd(day, 1, getdate()) /* checkpoint */").is_ok());
+        // K1: literal numérico/money colado à palavra
+        for s in ["select 1.e0delete from dbo.t where id=1", "select 1e0delete from t", "select 1.e0update t set id=40", "select 1.e0drop table t", "select $1delete from t"] {
+            assert!(read_only_check(s).is_err(), "{s}");
+        }
+        assert_eq!(read_only_check("select 1 commit"), Err("COMMIT".into()));
+        assert_eq!(read_only_check("select next value for s"), Err("NEXT".into()));
     }
 }

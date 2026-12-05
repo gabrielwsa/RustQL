@@ -11,7 +11,7 @@ use mysql_async::consts::ColumnType as CT;
 use mysql_async::prelude::*;
 use mysql_async::{Conn, Opts, OptsBuilder};
 
-use crate::common::{PageDialect, Pagers, base64, folder, folders, obj, page_sql, pageable_sql, wants_more};
+use crate::common::{PageDialect, Pagers, base64, folder, folders, obj, page_size, page_sql, pageable_sql, wants_more};
 
 /// MySQL e MariaDB falam o mesmo protocolo; só muda o rótulo.
 pub struct MyDriver(DriverKind);
@@ -25,10 +25,25 @@ impl MyDriver {
     }
 }
 
+/// Códigos do servidor que encerram a sessão: 1053 servidor desligando, 1152/1927/3169
+/// conexão abortada/morta (KILL), 2006/2013 servidor sumiu/conexão perdida, 4031
+/// desconectado por inatividade (wait_timeout, MySQL 8.0.24+).
+const LOST_CODES: &[u16] = &[1053, 1152, 1927, 2006, 2013, 3169, 4031];
+
 fn my_err(e: mysql_async::Error) -> Error {
+    use mysql_async::{DriverError as D, Error as E};
     match e {
-        mysql_async::Error::Server(s) if s.code == 1317 => Error::Cancelled,
-        mysql_async::Error::Server(s) => Error::Database(format!("ERRO {} ({}): {}", s.code, s.state, s.message)),
+        E::Server(s) if s.code == 1317 => Error::Cancelled,
+        E::Server(s) => {
+            let m = format!("ERRO {} ({}): {}", s.code, s.state, s.message);
+            if LOST_CODES.contains(&s.code) { Error::ConnectionLost(m) } else { Error::Database(m) }
+        }
+        // socket fechado/quebrado; pacote fora de ordem = protocolo dessincronizado
+        // ("Packets out of sync" depois do wait_timeout): a sessão não serve mais
+        e @ (E::Io(_)
+        | E::Driver(D::ConnectionClosed | D::PacketOutOfOrder | D::UnexpectedPacket { .. } | D::BadCompressedPacketHeader)) => {
+            Error::ConnectionLost(e.to_string())
+        }
         e => Error::Database(e.to_string()),
     }
 }
@@ -110,6 +125,24 @@ impl MySession {
 
     async fn pairs(&mut self, sql: &str, params: Vec<String>) -> Result<Vec<(String, Option<String>)>> {
         self.c()?.exec(sql, params).await.map_err(my_err)
+    }
+
+    /// Há transação aberta? Sem consultar catálogo nenhum: um SAVEPOINT fora de transação
+    /// (autocommit) some na hora e o ROLLBACK TO dele dá erro 1305; dentro dela funciona.
+    /// Com autocommit=0 conta como transação (um START TRANSACTION confirmaria o pendente).
+    async fn probe_tx(&mut self) -> Result<Option<bool>> {
+        const SP: &str = "rustql_probe_sp_3e8b1d";
+        let c = self.c()?;
+        c.query_drop(format!("SAVEPOINT {SP}")).await.map_err(my_err)?;
+        match c.query_drop(format!("ROLLBACK TO SAVEPOINT {SP}")).await.map_err(my_err) {
+            Ok(()) => {
+                c.query_drop(format!("RELEASE SAVEPOINT {SP}")).await.map_err(my_err)?;
+                Ok(Some(true))
+            }
+            Err(Error::Database(m)) if m.starts_with("ERRO 1305 ") => Ok(Some(false)),
+            Err(e) if e.is_connection_lost() => Err(e),
+            Err(_) => Ok(None),
+        }
     }
 
     /// Roda o texto (pode ter várias instruções: o editor manda scripts). Mostra o
@@ -218,6 +251,9 @@ impl Session for MySession {
         }
         self.cancel.requested.store(false, Ordering::SeqCst);
         let cancel = self.cancel.clone();
+        // limite 0 = 1 linha (como "buscar mais"): página vazia com cursor faria a tela
+        // pedir de novo sem sair do lugar
+        let fetch_size = fetch_size.map(page_size);
         // SELECT simples com limite: LIMIT fetch+1 no servidor. Sem isso o resto do
         // resultado viria pela rede (ou custaria um KILL QUERY) a cada página
         let mut page = fetch_size.and_then(|f| pageable_sql(sql, PageDialect::MySql).map(|q| (q.to_string(), f)));
@@ -253,7 +289,7 @@ impl Session for MySession {
     /// servidor; outras instruções no meio não atrapalham).
     async fn fetch_more(&mut self, cursor: u64, n: usize) -> Result<Option<QueryResult>> {
         let Some((sql, offset)) = self.pagers.take(cursor) else { return Ok(None) };
-        let n = n.max(1);
+        let n = page_size(n);
         self.cancel.requested.store(false, Ordering::SeqCst);
         let cancel = self.cancel.clone();
         let mut out = self.run(&page_sql(&sql, n, offset), Some(n), &cancel).await?;
@@ -271,7 +307,9 @@ impl Session for MySession {
     async fn in_transaction(&mut self) -> Result<Option<bool>> {
         // MariaDB tem @@in_transaction; o MySQL não expõe o status do protocolo, então
         // vai pelo performance_schema (ligado por padrão no 8.0) e depois pelo InnoDB
-        // (precisa do privilégio PROCESS e só vê a transação depois do 1º acesso)
+        // (precisa do privilégio PROCESS e só vê a transação depois do 1º acesso).
+        // Sem privilégio para nenhum: o teste do SAVEPOINT (`probe_tx`). Conexão caída
+        // é erro, não "não sei" (K7)
         for q in [
             "SELECT @@in_transaction",
             "SELECT COUNT(*) FROM performance_schema.events_transactions_current t \
@@ -279,11 +317,13 @@ impl Session for MySession {
              WHERE h.processlist_id = CONNECTION_ID() AND t.state = 'ACTIVE'",
             "SELECT COUNT(*) FROM information_schema.innodb_trx WHERE trx_mysql_thread_id = CONNECTION_ID()",
         ] {
-            if let Ok(v) = self.c()?.query_first::<i64, _>(q).await {
-                return Ok(v.map(|v| v != 0));
+            match self.c()?.query_first::<i64, _>(q).await.map_err(my_err) {
+                Ok(v) => return Ok(v.map(|v| v != 0)),
+                Err(e) if e.is_connection_lost() => return Err(e),
+                Err(_) => {}
             }
         }
-        Ok(None)
+        self.probe_tx().await
     }
 
     async fn children(&mut self, parent: &ObjectPath) -> Result<Vec<DbObject>> {

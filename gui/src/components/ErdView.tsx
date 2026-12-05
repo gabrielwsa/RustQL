@@ -19,6 +19,8 @@ const HEAD = 30;      // cabeçalho
 const ROW = 22;       // linha de coluna
 const MAX_COLS = 18;  // colunas mostradas por caixa (resto vira "+N")
 const GAP_X = 120, GAP_Y = 40;
+// zoom mínimo: "Caber na tela" precisa caber diagramas grandes (centenas de tabelas)
+const MIN_K = 0.02;
 
 interface Props {
   conn: ConnectionConfig;
@@ -195,7 +197,7 @@ export default function ErdView({ conn, base, focus, isConnected }: Props) {
       const r = el.getBoundingClientRect();
       const mx = e.clientX - r.left, my = e.clientY - r.top;
       setView((v) => {
-        const k = Math.min(2.5, Math.max(0.2, v.k * (e.deltaY < 0 ? 1.12 : 1 / 1.12)));
+        const k = Math.min(2.5, Math.max(MIN_K, v.k * (e.deltaY < 0 ? 1.12 : 1 / 1.12)));
         // zoom em volta do ponteiro
         return { k, x: mx - ((mx - v.x) * k) / v.k, y: my - ((my - v.y) * k) / v.k };
       });
@@ -214,7 +216,7 @@ export default function ErdView({ conn, base, focus, isConnected }: Props) {
       x1 = Math.min(x1, p.x); y1 = Math.min(y1, p.y);
       x2 = Math.max(x2, p.x + W); y2 = Math.max(y2, p.y + boxH(n, keysOnly));
     }
-    const k = Math.min(1.2, Math.max(0.2, Math.min((el.clientWidth - 40) / (x2 - x1), (el.clientHeight - 40) / (y2 - y1))));
+    const k = Math.min(1.2, Math.max(MIN_K, Math.min((el.clientWidth - 40) / (x2 - x1), (el.clientHeight - 40) / (y2 - y1))));
     setView({ k, x: 20 - x1 * k + (el.clientWidth - 40 - (x2 - x1) * k) / 2, y: 20 - y1 * k });
   }, [pos, nodes, keysOnly]);
   // primeira montagem: cabe na tela
@@ -262,7 +264,7 @@ export default function ErdView({ conn, base, focus, isConnected }: Props) {
           </label>
         )}
         <label className="check small"><input type="checkbox" checked={keysOnly} onChange={(e) => setKeysOnly(e.target.checked)} /> {t.erdKeysOnly}</label>
-        <button className="icon" title={t.erdZoomOut} onClick={() => setView((v) => ({ ...v, k: Math.max(0.2, v.k / 1.2) }))}>{"\uf010"}</button>
+        <button className="icon" title={t.erdZoomOut} onClick={() => setView((v) => ({ ...v, k: Math.max(MIN_K, v.k / 1.2) }))}>{"\uf010"}</button>
         <span className="muted small erd-zoom">{Math.round(view.k * 100)}%</span>
         <button className="icon" title={t.erdZoomIn} onClick={() => setView((v) => ({ ...v, k: Math.min(2.5, v.k * 1.2) }))}>{"\uf00e"}</button>
         <button title={t.erdFit} onClick={fit}>{"\uf065"} {t.erdFit}</button>
@@ -397,17 +399,41 @@ function layout(nodes: Map<string, Node>): Map<string, Pos> {
     }
   }
   const pos = new Map<string, Pos>();
-  let bottom = 0;
-  cols.forEach((c, ci) => {
+  // nível com muitas tabelas (esquema estrela) vira grade: quebra em subcolunas na
+  // altura de um diagrama ~16:10 com a área de todas as caixas
+  const h = (k: string) => boxH(nodes.get(k)!, false) + GAP_Y;
+  const area = linked.reduce((s, k) => s + (W + GAP_X) * h(k), 0);
+  const maxH = Math.max(...linked.map(h), 0);
+  const capH = Math.max(maxH, Math.sqrt(area / 1.6));
+  // altura de cada nível já quebrado: nível de uma subcoluna fica centrado nela
+  const split = cols.map((c) => {
+    const sub: string[][] = [[]];
     let y = 0;
     for (const k of c) {
-      pos.set(k, { x: ci * (W + GAP_X), y });
-      y += boxH(nodes.get(k)!, false) + GAP_Y;
+      if (y > 0 && y + h(k) > capH) { sub.push([]); y = 0; }
+      sub[sub.length - 1].push(k);
+      y += h(k);
     }
-    bottom = Math.max(bottom, y);
+    return sub;
   });
+  const fullH = Math.max(0, ...split.flat().map((s) => s.reduce((t, k) => t + h(k), 0)));
+  let bottom = 0, x = 0, levels = 0;
+  for (const sub of split) {
+    if (!sub[0].length) continue;
+    sub.forEach((s, si) => {
+      const colH = s.reduce((t, k) => t + h(k), 0);
+      let y = sub.length === 1 ? Math.max(0, (fullH - colH) / 2) : 0;
+      for (const k of s) {
+        pos.set(k, { x: x + si * (W + GAP_X / 2), y });
+        y += h(k);
+      }
+      bottom = Math.max(bottom, y);
+    });
+    x += sub.length * (W + GAP_X / 2) + GAP_X / 2;
+    levels += sub.length;
+  }
   // soltas: grade embaixo, na largura do diagrama (mínimo 4 colunas)
-  const per = Math.max(4, cols.length);
+  const per = Math.max(4, levels);
   let rowY = linked.length ? bottom + GAP_Y : 0, rowH = 0;
   loose.sort().forEach((k, i) => {
     if (i > 0 && i % per === 0) { rowY += rowH + GAP_Y; rowH = 0; }

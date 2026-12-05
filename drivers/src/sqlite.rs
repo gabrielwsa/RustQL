@@ -8,7 +8,7 @@ use dbviwear_core::{Error, Result};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, InterruptHandle, OpenFlags, params};
 
-use crate::common::{PageDialect, Pagers, base64, folder, folders, obj, page_sql, pageable_sql, wants_more};
+use crate::common::{PageDialect, Pagers, base64, folder, folders, obj, page_size, page_sql, pageable_sql, wants_more};
 
 pub struct SqliteDriver;
 
@@ -131,6 +131,8 @@ impl Session for LiteSession {
     async fn execute(&mut self, sql: &str, fetch_size: Option<usize>) -> Result<QueryResult> {
         let sql_text = sql;
         let sql = sql.to_string();
+        // limite 0 = 1 linha (como "buscar mais"; ver `page_size`)
+        let fetch_size = fetch_size.map(page_size);
         let mut out = self.run(move |c| {
             // changes() é da última INSERT/UPDATE/DELETE, mesmo que a instrução atual
             // seja DDL/BEGIN/VACUUM: só vale se total_changes() andou
@@ -164,7 +166,7 @@ impl Session for LiteSession {
 
     async fn fetch_more(&mut self, cursor: u64, n: usize) -> Result<Option<QueryResult>> {
         let Some((sql, offset)) = self.pagers.take(cursor) else { return Ok(None) };
-        let n = n.max(1);
+        let n = page_size(n);
         let page = page_sql(&sql, n, offset);
         let out = self
             .run(move |c| match c.prepare(&page) {

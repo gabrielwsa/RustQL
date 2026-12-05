@@ -1,5 +1,6 @@
 [workspace]
 members = ["core", "drivers", "gui/src-tauri"]
+exclude = ["vendor"]
 resolver = "3"
 
 [workspace.package]
@@ -13,3 +14,7 @@ opt-level = 3
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# tiberius com money/smallmoney exatos (vendor/tiberius/RUSTQL.md)
+[patch.crates-io]
+tiberius = { path = "vendor/tiberius" }

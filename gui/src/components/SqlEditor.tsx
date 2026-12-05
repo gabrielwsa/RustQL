@@ -128,12 +128,8 @@ export default function SqlEditor(p: Props) {
 
   /** Pede valores para ${var} e :param; null = cancelado. */
   const substitute = async (sqls: string[]): Promise<string[] | null> => {
-    const names: string[] = [];
-    const params: string[] = [];
-    for (const q of sqls) {
-      for (const n of await editorApi.sqlVariables(q)) if (!names.includes(n)) names.push(n);
-      for (const n of await editorApi.sqlParams(q)) if (!params.includes(n)) params.push(n);
-    }
+    // uma chamada só (script de 6000 instruções não faz 12000 chamadas)
+    const [names, params] = await api.sqlPlaceholders(sqls);
     if (names.length === 0 && params.length === 0) return sqls;
     const values = await new Promise<VarsResult | null>((resolve) => setVars({ names, params, resolve }));
     setVars(null);
@@ -586,7 +582,7 @@ export default function SqlEditor(p: Props) {
             dialect={p.conn?.driver ?? null}
             onFetchMore={() => void more(active)}
             onFetchAll={() => run([active.sql], { tab: active.id }, null)}
-            onRefresh={() => run([active.sql], { tab: active.id }, active.fetch)}
+            onRefresh={() => run([active.sql], { tab: active.id }, page() /* volta à 1ª página, mesmo depois de Buscar tudo */)}
           />
         ) : panel === "history" ? (
           <HistoryPanel version={s.histVersion} onInsert={insertText} onError={fail} />

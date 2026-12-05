@@ -18,7 +18,7 @@ use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, Kind, ToSql, Type};
 use tokio_postgres::{AsyncMessage, CancelToken, Client, NoTls, Portal, Row, SimpleQueryMessage, Statement, Transaction};
 
-use crate::common::{base64, folder, folders, obj, wants_more};
+use crate::common::{base64, folder, folders, obj, page_size, wants_more};
 
 pub struct PgDriver;
 
@@ -226,6 +226,9 @@ struct PgOpen {
     /// linha já lida além da página entregue (começa a próxima)
     extra: Vec<Vec<Value>>,
     own: bool,
+    /// SETs que devolvem DateStyle/extra_float_digits/bytea_output do usuário
+    /// (cursor de texto: valem até fechar o cursor; ver [`text_formats`])
+    restore: Option<String>,
 }
 
 enum PgCur {
@@ -285,14 +288,21 @@ impl PgSession {
         let native = stmt.columns().iter().all(|c| native(c.type_()));
         // com limite de linhas, consultas leem só fetch+1 linhas do servidor (portal ou
         // cursor), que exigem transação: a do usuário, se houver, ou uma nossa
-        let limited = fetch.filter(|_| has_cols && CURSORABLE.contains(&kw.as_str()) && state != b'E');
+        // SELECT ... FOR UPDATE/SHARE com cursor aberto seguraria os locks das linhas até
+        // a próxima operação: lê sem cursor (o servidor solta tudo no fim da instrução)
+        let limited = fetch.filter(|_| has_cols && CURSORABLE.contains(&kw.as_str()) && state != b'E' && !locks_rows(sql));
         let portal_path = limited.is_some() && native;
         // transação nossa (BEGIN/COMMIT em volta): somente leitura sempre (impede que um
         // DO/CALL faça COMMIT e continue numa transação de escrita) ou cursor de texto
         let own = state == b'I' && ((ro && !tx_control) || limited.is_some());
         if own && !portal_path {
             client.batch_execute(if ro { "BEGIN READ ONLY" } else { "BEGIN" }).await.map_err(pg_err)?;
+            if limited.is_some() {
+                client.batch_execute(IDLE_GUARD).await.map_err(pg_err)?;
+            }
         }
+        // caminho texto: mesmos formatos do binário (data ISO, float exato, bytea hex)
+        let restore = if has_cols && !native && state != b'E' { text_formats(client).await? } else { None };
         let mut kept: Option<(PgCur, Vec<Value>)> = None;
         let res = if !has_cols {
             let zero = kw == "select" && !format!(" {} ", norm(sql, false)).contains(" into ");
@@ -319,6 +329,15 @@ impl PgSession {
             text_all(client, sql, &stmt, fetch).await
         };
         let got = take(&notices);
+        // cursor de texto guardado: os formatos voltam no release
+        let restore = match (&kept, restore) {
+            (Some((PgCur::Text(_), _)), r) => r,
+            (_, Some(r)) => {
+                let _ = client.batch_execute(&r).await;
+                None
+            }
+            (_, None) => None,
+        };
         // cursor guardado: a transação nossa fica aberta até o próximo pedido (release)
         if own && !portal_path && kept.is_none() {
             match &res {
@@ -334,7 +353,7 @@ impl PgSession {
         if let Some((cur, extra)) = kept {
             self.last_cursor += 1;
             r.cursor = Some(self.last_cursor);
-            self.open = Some(PgOpen { id: self.last_cursor, cur, columns: r.columns.clone(), extra: vec![extra], own: state == b'I' });
+            self.open = Some(PgOpen { id: self.last_cursor, cur, columns: r.columns.clone(), extra: vec![extra], own: state == b'I', restore });
         }
         Ok(r)
     }
@@ -352,6 +371,9 @@ impl PgSession {
             PgCur::Text(_) => "CLOSE dbviwear_cur; RELEASE SAVEPOINT dbviwear_sp",
         };
         let r = if close.is_empty() { Ok(()) } else { c.batch_execute(close).await.map_err(pg_err) };
+        if let Some(restore) = &o.restore {
+            let _ = c.batch_execute(restore).await;
+        }
         take(&self.notices);
         r
     }
@@ -402,6 +424,9 @@ impl PgSession {
                 if !undo.is_empty() {
                     let _ = client.batch_execute(undo).await;
                 }
+                if let Some(restore) = &o.restore {
+                    let _ = client.batch_execute(restore).await;
+                }
                 return Err(e);
             }
         };
@@ -426,6 +451,54 @@ const TX_CONTROL: &[&str] = &["begin", "start", "commit", "end", "rollback", "ab
 /// Instruções que aceitam portal/cursor com limite de linhas.
 const CURSORABLE: &[&str] = &["select", "with", "values", "table"];
 
+/// Transação nossa com cursor aberto entre páginas: um `idle_in_transaction_session_timeout`
+/// curto do servidor derrubaria a CONEXÃO inteira enquanto o usuário olha a página. Só
+/// nela (SET LOCAL, some no COMMIT) sobe para 30 s; a tela fecha o cursor ocioso antes
+/// (`close_idle_cursor`, main.rs). 0 (desligado) ou valor maior ficam como estão.
+const IDLE_GUARD: &str = "SELECT set_config('idle_in_transaction_session_timeout', '30s', true) \
+     WHERE current_setting('idle_in_transaction_session_timeout')::interval BETWEEN '1 ms' AND '30 s'";
+
+/// `SELECT ... FOR UPDATE / NO KEY UPDATE / SHARE / KEY SHARE` (em qualquer nível): trava linhas.
+fn locks_rows(sql: &str) -> bool {
+    let n = format!(" {} ", norm(sql, false));
+    [" for update", " for no key update", " for share", " for key share"].iter().any(|w| n.contains(w))
+}
+
+/// O caminho texto (protocolo simples) sai no formato da sessão; o binário não depende
+/// dela. Para as duas leituras mostrarem o mesmo, durante a leitura em texto a sessão usa
+/// DateStyle ISO (mantendo a ordem DMY/MDY da entrada), extra_float_digits >= 1 (float
+/// exato) e bytea_output hex. Devolve os SETs que voltam ao que o usuário tinha.
+async fn text_formats(c: &Client) -> Result<Option<String>> {
+    let r = c
+        .query_one(
+            "SELECT current_setting('DateStyle'), current_setting('extra_float_digits'), current_setting('bytea_output')",
+            &[],
+        )
+        .await
+        .map_err(pg_err)?;
+    let (ds, efd, bo): (String, String, String) = (r.get(0), r.get(1), r.get(2));
+    let lit = |v: &str| format!("'{}'", v.replace('\'', "''"));
+    let (mut set, mut back) = (String::new(), String::new());
+    if !ds.trim_start().to_ascii_uppercase().starts_with("ISO") {
+        let order = ds.split(',').nth(1).map(str::trim).unwrap_or("MDY");
+        set.push_str(&format!("SET DateStyle = {};", lit(&format!("ISO, {order}"))));
+        back.push_str(&format!("SET DateStyle = {};", lit(&ds)));
+    }
+    if efd.trim().parse::<i32>().is_ok_and(|n| n < 1) {
+        set.push_str("SET extra_float_digits = 3;");
+        back.push_str(&format!("SET extra_float_digits = {};", lit(&efd)));
+    }
+    if bo != "hex" {
+        set.push_str("SET bytea_output = hex;");
+        back.push_str(&format!("SET bytea_output = {};", lit(&bo)));
+    }
+    if set.is_empty() {
+        return Ok(None);
+    }
+    c.batch_execute(&set).await.map_err(pg_err)?;
+    Ok(Some(back))
+}
+
 fn is_multi(e: &tokio_postgres::Error) -> bool {
     // o Display do erro é só "db error"; a mensagem está no DbError
     e.as_db_error()
@@ -449,8 +522,17 @@ fn ro_guard(sql: &str, kw: &str) -> Result<()> {
 fn cols(stmt: &Statement) -> Vec<Column> {
     stmt.columns()
         .iter()
-        .map(|col| Column { name: col.name().to_string(), type_name: col.type_().name().to_string() })
+        .map(|col| Column { name: col.name().to_string(), type_name: type_label(col.type_()) })
         .collect()
+}
+
+/// Nome do tipo como o usuário escreve: array `text[]` (o catálogo chama `_text`).
+/// int2vector/oidvector ficam com o nome próprio.
+fn type_label(ty: &Type) -> String {
+    match ty.kind() {
+        Kind::Array(e) if ty.name().starts_with('_') => format!("{}[]", e.name()),
+        _ => ty.name().to_string(),
+    }
 }
 
 fn finish(columns: Vec<Column>, rows: Vec<Vec<Value>>, fetch: Option<usize>) -> QueryResult {
@@ -505,7 +587,9 @@ async fn read_all(c: &Client, stmt: &Statement, fetch: Option<usize>) -> Result<
 async fn portal(c: &mut Client, stmt: &Statement, fetch: usize, own: bool, ro: bool, notices: &Notices) -> Result<(QueryResult, Option<(Portal, Vec<Value>)>)> {
     let max = i32::try_from(fetch + 1).unwrap_or(i32::MAX);
     let tx = if own {
-        c.build_transaction().read_only(ro).start().await.map_err(pg_err)?
+        let tx = c.build_transaction().read_only(ro).start().await.map_err(pg_err)?;
+        tx.batch_execute(IDLE_GUARD).await.map_err(pg_err)?;
+        tx
     } else {
         let tx = c.transaction().await.map_err(pg_err)?;
         take(notices);
@@ -648,16 +732,27 @@ fn pg_err(e: tokio_postgres::Error) -> Error {
         if let Some(tokio_postgres::error::ErrorPosition::Original(p)) = db.position() {
             s.push_str(&format!("\nPosição: {p}"));
         }
-        return Error::Database(s);
+        return if session_ended(db) { Error::ConnectionLost(s) } else { Error::Database(s) };
     }
     // erros de conexão: a causa raiz é mais útil que "error connecting to server"
     let mut s = e.to_string();
+    let mut io = false;
     let mut src = e.source();
     while let Some(x) = src {
         s = format!("{s}: {x}");
+        io |= x.is::<io::Error>();
         src = x.source();
     }
-    Error::Database(s)
+    // socket fechado/quebrado: a sessão acabou
+    if e.is_closed() || io { Error::ConnectionLost(s) } else { Error::Database(s) }
+}
+
+/// O servidor encerrou a sessão: FATAL/PANIC (o backend sai depois de mandar) ou os
+/// 57P0x (admin_shutdown, crash_shutdown, cannot_connect_now, idle_session_timeout).
+/// Classe 08 com severidade ERROR vem de FDW/dblink (conexão REMOTA): a nossa segue viva.
+fn session_ended(db: &tokio_postgres::error::DbError) -> bool {
+    use tokio_postgres::error::Severity;
+    matches!(db.parsed_severity(), Some(Severity::Fatal | Severity::Panic)) || db.code().code().starts_with("57P0")
 }
 
 const SCHEMA_SQL: &str = "select nspname::text, null::text from pg_namespace \
@@ -697,7 +792,7 @@ impl Session for PgSession {
         cancel.busy.store(true, Ordering::SeqCst);
         let _busy = Busy(&cancel.busy);
         self.release().await?;
-        let r = self.run(sql, fetch_size).await;
+        let r = self.run(sql, fetch_size.map(page_size)).await;
         self.dirty = r.is_err();
         r
     }
@@ -706,7 +801,7 @@ impl Session for PgSession {
         let cancel = self.cancel.clone();
         cancel.busy.store(true, Ordering::SeqCst);
         let _busy = Busy(&cancel.busy);
-        let r = self.more(cursor, n).await;
+        let r = self.more(cursor, page_size(n)).await;
         self.dirty = r.is_err();
         r
     }
@@ -1060,6 +1155,10 @@ fn decode(ty: &Type, raw: &[u8]) -> std::result::Result<Value, BoxErr> {
     use Value::*;
     let ty = base(ty);
     if let Kind::Array(e) = ty.kind() {
+        // int2vector/oidvector: como o servidor imprime (`1 2 3`), não `[0:2]={1,2,3}`
+        if matches!(*ty, Type::INT2_VECTOR | Type::OID_VECTOR) {
+            return Ok(Text(vector_text(e, raw)?));
+        }
         return Ok(Text(array_text(e, raw)?));
     }
     Ok(match *ty {
@@ -1224,6 +1323,27 @@ fn array_text(elem: &Type, raw: &[u8]) -> std::result::Result<String, BoxErr> {
     Ok(out)
 }
 
+/// int2vector/oidvector binário (array de 1 dimensão com limite 0) -> `1 2 3`.
+fn vector_text(elem: &Type, raw: &[u8]) -> std::result::Result<String, BoxErr> {
+    if be_i32(raw, 0)? <= 0 {
+        return Ok(String::new());
+    }
+    let (len, mut pos) = (be_i32(raw, 12)?, 20usize);
+    let mut out = Vec::new();
+    for _ in 0..len {
+        let n = be_i32(raw, pos)?;
+        pos += 4;
+        if n < 0 {
+            out.push("NULL".to_string());
+            continue;
+        }
+        let b = raw.get(pos..pos + n as usize).ok_or("vetor truncado")?;
+        pos += n as usize;
+        out.push(elem_text(elem, b)?);
+    }
+    Ok(out.join(" "))
+}
+
 fn array_walk(dims: &[(i32, i32)], elem: &Type, raw: &[u8], pos: &mut usize, out: &mut String) -> std::result::Result<(), BoxErr> {
     out.push('{');
     for i in 0..dims[0].0 {
@@ -1295,8 +1415,56 @@ fn text_value(ty: Option<&Type>, s: Option<&str>) -> Value {
             Some(Some(b)) => Value::Bytes(base64(&b)),
             _ => text(),
         },
+        // o binário mostra em UTC (`+00`); o texto vem no TimeZone da sessão
+        Type::TIMESTAMPTZ => tstz_utc(s).map(Value::Text).unwrap_or_else(text),
         _ => text(),
     }
+}
+
+/// Dias desde 2000-01-01 de uma data do calendário gregoriano proléptico (ano
+/// astronômico: 1 BC = 0), inverso de [`ymd`].
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468 - 10_957
+}
+
+/// timestamptz no texto ISO do PG (`2024-01-02 10:00:00.5-03`, `-00:10:04`, ` BC`) ->
+/// o mesmo instante em UTC, no formato do caminho binário. `None`: outro formato.
+fn tstz_utc(s: &str) -> Option<String> {
+    let (s, bc) = match s.strip_suffix(" BC") {
+        Some(r) => (r, true),
+        None => (s, false),
+    };
+    let (date, rest) = s.split_once(' ')?;
+    let mut dp = date.splitn(3, '-');
+    let (y, m, d): (i64, i64, i64) = (dp.next()?.parse().ok()?, dp.next()?.parse().ok()?, dp.next()?.parse().ok()?);
+    let at = rest.find(['+', '-'])?;
+    let (time, off) = rest.split_at(at);
+    let mut tp = time.splitn(3, ':');
+    let (hh, mi): (i64, i64) = (tp.next()?.parse().ok()?, tp.next()?.parse().ok()?);
+    let secs = tp.next()?;
+    let (sec, frac) = secs.split_once('.').unwrap_or((secs, ""));
+    let sec: i64 = sec.parse().ok()?;
+    if frac.len() > 6 || !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let us_frac: i64 = if frac.is_empty() { 0 } else { format!("{frac:0<6}").parse().ok()? };
+    let sign = if off.starts_with('-') { -1 } else { 1 };
+    let mut op = off[1..].split(':');
+    let mut east = 0i64;
+    for mult in [3600, 60, 1] {
+        if let Some(x) = op.next() {
+            east += x.parse::<i64>().ok()? * mult;
+        }
+    }
+    let y = if bc { 1 - y } else { y };
+    let us = (days_from_civil(y, m, d) * 86_400 + hh * 3600 + mi * 60 + sec - sign * east) * 1_000_000 + us_frac;
+    Some(fmt_ts(us, "+00"))
 }
 
 fn unhex(s: &str) -> Option<Vec<u8>> {
@@ -1465,6 +1633,31 @@ mod tests {
         assert_eq!(fmt_time(1_500_000), "00:00:01.5");
         assert_eq!(fmt_offset(-12_600), "-03:30");
         assert_eq!(fmt_ts(0, "+00"), "2000-01-01 00:00:00+00");
+    }
+
+    #[test]
+    fn text_path_like_binary() {
+        // timestamptz do caminho texto (TimeZone da sessão) -> UTC como o binário
+        assert_eq!(tstz_utc("2024-01-02 10:00:00-03").as_deref(), Some("2024-01-02 13:00:00+00"));
+        assert_eq!(tstz_utc("2024-01-01 01:30:00.25+05:30").as_deref(), Some("2023-12-31 20:00:00.25+00"));
+        assert_eq!(tstz_utc("2000-01-01 00:00:00+00").as_deref(), Some("2000-01-01 00:00:00+00"));
+        assert_eq!(tstz_utc("1900-01-01 00:00:00-03:06:28").as_deref(), Some("1900-01-01 03:06:28+00"));
+        assert_eq!(tstz_utc("0044-03-15 12:00:00+00 BC").as_deref(), Some("0044-03-15 12:00:00+00 BC"));
+        assert_eq!(tstz_utc("infinity"), None);
+        assert_eq!(tstz_utc("02/01/2024 10:00:00 -03"), None);
+        for d in [-800_000i64, -1, 0, 1, 59, 60, 365, 10_000, 3_000_000] {
+            let (s, bc) = ymd(d);
+            let mut p = s.splitn(3, '-');
+            let (y, m, dd): (i64, i64, i64) = (p.next().unwrap().parse().unwrap(), p.next().unwrap().parse().unwrap(), p.next().unwrap().parse().unwrap());
+            assert_eq!(days_from_civil(if bc { 1 - y } else { y }, m, dd), d);
+        }
+        // FOR UPDATE/SHARE: sem cursor aberto (K8)
+        assert!(locks_rows("select * from t for update"));
+        assert!(locks_rows("SELECT * FROM t\nFOR  NO KEY UPDATE SKIP LOCKED"));
+        assert!(locks_rows("select * from t where id in (select id from u for share)"));
+        assert!(locks_rows("select 1 from t for key share of t"));
+        assert!(!locks_rows("select 'for update' as \"for update\" from t -- for update"));
+        assert!(!locks_rows("select * from t"));
     }
 
     #[test]

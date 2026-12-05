@@ -1,5 +1,6 @@
 //! Gerador de DDL por dialeto: criar / renomear / excluir objetos.
-//! Puro (sem banco): a GUI mostra o script antes de executar.
+//! Puro (sem banco): a GUI mostra o script antes de executar. `run_script` roda
+//! o script do editor de colunas (transação onde o DDL é transacional).
 
 use serde::{Deserialize, Serialize};
 
@@ -929,6 +930,81 @@ impl Ddl {
     }
 }
 
+/// Resultado de [`run_script`]: quantas instruções ficaram valendo e o erro, se houve.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ScriptRun {
+    /// instruções que ficaram gravadas (0 quando a transação foi desfeita)
+    pub done: usize,
+    pub total: usize,
+    /// rodou numa transação (tudo ou nada)
+    pub transactional: bool,
+    /// rodou num SAVEPOINT dentro da transação aberta no editor (falta o COMMIT dele)
+    pub in_user_tx: bool,
+    pub error: Option<String>,
+}
+
+/// BEGIN/COMMIT/ROLLBACK para DDL: só onde o DDL é transacional (PG, SQLite,
+/// SQL Server). MySQL faz COMMIT implícito a cada DDL e o Db2 for i roda sem
+/// controle de compromisso: nesses o script para no primeiro erro.
+pub fn ddl_transaction(d: DriverKind) -> Option<(&'static str, &'static str, &'static str)> {
+    match d {
+        DriverKind::Postgres | DriverKind::Sqlite => Some(("BEGIN", "COMMIT", "ROLLBACK")),
+        DriverKind::MsSql => Some(("BEGIN TRANSACTION", "COMMIT TRANSACTION", "ROLLBACK TRANSACTION")),
+        _ => None,
+    }
+}
+
+/// Roda o script do editor de colunas (B5). Com DDL transacional: tudo numa
+/// transação (ou SAVEPOINT, se o usuário tem uma aberta no editor) e um erro desfaz
+/// tudo. Sem: para no primeiro erro. Erro nunca some: vem em `error`, com `done`
+/// dizendo quantas instruções ficaram valendo (as outras continuam pendentes na tela).
+pub async fn run_script(s: &mut dyn crate::driver::Session, d: DriverKind, stmts: &[String]) -> Result<ScriptRun> {
+    use crate::edit::{TxMode, savepoint, tx_close, undone_note};
+    let total = stmts.len();
+    let mode = match ddl_transaction(d) {
+        None => TxMode::None,
+        Some(_) if s.in_transaction().await? == Some(true) => match savepoint(d) {
+            Some((begin, rollback, release)) => {
+                s.execute(begin, None).await?;
+                TxMode::Savepoint(begin, rollback, release)
+            }
+            None => TxMode::None,
+        },
+        Some((begin, commit, rollback)) => {
+            s.execute(begin, None).await?;
+            TxMode::Sql(begin, commit, rollback)
+        }
+    };
+    let mut failed = None;
+    let mut done = 0;
+    for (i, st) in stmts.iter().enumerate() {
+        if let Err(e) = s.execute(st, None).await {
+            failed = Some(format!("instrução {} de {total}: {e}", i + 1));
+            break;
+        }
+        done += 1;
+    }
+    let transactional = mode.transactional();
+    let in_user_tx = mode.in_user_tx();
+    let error = match (failed, transactional) {
+        (None, _) => {
+            if let Err(e) = tx_close(s, mode, true).await {
+                return Ok(ScriptRun { done: 0, total, transactional, in_user_tx, error: Some(format!("COMMIT falhou: {e}")) });
+            }
+            None
+        }
+        (Some(msg), true) => {
+            // SQL Server desfaz sozinho a transação em erros que abortam o lote (245,
+            // conversão): o ROLLBACK falha, mas não há mais transação aberta
+            let ok = tx_close(s, mode, false).await.is_ok() || (matches!(mode, TxMode::Sql(..)) && s.in_transaction().await.ok().flatten() == Some(false));
+            done = if ok { 0 } else { done };
+            Some(format!("{msg} ({})", undone_note(mode, ok)))
+        }
+        (Some(msg), false) => Some(format!("{msg} (sem transação: {done} já aplicadas, as outras não rodaram)")),
+    };
+    Ok(ScriptRun { done, total, transactional, in_user_tx, error })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1362,5 +1438,88 @@ mod tests {
         assert!(Ddl::for_conn(&cfg).unwrap().system_naming);
         assert!(Ddl::for_conn(&ConnectionConfig::new("x", DriverKind::Oracle)).is_err());
         assert_eq!(Ddl::for_conn(&ConnectionConfig::new("x", DriverKind::MariaDb)).unwrap().dialect, Dialect::MySql);
+    }
+
+    // --- run_script (B5) com sessão de mentira ---
+    struct Fake {
+        in_tx: Option<bool>,
+        fail_on: Option<&'static str>,
+        log: Vec<String>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::driver::Session for Fake {
+        async fn server_version(&mut self) -> Result<String> {
+            Ok("x".into())
+        }
+        fn cancel_handle(&self) -> Option<std::sync::Arc<dyn crate::driver::CancelHandle>> {
+            None
+        }
+        async fn execute(&mut self, sql: &str, _f: Option<usize>) -> Result<crate::model::QueryResult> {
+            self.log.push(sql.to_string());
+            if self.fail_on.is_some_and(|f| sql.contains(f)) {
+                return Err(Error::Database("falhou".into()));
+            }
+            Ok(Default::default())
+        }
+        async fn children(&mut self, _p: &crate::model::ObjectPath) -> Result<Vec<crate::model::DbObject>> {
+            Ok(vec![])
+        }
+        async fn ddl(&mut self, _p: &crate::model::ObjectPath) -> Result<String> {
+            Ok(String::new())
+        }
+        async fn entity(&mut self, _p: &crate::model::ObjectPath) -> Result<crate::entity::Entity> {
+            Err(Error::Database("x".into()))
+        }
+        async fn in_transaction(&mut self) -> Result<Option<bool>> {
+            Ok(self.in_tx)
+        }
+        async fn close(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn block_on<F: std::future::Future>(f: F) -> F::Output {
+        let mut f = std::pin::pin!(f);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        loop {
+            if let std::task::Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+                return v;
+            }
+        }
+    }
+
+    #[test]
+    fn run_script_transaction_or_stop() {
+        let stmts = vec!["ALTER TABLE t DROP COLUMN b".to_string(), "ALTER TABLE t ADD COLUMN nova".to_string(), "COMMENT x".to_string()];
+        let run = |d, in_tx, fail_on| {
+            let mut s = Fake { in_tx, fail_on, log: vec![] };
+            let r = block_on(run_script(&mut s, d, &stmts)).unwrap();
+            (r, s.log)
+        };
+        // PG: o ADD falha -> ROLLBACK, o DROP não vale (nada aplicado) e o erro volta
+        let (r, log) = run(DriverKind::Postgres, Some(false), Some("ADD COLUMN"));
+        assert_eq!((r.done, r.total, r.transactional), (0, 3, true));
+        assert!(r.error.as_deref().is_some_and(|e| e.contains("instrução 2 de 3") && e.contains("nada foi gravado")), "{r:?}");
+        assert_eq!(log, ["BEGIN", "ALTER TABLE t DROP COLUMN b", "ALTER TABLE t ADD COLUMN nova", "ROLLBACK"]);
+        // tudo certo: COMMIT
+        let (r, log) = run(DriverKind::Sqlite, None, None);
+        assert_eq!((r.done, r.error.is_none()), (3, true));
+        assert_eq!(log.first().map(String::as_str), Some("BEGIN"));
+        assert_eq!(log.last().map(String::as_str), Some("COMMIT"));
+        // SQL Server
+        let (_, log) = run(DriverKind::MsSql, Some(false), Some("ADD"));
+        assert_eq!(log.last().map(String::as_str), Some("ROLLBACK TRANSACTION"));
+        // transação aberta no editor: SAVEPOINT, sem COMMIT/ROLLBACK dela
+        let (r, log) = run(DriverKind::Postgres, Some(true), Some("ADD"));
+        assert!(r.in_user_tx && r.done == 0);
+        assert!(!log.iter().any(|l| l == "ROLLBACK" || l == "COMMIT" || l == "BEGIN"), "{log:?}");
+        // MySQL / Db2 for i: sem transação, para no 1º erro e diz quantas valeram
+        for d in [DriverKind::MySql, DriverKind::Db2i] {
+            let (r, log) = run(d, Some(false), Some("ADD"));
+            assert_eq!((r.done, r.transactional), (1, false));
+            assert!(r.error.as_deref().is_some_and(|e| e.contains("instrução 2 de 3")));
+            assert_eq!(log.len(), 2, "{log:?}");
+        }
     }
 }

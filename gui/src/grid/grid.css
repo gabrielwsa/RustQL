@@ -1,5 +1,5 @@
 /* grid de resultados: ferramentas, seleção, menu, visão registro e painel de valor */
-.grid-tools { display: flex; align-items: center; gap: 6px; padding: 3px 6px; border-bottom: 1px solid var(--line); font-size: calc(var(--ui-font, 14px) - 1px); min-height: 26px; flex-wrap: wrap; }
+.grid-tools { display: flex; align-items: center; gap: 6px; padding: 3px 6px; border-bottom: 1px solid var(--line); font-size: calc(var(--ui-font, 14px) - 1px); min-height: 26px; flex-wrap: nowrap; position: relative; min-width: 0; overflow: hidden; }
 .grid-tools .glyph { width: 12px; text-align: center; }
 .grid-tools .grid-filter { width: 220px; padding: 1px 6px; font-size: var(--ui-font, 14px); }
 .grid-tools button { padding: 0 8px; font-size: calc(var(--ui-font, 14px) - 1px); height: 20px; }
@@ -145,7 +145,7 @@ body.ctrl-held .grid td.fk:hover { color: var(--accent); text-decoration: underl
 .grid th .th-ic { width: 1.5em; flex: none; display: inline-block; text-align: center; overflow: visible; margin-right: 2px; }
 /* filtro rápido do grid: campo com ícone, contagem e limpar */
 .grid-tools { padding: 5px 8px; gap: 8px; }
-.grid-filter-box { display: inline-flex; align-items: center; gap: 6px; width: 300px; height: 28px; padding: 0 4px 0 8px; background: var(--field); border: 1px solid var(--field-line); border-radius: var(--radius-sm); cursor: text; }
+.grid-filter-box { display: inline-flex; align-items: center; gap: 6px; width: 300px; flex: none; height: 28px; padding: 0 4px 0 8px; background: var(--field); border: 1px solid var(--field-line); border-radius: var(--radius-sm); cursor: text; }
 .grid-filter-box:hover { border-color: color-mix(in srgb, var(--accent) 35%, var(--field-line)); }
 .grid-filter-box:focus-within { border-color: var(--accent); box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 35%, transparent); }
 .grid-filter-box.on { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--field)); }
@@ -279,3 +279,8 @@ button.vk-btn { flex: 0 1 auto; min-width: 0; max-width: 340px; overflow: hidden
 /* cabeçalho: o tipo cede espaço antes do nome */
 .grid th .th-name { flex: 0 1 auto; }
 .grid th .th-type { flex: 0 100 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* barra do grid: ações que não cabem vão para o "..."; a medida fica invisível */
+.grid-tools .gt-act { flex: none; white-space: nowrap; }
+.grid-tools .gt-measure { position: absolute; visibility: hidden; pointer-events: none; display: flex; gap: 8px; left: 0; top: 0; white-space: nowrap; }
+.grid-tools .gt-measure button { flex: none; }
+.grid-tools .grid-sql, .grid-tools .chip, .grid-tools .ro-hint { flex-shrink: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }

@@ -66,6 +66,9 @@ export default function TransferDialog({ source, conns, connected, onClose, onDo
   const [sysName, setSysName] = useState("");
   const [tables, setTables] = useState<string[]>([]);
   const [filter, setFilter] = useState("");
+  // WHERE conferido no backend (B9): só o que passou vai ao plano/cópia/arquivo
+  const [filterOk, setFilterOk] = useState("");
+  const [filterErr, setFilterErr] = useState<string | null>(null);
   // padrão: sempre com transação; sem transação só se o usuário marcar (IBM i sem journal)
   const [noTx, setNoTx] = useState(false);
   const [plan, setPlan] = useState<Plan | null>(null);
@@ -76,7 +79,8 @@ export default function TransferDialog({ source, conns, connected, onClose, onDo
   const [showScript, setShowScript] = useState(false);
   const [run, setRun] = useState<{ job: string; done: number; t0: number } | null>(null);
   const [report, setReport] = useState<Report | null>(null);
-  const [runErr, setRunErr] = useState<string | null>(null);
+  // erro da execução, com a aba onde aconteceu (não vaza para a outra, B10)
+  const [runErr, setRunErrK] = useState<{ k: Kind; m: string } | null>(null);
   const [, tick] = useState(0);
 
   const isLite = dst?.driver === "sqlite";
@@ -125,11 +129,26 @@ export default function TransferDialog({ source, conns, connected, onClose, onDo
   }), [dstId, schema, name, mode, sysName, isLite, isDb2, noTx]);
   // destino mudou: volta ao padrão (com transação)
   useEffect(() => setNoTx(false), [dstId, schema, mode, name]);
-  const sourceReq = useMemo(() => ({ conn_id: src.id, path: source.path, filter: filter.trim() || null }), [src.id, source.path, filter]);
+  const sourceReq = useMemo(() => ({ conn_id: src.id, path: source.path, filter: filterOk || null }), [src.id, source.path, filterOk]);
+  const checkFilter = (w: string) => invoke<void>("transfer_check_filter", { connId: src.id, filter: w || null });
+  // confere o WHERE enquanto digita; inválido ou ainda não conferido não roda nada
+  useEffect(() => {
+    const w = filter.trim();
+    if (!w) { setFilterOk(""); setFilterErr(null); return; }
+    let alive = true;
+    const h = setTimeout(() => {
+      checkFilter(w)
+        .then(() => { if (alive) { setFilterOk(w); setFilterErr(null); } })
+        .catch((e) => { if (alive) setFilterErr(String(e)); });
+    }, 250);
+    return () => { alive = false; clearTimeout(h); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [filter, src.id]);
+  const filterReady = filterOk === filter.trim() && !filterErr;
 
   // plano: colunas e tipos sugeridos (recarrega quando muda o destino, o modo, a tabela ou o filtro)
   useEffect(() => {
-    if (kind !== "db" || !dst || !target.name) { setPlan(null); setCols([]); return; }
+    if (kind !== "db" || !dst || !target.name || !filterReady) { setPlan(null); setCols([]); return; }
     let alive = true;
     setLoading(true);
     setPlanErr(null);
@@ -142,7 +161,7 @@ export default function TransferDialog({ source, conns, connected, onClose, onDo
     return () => { alive = false; clearTimeout(h); };
     // nome da tabela nova não muda o plano (só no modo adicionar/substituir)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [kind, dstId, schema, mode, mode === "create" ? "" : name, sourceReq]);
+  }, [kind, dstId, schema, mode, mode === "create" ? "" : name, sourceReq, filterReady]);
 
   // script (CREATE + INSERT de exemplo)
   useEffect(() => {
@@ -176,7 +195,8 @@ export default function TransferDialog({ source, conns, connected, onClose, onDo
   const scriptErr = script?.[0]?.startsWith("-- ") ? script[0].slice(3) : null;
   const journal = plan?.journal ?? "na";
   const canRun = !!dst && !!plan && cols.some((c) => !c.skip) && !!target.name && !sameTable && !scriptErr && !run && !report
-    && (journal !== "no" || noTx);
+    && (journal !== "no" || noTx) && filterReady;
+  const setRunErr = (m: string | null) => setRunErrK(m == null ? null : { k: kind, m });
 
   const start = async () => {
     if (!dst || !plan || !canRun) return;
@@ -197,16 +217,21 @@ export default function TransferDialog({ source, conns, connected, onClose, onDo
   };
   // arquivo: reexecuta SELECT * da tabela (com o WHERE) e grava pelo backend
   const exportFile = async () => {
+    const w0 = filter.trim();
+    if (w0) {
+      try { await checkFilter(w0); } catch (e) { setFilterErr(String(e)); return; }
+    }
     const info = FORMATS.find((x) => x.f === fmt)!;
     const path = await save({ defaultPath: `${srcName.replace(/[^\w.-]+/g, "_")}.${info.ext}`, filters: [{ name: info.label, extensions: [info.ext] }] });
     if (!path) return;
     const tbl = qualifiedName(src.driver, source.path, src.properties);
-    const sql = `SELECT * FROM ${tbl}` + (filter.trim() ? ` WHERE ${filter.trim()}` : "");
+    // o WHERE vai separado: o backend confere (um pedaço só) antes de juntar
+    const w = filter.trim();
     setRunErr(null);
     setFileMsg(null);
     setRun({ job: "", done: 0, t0: performance.now() });
     try {
-      const r = await exportResult({ path, format: fmt, table: tbl, dialect: src.driver, columns: [], rows: [], rerun: { id: src.id, sql } });
+      const r = await exportResult({ path, format: fmt, table: tbl, dialect: src.driver, columns: [], rows: [], rerun: { id: src.id, sql: `SELECT * FROM ${tbl}`, filter: w || null } });
       setFileMsg(`${r.rows.toLocaleString()} ${pl(r.rows, t.gridExported, t.gridExported1)} ${path}`);
     } catch (e) {
       setRunErr(String(e));
@@ -302,6 +327,7 @@ export default function TransferDialog({ source, conns, connected, onClose, onDo
           </div>
         )}
 
+        {filterErr && filter.trim() && <pre className="obj-script err">{filterErr}</pre>}
         {kind === "db" && sameTable && <p className="obj-warn">{t.trSameTable}</p>}
         {kind === "db" && planErr && <pre className="obj-script err">{planErr}</pre>}
         {kind === "db" && plan && (journal === "no" || journal === "unknown") && (
@@ -362,7 +388,7 @@ export default function TransferDialog({ source, conns, connected, onClose, onDo
         {run && kind === "file" && (
           <div className="tr-progress"><span><Spinner size={13} /> {t.gridExporting}</span><span className="muted">{fmtMs(Math.round(performance.now() - run.t0))}</span></div>
         )}
-        {fileMsg && <p className="tr-done">{"\uf00c"} {fileMsg}</p>}
+        {kind === "file" && fileMsg && <p className="tr-done">{"\uf00c"} {fileMsg}</p>}
         {run && kind === "db" && (
           <div className="tr-progress">
             <div className="tr-bar"><div className="tr-fill" style={{ width: `${pct ?? 100}%` }} data-indet={pct == null ? "1" : undefined} /></div>
@@ -370,14 +396,14 @@ export default function TransferDialog({ source, conns, connected, onClose, onDo
             <span className="muted">{fmtMs(Math.round(performance.now() - run.t0))}</span>
           </div>
         )}
-        {report && (
+        {kind === "db" && report && (
           <p className="tr-done">
             {"\uf00c"} {report.rows.toLocaleString()} {pl(report.rows, t.trCopied, t.trCopied1)} {fmtMs(report.elapsed_ms)}
             {report.created ? ` - ${t.trCreated}` : ""}
             {!report.transactional ? ` - ${t.trWasNoTx}` : ""}
           </p>
         )}
-        {runErr && <pre className="obj-script err">{runErr}</pre>}
+        {runErr?.k === kind && <pre className="obj-script err">{runErr.m}</pre>}
 
         <div className="buttons">
           {run && kind === "db" ? (
@@ -385,7 +411,7 @@ export default function TransferDialog({ source, conns, connected, onClose, onDo
           ) : kind === "file" ? (
             <>
               <button disabled={!!run} onClick={onClose}>{fileMsg ? t.close : t.cancel}</button>
-              <button className="primary" disabled={!!run} onClick={exportFile}>{"\uf019"} {t.gridExport}</button>
+              <button className="primary" disabled={!!run || (!!filterErr && !!filter.trim())} onClick={exportFile}>{"\uf019"} {t.gridExport}</button>
             </>
           ) : (
             <>

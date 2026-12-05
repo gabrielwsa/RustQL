@@ -24,6 +24,11 @@ pub enum Error {
     Vault(String),
     #[error("{0}")]
     Database(String),
+    /// A conexão com o banco caiu (socket fechado, sessão derrubada pelo servidor).
+    /// Cada driver decide pelo tipo/código do erro, nunca pelo texto da mensagem:
+    /// `RAISE EXCEPTION 'connection closed'` ou uma tabela "broken pipe" são erros comuns.
+    #[error("{0}")]
+    ConnectionLost(String),
     #[error("E/S: {0}")]
     Io(#[from] std::io::Error),
     #[error("JSON: {0}")]
@@ -33,30 +38,12 @@ pub enum Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 impl Error {
-    /// A conexão já aberta caiu (VPN, servidor reiniciado, socket fechado por inatividade):
-    /// dá para reconectar em silêncio e repetir a consulta de leitura.
+    /// A conexão já aberta caiu (VPN, servidor reiniciado, socket fechado por inatividade).
+    /// Só pelo tipo do erro: E/S ou [`Error::ConnectionLost`], que os drivers montam a
+    /// partir do código (SQLSTATE 57P0x/FATAL no PG, 2006/2013/4031 no MySQL, Msg 596 e
+    /// nível >= 20 no SQL Server, erro de E/S da biblioteca). O texto da mensagem não conta.
     pub fn is_connection_lost(&self) -> bool {
-        match self {
-            Error::Io(_) => true,
-            Error::Database(m) => {
-                let m = m.to_lowercase();
-                const LOST: &[&str] = &[
-                    "broken pipe", "connection reset", "connection closed", "connection aborted", "early eof",
-                    "unexpected eof", "unexpected-eof", "close_notify", "os error 32", "os error 104", "os error 103",
-                    "server closed the connection", "lost connection", "has gone away", "conexão encerrada",
-                    "the connection is closed",
-                    // MySQL (mysql_async): "Connection to the server is closed."
-                    "connection to the server is closed",
-                    // MSSQL depois de KILL: "Msg 596 ... session is in the kill state"
-                    "msg 596", "kill state",
-                    // PG: servidor/administrador derrubou a sessão (57P01 admin_shutdown,
-                    // 57P02 crash_shutdown, 57P03 cannot_connect_now)
-                    "57p01", "57p02", "terminating connection",
-                ];
-                LOST.iter().any(|w| m.contains(w))
-            }
-            _ => false,
-        }
+        matches!(self, Error::Io(_) | Error::ConnectionLost(_))
     }
 }
 
@@ -74,23 +61,23 @@ mod tests {
     #[test]
     fn connection_lost() {
         assert!(Error::Io(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)).is_connection_lost());
-        assert!(Error::Database("db error: connection closed".into()).is_connection_lost());
-        assert!(Error::Database("Lost connection to MySQL server during query".into()).is_connection_lost());
-        assert!(!Error::Database("[SQL0204] X not found".into()).is_connection_lost());
-        // casos do teste ponta a ponta
+        assert!(Error::ConnectionLost("Msg 596, Nível 21: session is in the kill state".into()).is_connection_lost());
+        // K6: mensagem com cara de queda, mas é erro comum (RAISE, tabela com esse nome,
+        // FDW/dblink): a sessão está viva e não pode ser fechada
         for m in [
-            "Msg 596, Level 21: Cannot continue the execution because the session is in the kill state.",
-            "peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof",
-            "Connection to the server is closed.",
-            "db error: FATAL: terminating connection due to administrator command",
+            "ERROR: connection closed by peer [P0001]",
+            "ERROR: relation \"lost connection\" does not exist [42P01]",
+            "ERROR: server closed the connection unexpectedly [08006]",
+            "ERRO 1644 (45000): Lost connection to MySQL server during query",
+            "ERRO 1146 (42S02): Table 'x.has gone away' doesn't exist",
+            "Msg 50000, Nível 16, Estado 1, Linha 1: Connection reset by peer",
+            "no such table: broken pipe",
             "57P01: terminating connection due to administrator command",
-            "Broken pipe (os error 32)",
-            "Connection reset by peer (os error 104)",
         ] {
-            assert!(Error::Database(m.into()).is_connection_lost(), "{m}");
+            assert!(!Error::Database(m.into()).is_connection_lost(), "{m}");
         }
-        assert!(!Error::Database("duplicate key value violates unique constraint".into()).is_connection_lost());
-        assert!(!Error::Database("Msg 547, Level 16: The INSERT statement conflicted".into()).is_connection_lost());
         assert!(!Error::Cancelled.is_connection_lost());
+        // o texto continua o da mensagem original
+        assert_eq!(Error::ConnectionLost("x".into()).to_string(), "x");
     }
 }

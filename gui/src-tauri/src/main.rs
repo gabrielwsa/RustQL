@@ -333,7 +333,7 @@ async fn execute(
     let t0 = Instant::now();
     let mut res = s.execute(&sql, fetch_size).await;
     if let Some(c) = res.as_ref().ok().and_then(|r| r.cursor) {
-        close_idle_cursor(sess.clone(), c);
+        close_idle_cursor(&state, id, sess.clone(), c).await;
     }
     // a conexão caiu (VPN, servidor, tempo limite do banco): fecha a sessão e avisa a
     // tela, que descarrega os dados; só volta quando o usuário clicar em Conectar
@@ -361,14 +361,23 @@ async fn execute(
     Ok(r)
 }
 
-/// Cursor sem "buscar mais" por um minuto: fecha no servidor (no PostgreSQL ele segura
-/// uma transação aberta). Se o usuário rolar depois, a tela refaz a consulta.
-fn close_idle_cursor(sess: std::sync::Arc<tokio::sync::Mutex<Box<dyn Session>>>, cursor: u64) {
+/// Cursor sem "buscar mais" por um tempo: fecha no servidor. No PostgreSQL ele segura
+/// uma transação aberta ("idle in transaction": locks que travam ALTER TABLE de outra
+/// sessão e o `idle_in_transaction_session_timeout` do servidor), então fecha em 10 s;
+/// nos outros (paginação sem estado, cursor de API do SQL Server, Db2 for i sem
+/// transação) em 60 s. Se o usuário rolar depois, a tela refaz a consulta.
+async fn close_idle_cursor(state: &AppState, id: Uuid, sess: std::sync::Arc<tokio::sync::Mutex<Box<dyn Session>>>, cursor: u64) {
+    let pg = state.store.lock().await.get(id).is_ok_and(|c| c.driver == dbviwear_core::model::DriverKind::Postgres);
+    let idle = std::time::Duration::from_secs(if pg { PG_CURSOR_IDLE_SECS } else { 60 });
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        tokio::time::sleep(idle).await;
         let _ = sess.lock().await.close_cursor(cursor).await;
     });
 }
+
+/// Ver `close_idle_cursor`; menor que os 30 s que o driver do PG garante na transação
+/// do cursor (`IDLE_GUARD` em drivers/src/postgres.rs).
+const PG_CURSOR_IDLE_SECS: u64 = 10;
 
 /// "Buscar mais": continua o cursor deixado aberto pelo `execute` (sem refazer a
 /// consulta). `None` = cursor já fechado; a tela refaz a consulta com limite maior.
@@ -385,7 +394,7 @@ async fn fetch_more(
     let t0 = Instant::now();
     let res = s.fetch_more(cursor, n).await;
     if let Some(c) = res.as_ref().ok().and_then(|r| r.as_ref()).and_then(|r| r.cursor) {
-        close_idle_cursor(sess.clone(), c);
+        close_idle_cursor(&state, id, sess.clone(), c).await;
     }
     if res.as_ref().err().is_some_and(|e| e.is_connection_lost()) {
         drop(s);
@@ -417,11 +426,57 @@ async fn cancel(state: tauri::State<'_, AppState>, id: Uuid) -> Result<()> {
     }
 }
 
+/// Transação aberta pelo usuário nesta conexão? Fechar a última aba dela ou desconectar
+/// pergunta Commit / Rollback. `None`: não conectada, ocupada (consulta rodando) ou o
+/// driver não sabe dizer; aí a tela não pergunta.
+#[tauri::command]
+async fn tx_pending(state: tauri::State<'_, AppState>, id: Uuid) -> Result<Option<bool>> {
+    let Ok(sess) = state.session(id).await else { return Ok(None) };
+    let Ok(mut s) = sess.try_lock() else { return Ok(None) };
+    Ok(s.in_transaction().await.unwrap_or(None))
+}
+
+/// COMMIT (`commit`) ou ROLLBACK da transação aberta pelo usuário (ver `tx_pending`).
+#[tauri::command]
+async fn tx_finish(state: tauri::State<'_, AppState>, id: Uuid, commit: bool) -> Result<()> {
+    let driver = state.store.lock().await.get(id)?.driver;
+    let Some(q) = dbviwear_core::edit::end_user_tx(driver, commit) else {
+        return Err(Error::Database("este banco não tem transação aberta pelo editor".into()));
+    };
+    let sess = state.session(id).await?;
+    let mut s = sess.lock().await;
+    let t0 = Instant::now();
+    let r = s.execute(q, None).await.map(|_| ());
+    applog::result(q, t0, &r, |_| 1);
+    r
+}
+
 #[tauri::command]
 fn split_sql(script: String, driver: Option<dbviwear_core::model::DriverKind>) -> Vec<Statement> {
     // como no editor: também separa por linha em branco e por SELECT/UPDATE... sem `;`
     // `driver` (opcional): regras do dialeto (GO, DELIMITER, `\` do MySQL, [ ]...)
-    sql::split_smart(&script, driver)
+    // `GO n` (SQL Server): o lote aparece n vezes
+    sql::split_script(&script, driver)
+}
+
+/// `${var}` e `:param` de todas as instruções de uma vez, sem repetição, na ordem
+/// (um script de milhares de instruções não faz milhares de chamadas).
+#[tauri::command]
+fn sql_placeholders(sqls: Vec<String>) -> (Vec<String>, Vec<String>) {
+    let (mut vars, mut params): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+    for s in &sqls {
+        for n in sql::variables(s) {
+            if !vars.contains(&n) {
+                vars.push(n);
+            }
+        }
+        for n in sql::params(s) {
+            if !params.contains(&n) {
+                params.push(n);
+            }
+        }
+    }
+    (vars, params)
 }
 
 #[tauri::command]
@@ -463,6 +518,7 @@ fn main() {
             search::search_objects,
             search::find_table,
             transfer::transfer_plan,
+            transfer::transfer_check_filter,
             transfer::transfer_script,
             transfer::transfer_run,
             transfer::transfer_cancel,
@@ -482,12 +538,15 @@ fn main() {
             connected,
             children,
             entity_cmd::object_entity,
-            objects::ddl_types, objects::ddl_script,
+            objects::ddl_types, objects::ddl_script, objects::ddl_apply,
             ddl,
             execute,
             fetch_more,
             cancel,
+            tx_pending,
+            tx_finish,
             split_sql,
+            sql_placeholders,
             sql_read_only,
             statement_at,
             export::export_result,

@@ -6,6 +6,44 @@ Uma seção por versão, a mais nova em cima: "## X.Y.Z - AAAA-MM-DD", depois "#
 Ver novidades) e o release do GitHub usa a seção da versão como notas.
 -->
 
+## 0.1.22 - 2026-12-04
+
+### pt
+#### Buscar mais sem refazer a consulta e correções do teste ponta a ponta
+- "+N linhas" e rolagem infinita continuam de onde pararam, sem refazer a consulta, em todos os bancos
+- total de linhas só pelo botão Contar linhas
+- erros do editor SQL numa faixa vermelha; a aba Log não abre sozinha
+- barra do grid compacta: as opções que não cabem vão para o menu "..."
+- fechar a última aba ou desconectar com transação aberta pergunta Commit / Rollback
+- proteção de Produção e somente leitura mais forte (escrita escondida em literais, funções que alteram dados)
+- divisão de scripts: colunas chamadas begin/delimiter, ALTER TABLE em várias linhas, blocos do SQL Server, GO n
+- conexão caída reconhecida pelo código do erro; PostgreSQL não segura travas ao paginar
+- SQL Server: money exato, UNION com limite rápido, outros bancos do servidor na árvore
+- PostgreSQL: arrays aparecem como text[]
+- "Buscar tudo" pede confirmação em resultados grandes; filtro das linhas carregadas mais rápido
+- aba de dados ordena pela chave primária; Recarregar volta à primeira página; Linhas por busca + Enter recarrega
+- exportar/copiar tabela: filtro conferido antes de rodar e cópia entre bancos sem reler a origem
+- editor de colunas aplica tudo ou nada; coluna nova começa como texto
+- diagrama ER: schemas grandes em grade e zoom até caber
+
+### es
+#### Buscar más sin rehacer la consulta y correcciones de la prueba de punta a punta
+- "+N filas" y el desplazamiento infinito continúan donde quedaron, sin rehacer la consulta, en todas las bases
+- total de filas solo con el botón Contar filas
+- errores del editor SQL en una franja roja; la pestaña Log no se abre sola
+- barra del grid compacta: las opciones que no caben van al menú "..."
+- cerrar la última pestaña o desconectar con transacción abierta pregunta Commit / Rollback
+- protección de Producción y solo lectura más estricta (escritura escondida en literales, funciones que modifican datos)
+- división de scripts: columnas llamadas begin/delimiter, ALTER TABLE en varias líneas, bloques de SQL Server, GO n
+- conexión caída reconocida por el código del error; PostgreSQL no retiene bloqueos al paginar
+- SQL Server: money exacto, UNION con límite rápido, otras bases del servidor en el árbol
+- PostgreSQL: los arrays aparecen como text[]
+- "Buscar todo" pide confirmación en resultados grandes; filtro de las filas cargadas más rápido
+- la pestaña de datos ordena por la clave primaria; Recargar vuelve a la primera página; Filas por búsqueda + Enter recarga
+- exportar/copiar tabla: filtro revisado antes de ejecutar y copia entre bases sin releer el origen
+- el editor de columnas aplica todo o nada; la columna nueva empieza como texto
+- diagrama ER: schemas grandes en cuadrícula y zoom hasta caber
+
 ## 0.1.21 - 2026-12-04
 
 ### pt

@@ -250,6 +250,12 @@ mod tests {
         assert!(blocked("set session transaction read write", DriverKind::MySql));
         assert!(blocked("select 1\nGO\ndrop table t", DriverKind::MsSql));
         assert!(blocked("select 1; pragma writable_schema = 1", DriverKind::Sqlite));
+        // K2: literal numérico/money T-SQL colado à palavra (mesmo classificador do read-only)
+        assert!(blocked("select 1.e0delete from dbo.t where id=1", DriverKind::MsSql));
+        assert!(blocked("select $1delete from dbo.t where id=2", DriverKind::MsSql));
+        assert!(blocked("select 1e0delete from dbo.t where id=1", DriverKind::MsSql));
+        assert!(blocked("select 1 begin tran", DriverKind::MsSql));
+        assert!(blocked("select \"setval\"('s', 500)", DriverKind::Postgres));
         // leituras normais seguem liberadas
         assert!(!blocked("select 'C:\\' as p, [x] from t", DriverKind::MsSql));
         assert!(!blocked("describe t; desc t; show databases", DriverKind::MySql));

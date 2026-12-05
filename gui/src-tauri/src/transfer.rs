@@ -129,6 +129,14 @@ fn system_naming(cfg: &dbviwear_core::model::ConnectionConfig) -> bool {
     cfg.driver == DriverKind::Db2i && cfg.properties.get("naming").is_some_and(|n| n.eq_ignore_ascii_case("system"))
 }
 
+/// Confere o WHERE do diálogo (B9) sem executar nada: o diálogo só usa o filtro
+/// (plano/COUNT, cópia, arquivo) depois de passar aqui.
+#[tauri::command]
+pub async fn transfer_check_filter(state: tauri::State<'_, AppState>, conn_id: Uuid, filter: Option<String>) -> Result<()> {
+    let driver = state.store.lock().await.get(conn_id)?.driver;
+    tr::check_filter(driver, filter.as_deref()).map(|_| ())
+}
+
 /// Colunas da origem com o tipo sugerido no destino; no modo adicionar,
 /// casa pelo nome (sem diferenciar maiúsculas) com as colunas da tabela existente.
 #[tauri::command]
@@ -138,6 +146,8 @@ pub async fn transfer_plan(state: tauri::State<'_, AppState>, source: Source, ta
         (st.get(source.conn_id)?.clone(), st.get(target.conn_id)?.clone())
     };
     let dialect = Dialect::of(dst_cfg.driver)?;
+    // B9: o WHERE é um pedaço só, antes de qualquer consulta (o COUNT abaixo)
+    let filter = tr::check_filter(src_cfg.driver, source.filter.as_deref())?;
     let ent = state.session(source.conn_id).await?.lock().await.entity(&source.path).await?;
     let mut warnings = Vec::new();
 
@@ -177,7 +187,7 @@ pub async fn transfer_plan(state: tauri::State<'_, AppState>, source: Source, ta
     let used_types: Vec<&str> = ent.columns.iter().zip(&columns).filter(|(_, m)| !m.skip).map(|(c, _)| c.data_type.as_str()).collect();
     warnings.extend(tr::plan_notes(src_cfg.driver, dialect, &used_types));
     let order: Vec<String> = ent.columns.iter().filter(|c| c.pk).map(|c| c.name.clone()).collect();
-    if order.is_empty() {
+    if order.is_empty() && tr::read_mode(src_cfg.driver, false, source.conn_id == target.conn_id) == tr::ReadMode::All {
         warnings.push("a origem não tem chave primária: as linhas são lidas de uma vez (tabelas muito grandes usam mais memória)".into());
     }
     if dialect == Dialect::Db2i && columns.iter().any(|c| c.dst_type.starts_with("CLOB")) {
@@ -188,7 +198,7 @@ pub async fn transfer_plan(state: tauri::State<'_, AppState>, source: Source, ta
     let t = src_table(&source.path)?;
     let tref = edit::table_ref(src_cfg.driver, &t, system_naming(&src_cfg));
     let mut count = format!("SELECT COUNT(*) FROM {tref}");
-    if let Some(w) = source.filter.as_deref().map(str::trim).filter(|w| !w.is_empty()) {
+    if let Some(w) = &filter {
         count.push_str(&format!(" WHERE {w}"));
     }
     let total = {
@@ -310,7 +320,7 @@ pub async fn transfer_cancel(jobs: tauri::State<'_, Transfers>, job: String) -> 
     Ok(())
 }
 
-const PAGE: u64 = 2000;
+const PAGE: usize = 2000;
 const BATCH_ROWS: usize = 200;
 const BATCH_BYTES: usize = 256 * 1024;
 
@@ -350,19 +360,31 @@ async fn run(
     let src_cols: Vec<String> = used.iter().map(|c| c.src_name.clone()).collect();
     let st = src_table(&source.path)?;
     let src_ref = edit::table_ref(src_cfg.driver, &st, system_naming(&src_cfg));
-    let filter = source.filter.as_deref();
     let dk = dst_cfg.driver;
+    // leitura da origem (P4): uma consulta continuada por cursor; keyset pela chave
+    // quando não há cursor. O filtro é conferido aqui também (B9)
+    let same = source.conn_id == target.conn_id;
+    let keys: Vec<(String, String)> = order
+        .iter()
+        .map(|k| (k.clone(), columns.iter().find(|c| &c.src_name == k).map(|c| c.src_type.clone()).unwrap_or_default()))
+        .collect();
+    let mut reader = tr::Reader::new(src_cfg.driver, &src_ref, &src_cols, source.filter.as_deref(), &keys, PAGE, tr::read_mode(src_cfg.driver, !keys.is_empty(), same))?;
 
     // política do perfil (bloqueio) vale para tudo que vai ao destino
     for sql in create.iter().chain(std::iter::once(&format!("INSERT INTO {tref} VALUES (0)"))) {
         state.policy_guard(target.conn_id, sql).await?;
     }
 
-    let same = source.conn_id == target.conn_id;
     let dst_arc = state.session(target.conn_id).await?;
     let src_arc = if same { None } else { Some(state.session(source.conn_id).await?) };
-    // destino preso durante a cópia toda (transação); origem por página
+    // destino preso durante a cópia toda (transação); origem por bloco. Cursor sem
+    // chave (não há como continuar se outra operação fechar o cursor): origem presa
+    // durante a cópia toda também
     let mut dst = dst_arc.lock().await;
+    let mut src_held = match &src_arc {
+        Some(a) if reader.mode == tr::ReadMode::Cursor && keys.is_empty() => Some(a.lock().await),
+        _ => None,
+    };
 
     // o editor usa a mesma sessão: transação aberta pelo usuário vira SAVEPOINT (sem
     // COMMIT dele). No MySQL o CREATE TABLE faria COMMIT implícito do trabalho dele.
@@ -383,37 +405,44 @@ async fn run(
             dst.execute(&format!("DELETE FROM {tref}"), None).await?;
         }
         let mut done: u64 = 0;
-        let mut offset: u64 = 0;
         let mut last_emit = Instant::now() - Duration::from_secs(1);
         loop {
             if stop.load(Ordering::Relaxed) {
                 return Err(Error::Database("cópia cancelada".into()));
             }
-            let q = tr::page_sql(src_cfg.driver, &src_ref, &src_cols, filter, order, offset, PAGE);
-            let page = match &src_arc {
-                Some(a) => a.lock().await.execute(&q, None).await?,
-                None => dst.execute(&q, None).await?,
+            let page = match (&mut src_held, &src_arc) {
+                (Some(g), _) => reader.next(g.as_mut()).await?,
+                (None, Some(a)) => reader.next(a.lock().await.as_mut()).await?,
+                (None, None) => reader.next(dst.as_mut()).await?,
             };
-            let n = page.rows.len() as u64;
-            for ins in tr::insert_batches(dk, &tref, &names, &cats, &page.rows, BATCH_ROWS, BATCH_BYTES)? {
+            let Some(rows) = page else {
+                let _ = app.emit("transfer-progress", Progress { job: job.to_string(), done, total });
+                return Ok(done);
+            };
+            let n = rows.len() as u64;
+            for ins in tr::insert_batches(dk, &tref, &names, &cats, &rows, BATCH_ROWS, BATCH_BYTES)? {
                 if stop.load(Ordering::Relaxed) {
                     return Err(Error::Database("cópia cancelada".into()));
                 }
                 dst.execute(&ins, None).await?;
             }
             done += n;
-            offset += n;
-            if last_emit.elapsed() > Duration::from_millis(150) || order.is_empty() || n < PAGE {
+            if last_emit.elapsed() > Duration::from_millis(150) {
                 let _ = app.emit("transfer-progress", Progress { job: job.to_string(), done, total });
                 last_emit = Instant::now();
-            }
-            // sem chave lê tudo numa página só
-            if order.is_empty() || n < PAGE {
-                return Ok(done);
             }
         }
     };
     let res: Result<u64> = body.await.map_err(|e| journal_hint(dk, e));
+    // cancelada/erro no meio: fecha o cursor que ficou aberto na origem
+    if reader.has_cursor() {
+        match (&mut src_held, &src_arc) {
+            (Some(g), _) => reader.close(g.as_mut()).await,
+            (None, Some(a)) => reader.close(a.lock().await.as_mut()).await,
+            (None, None) => reader.close(dst.as_mut()).await,
+        }
+    }
+    drop(src_held);
     let extra = if created && !mode.in_user_tx() { " (a tabela criada continua no destino, vazia)" } else { "" };
     let transactional = mode.transactional();
     let in_user_tx = mode.in_user_tx();
