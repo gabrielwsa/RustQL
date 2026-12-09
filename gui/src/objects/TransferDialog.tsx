@@ -3,10 +3,11 @@ import Select from "../components/Select";
 import { listen } from "@tauri-apps/api/event";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { save } from "@tauri-apps/plugin-dialog";
-import { api, ConnectionConfig, DbObject, qualifiedName } from "../api";
+import { api, ConnectionConfig, DbObject, isConfirmWrite, qualifiedName } from "../api";
 import { exportResult, ExportFormat } from "../grid/view";
 import { t, pl } from "../i18n";
-import { policyCheck } from "../components/Confirm";
+import { confirmWriteFilter, policyCheck } from "../components/Confirm";
+import { policyOf, profileOf } from "../profiles";
 import Spinner from "../components/Spinner";
 import { fmtMs } from "../components/ResultGrid";
 import { ddlSupported, splitPath } from "./api";
@@ -69,6 +70,10 @@ export default function TransferDialog({ source, conns, connected, onClose, onDo
   // WHERE conferido no backend (B9): só o que passou vai ao plano/cópia/arquivo
   const [filterOk, setFilterOk] = useState("");
   const [filterErr, setFilterErr] = useState<string | null>(null);
+  // N2: WHERE que o classificador marca como escrita (setval...) não roda sozinho no plano
+  // (COUNT): só depois de confirmar (`writeOk` = o filtro confirmado)
+  const [filterWrite, setFilterWrite] = useState(false);
+  const [writeOk, setWriteOk] = useState<string | null>(null);
   // padrão: sempre com transação; sem transação só se o usuário marcar (IBM i sem journal)
   const [noTx, setNoTx] = useState(false);
   const [plan, setPlan] = useState<Plan | null>(null);
@@ -129,22 +134,35 @@ export default function TransferDialog({ source, conns, connected, onClose, onDo
   }), [dstId, schema, name, mode, sysName, isLite, isDb2, noTx]);
   // destino mudou: volta ao padrão (com transação)
   useEffect(() => setNoTx(false), [dstId, schema, mode, name]);
-  const sourceReq = useMemo(() => ({ conn_id: src.id, path: source.path, filter: filterOk || null }), [src.id, source.path, filterOk]);
+  // `confirmed`: o usuário confirmou o filtro que grava (o backend recusa com CONFIRM_WRITE| sem ele)
+  const sourceReq = useMemo(() => ({ conn_id: src.id, path: source.path, filter: filterOk || null, confirmed: !!filterOk && writeOk === filterOk }), [src.id, source.path, filterOk, writeOk]);
   const checkFilter = (w: string) => invoke<void>("transfer_check_filter", { connId: src.id, filter: w || null });
+  const srcTbl = qualifiedName(src.driver, source.path, src.properties);
+  /** o SELECT com o filtro altera dados? (mesmo classificador do editor; erro = escrita) */
+  const filterWrites = (w: string) => api.sqlReadOnly([`SELECT * FROM ${srcTbl} WHERE ${w}`], src.driver).then((ro) => !ro, () => true);
   // confere o WHERE enquanto digita; inválido ou ainda não conferido não roda nada
   useEffect(() => {
     const w = filter.trim();
-    if (!w) { setFilterOk(""); setFilterErr(null); return; }
+    if (!w) { setFilterOk(""); setFilterErr(null); setFilterWrite(false); return; }
     let alive = true;
     const h = setTimeout(() => {
       checkFilter(w)
-        .then(() => { if (alive) { setFilterOk(w); setFilterErr(null); } })
+        .then(() => filterWrites(w))
+        .then((wr) => { if (alive) { setFilterWrite(wr); setFilterOk(w); setFilterErr(null); } })
         .catch((e) => { if (alive) setFilterErr(String(e)); });
     }, 250);
     return () => { alive = false; clearTimeout(h); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [filter, src.id]);
-  const filterReady = filterOk === filter.trim() && !filterErr;
+  const writeHeld = filterWrite && writeOk !== filterOk;
+  const filterReady = filterOk === filter.trim() && !filterErr && !writeHeld;
+  /** filtro que grava: perfil Bloquear recusa; senão pergunta (Produção) e libera o plano */
+  const allowWrite = async (w: string) => {
+    if (policyOf(src) === "block") { setFilterErr(`${t.policyBlocked} (${profileOf(src)?.name ?? ""})`); return false; }
+    if (!(await confirmWriteFilter(src))) return false;
+    setWriteOk(w);
+    return true;
+  };
 
   // plano: colunas e tipos sugeridos (recarrega quando muda o destino, o modo, a tabela ou o filtro)
   useEffect(() => {
@@ -155,7 +173,12 @@ export default function TransferDialog({ source, conns, connected, onClose, onDo
     const h = setTimeout(() => {
       invoke<Plan>("transfer_plan", { source: sourceReq, target })
         .then((p) => { if (alive) { setPlan(p); setCols(p.columns); } })
-        .catch((e) => { if (alive) { setPlan(null); setCols([]); setPlanErr(String(e)); } })
+        .catch((e) => {
+          if (!alive) return;
+          setPlan(null); setCols([]);
+          // o backend achou escrita no filtro: mesmo aviso com o botão de confirmar
+          if (isConfirmWrite(e)) setFilterWrite(true); else setPlanErr(String(e));
+        })
         .finally(() => alive && setLoading(false));
     }, 350);
     return () => { alive = false; clearTimeout(h); };
@@ -200,7 +223,9 @@ export default function TransferDialog({ source, conns, connected, onClose, onDo
 
   const start = async () => {
     if (!dst || !plan || !canRun) return;
-    if (!(await policyCheck(dst, t.trConfirm))) return;
+    // N13: substituir apaga as linhas que já estão no destino; a confirmação diz isso
+    const tgt = `${target.schema ? target.schema + "." : ""}${target.name}`;
+    if (!(await policyCheck(dst, mode === "replace" ? t.trConfirmReplace.replace("{0}", tgt) : t.trConfirm))) return;
     const job = `tr-${Date.now()}`;
     setRunErr(null);
     setRun({ job, done: 0, t0: performance.now() });
@@ -220,18 +245,24 @@ export default function TransferDialog({ source, conns, connected, onClose, onDo
     const w0 = filter.trim();
     if (w0) {
       try { await checkFilter(w0); } catch (e) { setFilterErr(String(e)); return; }
+      if (writeOk !== w0 && (await filterWrites(w0)) && !(await allowWrite(w0))) return;
     }
     const info = FORMATS.find((x) => x.f === fmt)!;
     const path = await save({ defaultPath: `${srcName.replace(/[^\w.-]+/g, "_")}.${info.ext}`, filters: [{ name: info.label, extensions: [info.ext] }] });
     if (!path) return;
-    const tbl = qualifiedName(src.driver, source.path, src.properties);
+    const tbl = srcTbl;
     // o WHERE vai separado: o backend confere (um pedaço só) antes de juntar
     const w = filter.trim();
     setRunErr(null);
     setFileMsg(null);
     setRun({ job: "", done: 0, t0: performance.now() });
     try {
-      const r = await exportResult({ path, format: fmt, table: tbl, dialect: src.driver, columns: [], rows: [], rerun: { id: src.id, sql: `SELECT * FROM ${tbl}`, filter: w || null } });
+      const go = (confirmed: boolean) => exportResult({ path, format: fmt, table: tbl, dialect: src.driver, columns: [], rows: [], rerun: { id: src.id, sql: `SELECT * FROM ${tbl}`, filter: w || null, confirmed } });
+      let r;
+      try { r = await go(!!w && writeOk === w); } catch (e) {
+        if (!isConfirmWrite(e) || !w || !(await allowWrite(w))) throw e;
+        r = await go(true);
+      }
       setFileMsg(`${r.rows.toLocaleString()} ${pl(r.rows, t.gridExported, t.gridExported1)} ${path}`);
     } catch (e) {
       setRunErr(String(e));
@@ -328,6 +359,12 @@ export default function TransferDialog({ source, conns, connected, onClose, onDo
         )}
 
         {filterErr && filter.trim() && <pre className="obj-script err">{filterErr}</pre>}
+        {kind === "db" && writeHeld && !filterErr && filterOk === filter.trim() && (
+          <p className="obj-warn tr-warn">
+            {"\uf071"} {t.trFilterWrites}{" "}
+            {policyOf(src) === "block" ? `${t.policyBlocked} (${profileOf(src)?.name ?? ""})` : <button type="button" disabled={!!run} onClick={() => void allowWrite(filterOk)}>{t.trFilterRunAnyway}</button>}
+          </p>
+        )}
         {kind === "db" && sameTable && <p className="obj-warn">{t.trSameTable}</p>}
         {kind === "db" && planErr && <pre className="obj-script err">{planErr}</pre>}
         {kind === "db" && plan && (journal === "no" || journal === "unknown") && (

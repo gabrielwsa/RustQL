@@ -2,7 +2,7 @@ import type { ResultFk } from "../grid/edit";
 import { friendlyError } from "../errors";
 import { toast } from "./Toast";
 import VirtualKeyDialog from "../grid/VirtualKeyDialog";
-import { save, settings, subscribe } from "../settings";
+import { clampPageSize, save, settings, subscribe } from "../settings";
 import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { TabIdContext } from "../tabctx";
 import { api, DriverKind, QueryResult, Value } from "../api";
@@ -17,7 +17,8 @@ import {
 } from "../grid/edit";
 import { condition, filterLabel, likeable } from "../grid/sqlfilter";
 import CtxMenu, { MenuEntry } from "../grid/CtxMenu";
-import { ask, policyCheck } from "./Confirm";
+import { ask, confirmWriteFilter, policyCheck } from "./Confirm";
+import { policyOf } from "../profiles";
 import { keyHint, match, matchArea, useKeymap, withKey } from "../keymap";
 import Spinner from "./Spinner";
 import { setGridPending } from "../Update";
@@ -106,9 +107,10 @@ function PageSize({ onApply }: { onApply?(): void }) {
   useEffect(() => subscribe((x) => { setN(x.pageSize); setTxt(String(x.pageSize)); }), []);
   /** `true`: o tamanho mudou */
   const commit = () => {
-    const v = Math.round(Number(txt.replace(/\D/g, "")));
+    // N5: só inteiro positivo; 0, negativo ou lixo voltam ao valor anterior
+    const v = /^\d+$/.test(txt.trim()) ? Number(txt.trim()) : 0;
     if (!v || v < 1) { setTxt(String(n)); return false; }
-    const c = Math.min(v, 1_000_000);
+    const c = clampPageSize(v);
     setTxt(String(c));
     if (c === n) return false;
     save({ ...settings(), pageSize: c });
@@ -118,7 +120,7 @@ function PageSize({ onApply }: { onApply?(): void }) {
     <label className="page-size" title={t.setPageSizeHint}>
       {t.setPageSize}
       <input value={txt} inputMode="numeric" list="dbv-page-sizes" spellCheck={false}
-        onChange={(e) => setTxt(e.target.value.replace(/[^\d]/g, ""))}
+        onChange={(e) => setTxt(e.target.value.replace(/[^\d-]/g, ""))}
         onFocus={(e) => e.currentTarget.select()}
         onBlur={commit}
         onKeyDown={(e) => {
@@ -413,7 +415,7 @@ export default function ResultGrid(props: Props) {
     if (el.scrollTop + el.clientHeight < el.scrollHeight - ROW_H * 10) return;
     if (lastAuto.current === base) return;
     lastAuto.current = base;
-    onFetchMore();
+    void fetchMore();
   };
   // a página não enche a tela (sem barra de rolagem): busca a próxima também
   useEffect(() => {
@@ -831,6 +833,7 @@ export default function ResultGrid(props: Props) {
       toast(`${rep.applied} ${pl(rep.applied, t.geSaved, t.geSaved1)}${nDeleted ? ` - ${nDeleted} ${t.geDeletedN}` : ""}${rep.in_user_tx ? ` (${t.geInUserTx})` : rep.transactional ? "" : ` (${t.trWasNoTx})`}`, rep.in_user_tx ? 6000 : undefined);
       // relê a consulta para mostrar o que ficou no banco
       try {
+        if (!(await writeOk(sql))) return;
         const fresh = await api.execute(connId, sql, r.has_more ? Math.max(r.rows.length, 200) : null);
         setOver(fresh);
         const fl = new Map<number, Set<number> | "row">();
@@ -946,9 +949,12 @@ export default function ResultGrid(props: Props) {
         ctx.font = `700 ${base}`;
         const nameW = ctx.measureText(col.name).width;
         ctx.font = base;
-        let max = Math.max(nameW + 80, ctx.measureText(t.geDefault).width + 28);
+        // N16: espaço também para o tipo (jsonb, text[]...): sem ele, coluna de nome e
+        // valores curtos nunca mostrava o rótulo (mesma conta do cabeçalho, abaixo)
+        const typeW = col.type_name ? ctx.measureText(col.type_name).width * 0.86 + 72 : 80;
+        let max = Math.max(nameW + Math.max(80, typeW), ctx.measureText(t.geDefault).width + 28);
         for (let ri = 0; ri < lim; ri++) max = Math.max(max, ctx.measureText(cellText(r.rows[ri][c])).width + 28);
-        (next ??= { ...w })[c] = Math.round(Math.min(420, Math.max(60, max)));
+        (next ??= { ...w })[c] = Math.ceil(Math.min(420, Math.max(60, max)));
       });
       return next ?? w;
     });
@@ -1211,6 +1217,15 @@ export default function ResultGrid(props: Props) {
     }
     onFetchAll();
   };
+  // N5: +N linhas que passa do limite do Buscar tudo pede a mesma confirmação (uma vez, ao cruzar)
+  const fetchMore = async () => {
+    const have = r.rows.length, after = have + settings().pageSize;
+    if (have <= FETCH_ALL_WARN && after > FETCH_ALL_WARN) {
+      const msg = t.gridFetchAllMany.replace("{0}", after.toLocaleString()).replace("{1}", Math.ceil((after * Math.max(1, ncols) * 220) / 1048576).toLocaleString());
+      if (!(await ask(msg))) return;
+    }
+    onFetchMore();
+  };
 
   const onKey = (e: React.KeyboardEvent) => {
     const tag = (e.target as HTMLElement).tagName;
@@ -1278,9 +1293,17 @@ export default function ResultGrid(props: Props) {
     else if (e.key === "Escape") { e.preventDefault(); editRef.current = null; setEditing(null); requestAnimationFrame(() => wrap.current?.focus()); }
   };
 
+  /** N2: reexecutar uma consulta que o classificador marca como escrita (WHERE com
+   *  setval...) pede a confirmação do perfil antes; Bloquear o backend recusa sozinho */
+  const writeOk = async (q: string) => {
+    if (await api.sqlReadOnly([q], dialect ?? undefined).catch(() => false)) return true;
+    if (policyOf(meta?.conn) === "block") return true;
+    return confirmWriteFilter(meta?.conn);
+  };
   // COUNT(*) sobre a instrução original, na mesma conexão
   const doCount = async () => {
     if (!queryOk || !sql || !connId) return;
+    if (!(await writeOk(countSql(sql)))) return;
     setCount({ busy: true, text: t.gridCounting, err: false });
     try {
       const res = await api.execute(connId, countSql(sql), null);
@@ -1689,7 +1712,7 @@ export default function ResultGrid(props: Props) {
         {r.has_more && (
           <>
             {/* buscar mais relê a consulta: com mudanças pendentes elas se perderiam */}
-            <button disabled={busy || pending > 0} onClick={onFetchMore} title={t.fetchMore}>+{settings().pageSize.toLocaleString()} {t.rows}</button>
+            <button disabled={busy || pending > 0} onClick={() => void fetchMore()} title={t.fetchMore}>+{settings().pageSize.toLocaleString()} {t.rows}</button>
             <button disabled={busy || pending > 0} onClick={() => void fetchAll()}>{t.fetchAll}</button>
           </>
         )}

@@ -125,11 +125,27 @@ async fn mssql() {
     assert_eq!(r.columns[3].type_name, "decimal");
     assert_eq!(r.columns[18].type_name, "uniqueidentifier");
 
-    // navegador
+    // navegador: o banco da conexão é um nó como os outros (N6), schemas embaixo
     let root = s.children(&vec![]).await.unwrap();
-    assert!(names(&root).contains(&"app") && names(&root).contains(&"dbo"), "{:?}", names(&root));
-    assert!(!names(&root).contains(&"db_owner"));
-    assert_eq!(names(&s.root(&SchemaFilter::parse("ap*")).await.unwrap()), ["app"]);
+    let cur = match &s.execute("SELECT DB_NAME()", None).await.unwrap().rows[0][0] {
+        Value::Text(t) => t.clone(),
+        v => panic!("{v:?}"),
+    };
+    assert_eq!(root[0].name, cur, "{:?}", names(&root));
+    assert!(!names(&root).contains(&"dbo"), "{:?}", names(&root));
+    let own = s.children(&path(&[cur.as_str()])).await.unwrap();
+    assert!(names(&own).contains(&"app") && names(&own).contains(&"dbo"), "{:?}", names(&own));
+    assert!(!names(&own).contains(&"db_owner"));
+    // caminho com o banco e o caminho antigo (sem) dão o mesmo
+    let t4 = s.children(&path(&[cur.as_str(), "app", "tables"])).await.unwrap();
+    assert_eq!(names(&t4), ["dbv_f", "dbv_t"]);
+    assert_eq!(s.entity(&path(&[cur.as_str(), "app", "tables", "dbv_t"])).await.unwrap().name, "dbv_t");
+    assert!(s.ddl(&path(&[cur.as_str(), "app", "tables", "dbv_t"])).await.unwrap().contains("dbv_t"));
+    // filtro de schemas: o banco da conexão continua na raiz; embaixo, só os schemas do filtro
+    let root = s.root(&SchemaFilter::parse("ap*")).await.unwrap();
+    assert_eq!(root[0].name, cur, "{:?}", names(&root));
+    assert_eq!(names(&s.children(&path(&[cur.as_str()])).await.unwrap()), ["app"]);
+    s.root(&SchemaFilter::default()).await.unwrap();
     assert_eq!(s.children(&path(&["app"])).await.unwrap().len(), 5);
     let tables = s.children(&path(&["app", "tables"])).await.unwrap();
     assert_eq!(names(&tables), ["dbv_f", "dbv_t"]);

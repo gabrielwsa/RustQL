@@ -427,7 +427,7 @@ pub fn page_sql(src: DriverKind, table: &str, cols: &[String], filter: Option<&s
     let list = cols.iter().map(|c| edit::ident(src, c)).collect::<Vec<_>>().join(", ");
     let mut q = format!("SELECT {list} FROM {table}");
     if let Some(w) = filter.map(str::trim).filter(|w| !w.is_empty()) {
-        q.push_str(&format!(" WHERE {w}"));
+        q.push_str(&where_clause(w));
     }
     if order.is_empty() {
         return q;
@@ -444,16 +444,118 @@ pub fn page_sql(src: DriverKind, table: &str, cols: &[String], filter: Option<&s
 
 /// Erro do filtro (WHERE) da exportação/cópia com outra instrução junto.
 pub const FILTER_ERR: &str = "o WHERE aceita só uma condição: tire o ; (outra instrução não roda aqui)";
+/// Erro do filtro com parênteses que não fecham (`id < 60) or (1=1`).
+pub const FILTER_PARENS: &str = "o WHERE tem parênteses que não fecham: confira os ( e )";
 
 /// Confere o WHERE digitado no diálogo de exportar/copiar: tem de ser um pedaço só
-/// (`1=1; drop table x` viraria outra instrução no COUNT, na cópia e na exportação).
-/// Vazio = sem filtro.
+/// (`1=1; drop table x` viraria outra instrução no COUNT, na cópia e na exportação)
+/// e com os parênteses fechados (`id < 60) or (1=1` sairia do parêntese em volta e
+/// anularia a condição do keyset: linhas relidas). Vazio = sem filtro.
 pub fn check_filter(src: DriverKind, filter: Option<&str>) -> crate::Result<Option<String>> {
     match filter.map(str::trim).filter(|w| !w.is_empty()) {
         None => Ok(None),
-        Some(w) if crate::sql::is_single_fragment(w, Some(src)) => Ok(Some(w.to_string())),
-        Some(_) => Err(crate::Error::Database(FILTER_ERR.into())),
+        Some(w) if !crate::sql::is_single_fragment(w, Some(src)) => Err(crate::Error::Database(FILTER_ERR.into())),
+        Some(w) if !parens_balanced(src, w) => Err(crate::Error::Database(FILTER_PARENS.into())),
+        Some(w) => Ok(Some(w.to_string())),
     }
+}
+
+/// ` WHERE (filtro\n)`: entre parênteses (um `OR` não escapa das outras condições) e com
+/// quebra de linha antes do `)`, para um `-- comentário` no fim não engolir o resto.
+pub fn where_clause(filter: &str) -> String {
+    format!(" WHERE ({}\n)", filter.trim())
+}
+
+/// Parênteses do código (fora de strings, identificadores entre aspas e comentários)
+/// abrem e fecham na ordem. Só depois de [`crate::sql::is_single_fragment`] (que já
+/// recusa string/comentário sem fechar).
+fn parens_balanced(src: DriverKind, w: &str) -> bool {
+    let my = matches!(src, DriverKind::MySql | DriverKind::MariaDb);
+    let pg = src == DriverKind::Postgres;
+    let nested = matches!(src, DriverKind::Postgres | DriverKind::MsSql);
+    let b = w.as_bytes();
+    let (mut i, mut depth) = (0usize, 0i64);
+    // fim da linha do comentário `--`/`#`: \n, ou \r no PG/SQL Server
+    let eol = |i: usize| {
+        let mut j = i;
+        while j < b.len() && b[j] != b'\n' && !(b[j] == b'\r' && !my) {
+            j += 1;
+        }
+        j
+    };
+    while i < b.len() {
+        let c = b[i];
+        match c {
+            b'\'' | b'"' | b'`' => {
+                let escapes = my && c != b'`';
+                i += 1;
+                while i < b.len() {
+                    if escapes && b[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if b[i] == c {
+                        if b.get(i + 1) == Some(&c) {
+                            i += 2;
+                            continue;
+                        }
+                        break;
+                    }
+                    i += 1;
+                }
+                i += 1;
+            }
+            b'[' if matches!(src, DriverKind::MsSql | DriverKind::Sqlite) => {
+                while i < b.len() && b[i] != b']' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            b'#' if my => i = eol(i),
+            b'-' if b.get(i + 1) == Some(&b'-') && (!my || b.get(i + 2).is_none_or(|x| x.is_ascii_whitespace() || x.is_ascii_control())) => i = eol(i),
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                let mut level = 1;
+                i += 2;
+                while i < b.len() && level > 0 {
+                    if nested && b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+                        level += 1;
+                        i += 2;
+                    } else if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
+                        level -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            // $tag$ ... $tag$ do PG
+            b'$' if pg => {
+                let t = b[i + 1..].iter().take_while(|x| x.is_ascii_alphanumeric() || **x == b'_').count();
+                if b.get(i + 1 + t) == Some(&b'$') && !b.get(i + 1).is_some_and(u8::is_ascii_digit) {
+                    let tag = &w[i..i + t + 2];
+                    match w[i + t + 2..].find(tag) {
+                        Some(k) => i = i + t + 2 + k + tag.len(),
+                        None => return false,
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    depth == 0
 }
 
 /// SELECT da origem inteira (uma consulta só, continuada por cursor). Com chave,
@@ -476,7 +578,7 @@ pub fn keyset_sql(src: DriverKind, table: &str, cols: &[String], filter: Option<
     let list = cols.iter().map(|c| edit::ident(src, c)).collect::<Vec<_>>().join(", ");
     let mut conds = Vec::new();
     if let Some(w) = filter.map(str::trim).filter(|w| !w.is_empty()) {
-        conds.push(format!("({w})"));
+        conds.push(format!("({w}\n)"));
     }
     if let Some(v) = after.filter(|v| !v.is_empty() && v.len() == order.len()) {
         // (a, b) > (x, y) sem comparação de linha (o SQL Server não tem):
@@ -544,6 +646,9 @@ pub struct Reader {
     order: Vec<String>,
     key_idx: Vec<usize>,
     key_numeric: Vec<bool>,
+    /// ENUM/SET do MySQL na chave: membros na ordem (o ORDER BY usa a posição; `e > 'z'`
+    /// compararia o texto e perderia linhas, M5). A última chave vai como número.
+    key_members: Vec<Option<(bool, Vec<String>)>>,
     page: usize,
     pub mode: ReadMode,
     started: bool,
@@ -582,6 +687,10 @@ impl Reader {
             order: keys.iter().map(|(k, _)| k.clone()).collect(),
             key_idx,
             key_numeric: keys.iter().map(|(_, t)| classify_from(src, t).numeric()).collect(),
+            key_members: keys
+                .iter()
+                .map(|(_, t)| if matches!(src, DriverKind::MySql | DriverKind::MariaDb) { enum_members(t) } else { None })
+                .collect(),
             page: page.max(1),
             mode,
             started: false,
@@ -611,10 +720,13 @@ impl Reader {
                 self.key_idx
                     .iter()
                     .zip(&self.key_numeric)
-                    .map(|(&i, &num)| match &r[i] {
+                    .zip(&self.key_members)
+                    .map(|((&i, &num), members)| match (&r[i], members) {
+                        // ENUM/SET: a posição (o mesmo critério do ORDER BY)
+                        (Value::Text(s), Some((set, m))) => member_index(*set, m, s).map_or_else(|| edit::literal(self.src, &r[i]), |n| n.to_string()),
                         // DECIMAL que chega como texto: sem aspas (Db2 for i não converte)
-                        Value::Text(s) if num && is_number(s) => s.trim().to_string(),
-                        v => edit::literal(self.src, v),
+                        (Value::Text(s), _) if num && is_number(s) => s.trim().to_string(),
+                        (v, _) => edit::literal(self.src, v),
                     })
                     .collect(),
             );
@@ -707,6 +819,66 @@ impl Reader {
     pub fn has_cursor(&self) -> bool {
         self.cursor.is_some()
     }
+}
+
+/// Membros de `enum('a','b')` / `set('x','y')` (tipo do catálogo do MySQL), na ordem;
+/// `(true, ..)` = SET. `None` para os outros tipos.
+pub fn enum_members(type_text: &str) -> Option<(bool, Vec<String>)> {
+    let t = type_text.trim();
+    let low = t.to_ascii_lowercase();
+    let (set, rest) = if low.starts_with("enum(") {
+        (false, &t[5..])
+    } else if low.starts_with("set(") {
+        (true, &t[4..])
+    } else {
+        return None;
+    };
+    let b: Vec<char> = rest.chars().collect();
+    let (mut out, mut i) = (Vec::new(), 0);
+    while i < b.len() {
+        match b[i] {
+            '\'' => {
+                let mut v = String::new();
+                i += 1;
+                while i < b.len() {
+                    match b[i] {
+                        '\'' if b.get(i + 1) == Some(&'\'') => {
+                            v.push('\'');
+                            i += 2;
+                        }
+                        '\'' => break,
+                        '\\' if i + 1 < b.len() => {
+                            v.push(b[i + 1]);
+                            i += 2;
+                        }
+                        c => {
+                            v.push(c);
+                            i += 1;
+                        }
+                    }
+                }
+                out.push(v);
+                i += 1;
+            }
+            ')' => break,
+            _ => i += 1,
+        }
+    }
+    Some((set, out))
+}
+
+/// Valor numérico do ENUM (posição, 1 = primeiro; '' inválido = 0) ou do SET (bits).
+/// `None` se o texto não é membro (comparação como texto).
+fn member_index(set: bool, members: &[String], v: &str) -> Option<u64> {
+    let pos = |x: &str| members.iter().position(|m| m.eq_ignore_ascii_case(x));
+    if !set {
+        return if v.is_empty() { Some(0) } else { pos(v).map(|p| p as u64 + 1) };
+    }
+    let mut n = 0u64;
+    for part in v.split(',').filter(|p| !p.is_empty()) {
+        n |= 1u64.checked_shl(pos(part)? as u32)?;
+    }
+    Some(n)
 }
 
 /// INSERTs com várias linhas cada: no máximo `max_rows` linhas e ~`max_bytes` por instrução.
@@ -876,7 +1048,7 @@ mod tests {
         let c = vec!["ID".to_string()];
         assert_eq!(
             page_sql(DriverKind::Db2i, "LIB.T", &c, Some("ID > 1"), &c, 100, 50),
-            "SELECT ID FROM LIB.T WHERE ID > 1 ORDER BY ID OFFSET 100 ROWS FETCH FIRST 50 ROWS ONLY"
+            "SELECT ID FROM LIB.T WHERE (ID > 1\n) ORDER BY ID OFFSET 100 ROWS FETCH FIRST 50 ROWS ONLY"
         );
         assert_eq!(page_sql(DriverKind::Postgres, "t", &["id".into()], None, &[], 0, 50), "SELECT \"id\" FROM t");
         assert!(page_sql(DriverKind::Sqlite, "t", &["id".into()], None, &["id".into()], 0, 5).ends_with("LIMIT 5 OFFSET 0"));
@@ -892,7 +1064,44 @@ mod tests {
             assert_eq!(check_filter(d, Some("  ")).unwrap(), None);
             assert_eq!(check_filter(d, None).unwrap(), None);
             assert!(Reader::new(d, "t", &["id".into()], Some("1=1; delete from t"), &[], 10, ReadMode::Cursor).is_err());
+            // parênteses: desbalanceado sairia do ( ) em volta e anularia o keyset
+            for bad in ["id < 60) or (1=1", "(a = 1", "a = 1)", ") or (", "f(a))"] {
+                assert_eq!(check_filter(d, Some(bad)).unwrap_err().to_string(), FILTER_PARENS, "{d:?} {bad}");
+            }
+            for ok in ["(a = 1 or b = 2) and c in (1, 2)", "nome = ')' or nome = '('", "x = 1 /* ( */", "x = 1 -- )"] {
+                assert!(check_filter(d, Some(ok)).is_ok(), "{d:?} {ok}");
+            }
         }
+        assert!(check_filter(DriverKind::MsSql, Some("[a)] = 1")).is_ok());
+        assert!(check_filter(DriverKind::MySql, Some("`a)` = 1 # (")).is_ok());
+        // (`\'` depende do sql_mode: o classificador recusa a leitura ambígua, M2)
+        assert!(check_filter(DriverKind::MySql, Some("a = 'it''s )'")).is_ok());
+        assert!(check_filter(DriverKind::Postgres, Some("a = $$ ) $$")).is_ok());
+        assert!(check_filter(DriverKind::Postgres, Some("a = $x$ ) $x$ or (b = 1")).is_err());
+        // comentário de linha no fim: o ) do keyset fica na linha de baixo
+        let q = keyset_sql(DriverKind::MySql, "t", &["id".into()], Some("id > 3 -- só os novos"), &["id".into()], Some(&["10".into()]), 5);
+        assert_eq!(q, "SELECT `id` FROM t WHERE (id > 3 -- só os novos\n) AND `id` > 10 ORDER BY `id` LIMIT 5");
+        assert_eq!(where_clause(" a = 1 "), " WHERE (a = 1\n)");
+    }
+
+    #[test]
+    fn enum_keys_compare_by_position() {
+        // M5: ORDER BY e usa a posição do ENUM; a última chave vai como número
+        assert_eq!(enum_members("enum('z','a','it''s')"), Some((false, vec!["z".into(), "a".into(), "it's".into()])));
+        assert_eq!(enum_members("set('x','y')"), Some((true, vec!["x".into(), "y".into()])));
+        assert_eq!(enum_members("varchar(10)"), None);
+        assert_eq!(member_index(false, &["z".into(), "a".into()], "a"), Some(2));
+        assert_eq!(member_index(false, &["z".into(), "a".into()], ""), Some(0));
+        assert_eq!(member_index(true, &["x".into(), "y".into()], "x,y"), Some(3));
+        assert_eq!(member_index(false, &["z".into()], "q"), None);
+        let keys = vec![("e".to_string(), "enum('z','a')".to_string()), ("id".to_string(), "int".to_string())];
+        let mut r = Reader::new(DriverKind::MySql, "t", &["e".into(), "id".into()], None, &keys, 2, ReadMode::Keyset).unwrap();
+        r.remember(&[vec![Value::Text("z".into()), Value::Int(7)]]);
+        assert_eq!(r.keyset(), "SELECT `e`, `id` FROM t WHERE (`e` > 1 OR `e` = 1 AND `id` > 7) ORDER BY `e`, `id` LIMIT 2");
+        // fora do MySQL o texto continua texto
+        let mut r = Reader::new(DriverKind::Postgres, "t", &["e".into()], None, &keys[..1], 2, ReadMode::Keyset).unwrap();
+        r.remember(&[vec![Value::Text("z".into())]]);
+        assert!(r.keyset().contains("> 'z'"), "{}", r.keyset());
     }
 
     #[test]
@@ -902,7 +1111,7 @@ mod tests {
         assert_eq!(keyset_sql(DriverKind::Postgres, "t", &c, None, &k, None, 10), "SELECT \"id\", \"nome\" FROM t ORDER BY \"id\" LIMIT 10");
         assert_eq!(
             keyset_sql(DriverKind::Postgres, "t", &c, Some("a = 1 or b = 2"), &k, Some(&["5".into()]), 10),
-            "SELECT \"id\", \"nome\" FROM t WHERE (a = 1 or b = 2) AND \"id\" > 5 ORDER BY \"id\" LIMIT 10"
+            "SELECT \"id\", \"nome\" FROM t WHERE (a = 1 or b = 2\n) AND \"id\" > 5 ORDER BY \"id\" LIMIT 10"
         );
         let k2 = vec!["a".to_string(), "b".to_string()];
         assert_eq!(
@@ -910,7 +1119,7 @@ mod tests {
             r#"SELECT TOP (7) "a", "b" FROM t WHERE ("a" > 1 OR "a" = 1 AND "b" > 'x') ORDER BY "a", "b""#
         );
         assert!(keyset_sql(DriverKind::Db2i, "L.T", &k, None, &k, None, 3).ends_with(" FETCH FIRST 3 ROWS ONLY"));
-        assert_eq!(select_sql(DriverKind::MySql, "t", &k, Some("x > 1"), &k), "SELECT `id` FROM t WHERE x > 1 ORDER BY `id`");
+        assert_eq!(select_sql(DriverKind::MySql, "t", &k, Some("x > 1"), &k), "SELECT `id` FROM t WHERE (x > 1\n) ORDER BY `id`");
         assert_eq!(read_mode(DriverKind::Postgres, true, false), ReadMode::Cursor);
         assert_eq!(read_mode(DriverKind::MsSql, false, false), ReadMode::Cursor);
         assert_eq!(read_mode(DriverKind::MySql, true, false), ReadMode::Keyset);

@@ -940,8 +940,14 @@ pub struct ScriptRun {
     pub transactional: bool,
     /// rodou num SAVEPOINT dentro da transação aberta no editor (falta o COMMIT dele)
     pub in_user_tx: bool,
+    /// o erro desfez também a transação aberta no editor (SQL Server: erro que aborta o
+    /// lote, ex. Msg 245): o que o usuário tinha feito nela antes se perdeu (M4)
+    pub user_tx_lost: bool,
     pub error: Option<String>,
 }
+
+/// Erro do editor de colunas no MySQL/MariaDB com transação aberta no editor (M3).
+pub const MYSQL_DDL_IN_TX: &str = "há uma transação aberta no editor desta conexão e cada ALTER do MySQL/MariaDB faz COMMIT dela: faça COMMIT ou ROLLBACK antes de aplicar";
 
 /// BEGIN/COMMIT/ROLLBACK para DDL: só onde o DDL é transacional (PG, SQLite,
 /// SQL Server). MySQL faz COMMIT implícito a cada DDL e o Db2 for i roda sem
@@ -959,8 +965,13 @@ pub fn ddl_transaction(d: DriverKind) -> Option<(&'static str, &'static str, &'s
 /// tudo. Sem: para no primeiro erro. Erro nunca some: vem em `error`, com `done`
 /// dizendo quantas instruções ficaram valendo (as outras continuam pendentes na tela).
 pub async fn run_script(s: &mut dyn crate::driver::Session, d: DriverKind, stmts: &[String]) -> Result<ScriptRun> {
-    use crate::edit::{TxMode, savepoint, tx_close, undone_note};
+    use crate::edit::{TxMode, savepoint, tx_close, undone_note, user_tx_open};
     let total = stmts.len();
+    // M3: DDL do MySQL/MariaDB faz COMMIT implícito: a transação do usuário seria
+    // confirmada sem ele pedir (como a cópia, `gui/src-tauri/src/transfer.rs`)
+    if matches!(d, DriverKind::MySql | DriverKind::MariaDb) && user_tx_open(s, d).await? {
+        return Err(Error::Database(MYSQL_DDL_IN_TX.into()));
+    }
     let mode = match ddl_transaction(d) {
         None => TxMode::None,
         Some(_) if s.in_transaction().await? == Some(true) => match savepoint(d) {
@@ -986,23 +997,33 @@ pub async fn run_script(s: &mut dyn crate::driver::Session, d: DriverKind, stmts
     }
     let transactional = mode.transactional();
     let in_user_tx = mode.in_user_tx();
+    let mut user_tx_lost = false;
     let error = match (failed, transactional) {
         (None, _) => {
             if let Err(e) = tx_close(s, mode, true).await {
-                return Ok(ScriptRun { done: 0, total, transactional, in_user_tx, error: Some(format!("COMMIT falhou: {e}")) });
+                return Ok(ScriptRun { done: 0, total, transactional, in_user_tx, user_tx_lost, error: Some(format!("COMMIT falhou: {e}")) });
             }
             None
         }
         (Some(msg), true) => {
-            // SQL Server desfaz sozinho a transação em erros que abortam o lote (245,
-            // conversão): o ROLLBACK falha, mas não há mais transação aberta
-            let ok = tx_close(s, mode, false).await.is_ok() || (matches!(mode, TxMode::Sql(..)) && s.in_transaction().await.ok().flatten() == Some(false));
-            done = if ok { 0 } else { done };
-            Some(format!("{msg} ({})", undone_note(mode, ok)))
+            let closed = tx_close(s, mode, false).await.is_ok();
+            // SQL Server desfaz sozinho a transação INTEIRA em erros que abortam o lote
+            // (245, conversão): o ROLLBACK (ou ROLLBACK até o SAVEPOINT) falha, mas não há
+            // mais transação aberta: nada ficou gravado, nem o que o usuário fez antes
+            let gone = !closed && s.in_transaction().await.ok().flatten() == Some(false);
+            user_tx_lost = gone && in_user_tx;
+            done = if closed || gone { 0 } else { done };
+            let note = match (closed, gone, in_user_tx) {
+                (true, ..) => undone_note(mode, true),
+                (false, true, false) => "nada foi gravado",
+                (false, true, true) => "nada foi gravado; o banco desfez também a transação aberta no editor: o que ela tinha feito antes foi perdido",
+                (false, false, _) => undone_note(mode, false),
+            };
+            Some(format!("{msg} ({note})"))
         }
         (Some(msg), false) => Some(format!("{msg} (sem transação: {done} já aplicadas, as outras não rodaram)")),
     };
-    Ok(ScriptRun { done, total, transactional, in_user_tx, error })
+    Ok(ScriptRun { done, total, transactional, in_user_tx, user_tx_lost, error })
 }
 
 #[cfg(test)]
@@ -1445,6 +1466,8 @@ mod tests {
         in_tx: Option<bool>,
         fail_on: Option<&'static str>,
         log: Vec<String>,
+        /// o erro desfaz a transação inteira (SQL Server, Msg 245): ROLLBACK depois falha
+        abort: bool,
     }
 
     #[async_trait::async_trait]
@@ -1458,7 +1481,13 @@ mod tests {
         async fn execute(&mut self, sql: &str, _f: Option<usize>) -> Result<crate::model::QueryResult> {
             self.log.push(sql.to_string());
             if self.fail_on.is_some_and(|f| sql.contains(f)) {
+                if self.abort {
+                    self.in_tx = Some(false);
+                }
                 return Err(Error::Database("falhou".into()));
+            }
+            if self.abort && self.in_tx == Some(false) && sql.starts_with("ROLLBACK") {
+                return Err(Error::Database("Msg 3903: sem transação".into()));
             }
             Ok(Default::default())
         }
@@ -1493,7 +1522,7 @@ mod tests {
     fn run_script_transaction_or_stop() {
         let stmts = vec!["ALTER TABLE t DROP COLUMN b".to_string(), "ALTER TABLE t ADD COLUMN nova".to_string(), "COMMENT x".to_string()];
         let run = |d, in_tx, fail_on| {
-            let mut s = Fake { in_tx, fail_on, log: vec![] };
+            let mut s = Fake { in_tx, fail_on, log: vec![], abort: false };
             let r = block_on(run_script(&mut s, d, &stmts)).unwrap();
             (r, s.log)
         };
@@ -1521,5 +1550,38 @@ mod tests {
             assert!(r.error.as_deref().is_some_and(|e| e.contains("instrução 2 de 3")));
             assert_eq!(log.len(), 2, "{log:?}");
         }
+    }
+
+    #[test]
+    fn run_script_mysql_refuses_user_tx() {
+        // M3: o ALTER faria COMMIT implícito da transação do usuário: recusa sem rodar nada
+        let stmts = vec!["ALTER TABLE t DROP COLUMN b".to_string()];
+        for d in [DriverKind::MySql, DriverKind::MariaDb] {
+            let mut s = Fake { in_tx: Some(true), fail_on: None, log: vec![], abort: false };
+            let e = block_on(run_script(&mut s, d, &stmts)).unwrap_err();
+            assert_eq!(e.to_string(), MYSQL_DDL_IN_TX);
+            assert!(s.log.is_empty(), "{:?}", s.log);
+            // o driver não sabe dizer: o SAVEPOINT de teste acusa a transação
+            let mut s = Fake { in_tx: None, fail_on: None, log: vec![], abort: false };
+            assert!(block_on(run_script(&mut s, d, &stmts)).is_err());
+            assert!(!s.log.iter().any(|l| l.starts_with("ALTER")), "{:?}", s.log);
+        }
+    }
+
+    #[test]
+    fn run_script_mssql_batch_abort() {
+        // M4: erro que aborta o lote dentro da transação do usuário: nada fica gravado e a
+        // transação dele também foi desfeita; o relatório diz isso (não "ROLLBACK falhou")
+        let stmts = vec!["ALTER TABLE t DROP COLUMN b".to_string(), "ALTER TABLE t ADD c AS 1/'x'".to_string()];
+        let mut s = Fake { in_tx: Some(true), fail_on: Some("ADD"), log: vec![], abort: true };
+        let r = block_on(run_script(&mut s, DriverKind::MsSql, &stmts)).unwrap();
+        assert_eq!((r.done, r.in_user_tx, r.user_tx_lost), (0, true, true), "{r:?}");
+        let e = r.error.unwrap();
+        assert!(e.contains("nada foi gravado") && e.contains("transação aberta no editor") && !e.contains("ROLLBACK falhou"), "{e}");
+        // sem transação do usuário: só "nada foi gravado"
+        let mut s = Fake { in_tx: Some(false), fail_on: Some("ADD"), log: vec![], abort: true };
+        let r = block_on(run_script(&mut s, DriverKind::MsSql, &stmts)).unwrap();
+        assert_eq!((r.done, r.user_tx_lost), (0, false));
+        assert!(r.error.unwrap().ends_with("(nada foi gravado)"));
     }
 }

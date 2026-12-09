@@ -1245,6 +1245,13 @@ mod tests {
     }
 
     async fn test_round_trip(ti: TypeInfo, d: ColumnData<'_>) {
+        let want = d.clone();
+        test_encode_decode(ti, d, want).await
+    }
+
+    /// Encodes `d` and checks that decoding gives `want` (RustQL: money/smallmoney
+    /// decode as an exact `Numeric` with scale 4, not the `F64` that was sent).
+    async fn test_encode_decode(ti: TypeInfo, d: ColumnData<'_>, want: ColumnData<'_>) {
         let mut buf = BytesMut::new();
         let mut buf_with_ti = BytesMutWithTypeInfo::new(&mut buf).with_type_info(&ti);
 
@@ -1257,7 +1264,7 @@ mod tests {
             .await
             .expect("decode must succeed");
 
-        assert_eq!(nd, d);
+        assert_eq!(nd, want);
 
         reader
             .read_u8()
@@ -2067,18 +2074,20 @@ mod tests {
 
     #[tokio::test]
     async fn f64_with_fixedlen_money() {
-        test_round_trip(
+        test_encode_decode(
             TypeInfo::FixedLen(FixedLenType::Money),
             ColumnData::F64(Some(3.5)),
+            ColumnData::Numeric(Some(Numeric::new_with_scale(35000, 4))),
         )
         .await;
     }
 
     #[tokio::test]
     async fn f64_with_fixedlen_smallmoney() {
-        test_round_trip(
+        test_encode_decode(
             TypeInfo::FixedLen(FixedLenType::Money4),
             ColumnData::F64(Some(3.5)),
+            ColumnData::Numeric(Some(Numeric::new_with_scale(35000, 4))),
         )
         .await;
     }
@@ -2219,9 +2228,10 @@ mod tests {
 
     #[tokio::test]
     async fn f64_with_varlen_money() {
-        test_round_trip(
+        test_encode_decode(
             TypeInfo::VarLenSized(VarLenContext::new(VarLenType::Money, 8, None)),
             ColumnData::F64(Some(3.5)),
+            ColumnData::Numeric(Some(Numeric::new_with_scale(35000, 4))),
         )
         .await;
     }
@@ -2410,7 +2420,7 @@ mod tests {
 
         let reader = &mut buf.into_sql_read_bytes();
         let nd = ColumnData::decode(reader, &ti).await.unwrap();
-        assert_eq!(nd, ColumnData::F64(Some(3.5)));
+        assert_eq!(nd, ColumnData::Numeric(Some(Numeric::new_with_scale(35000, 4))));
     }
 
     #[tokio::test]

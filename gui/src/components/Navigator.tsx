@@ -178,13 +178,29 @@ export default function Navigator(p: Props) {
     return out;
   }, [cache, filter, p.conns]);
 
-  // agrupa por pasta, como o "Database Navigator" do DBeaver
-  const groups = new Map<string, ConnectionConfig[]>();
+  // agrupa por pasta, como o "Database Navigator" do DBeaver; `/` aninha (N1:
+  // "Testes/MySQL" fica dentro de "Testes", igual às pastas importadas do DBeaver)
+  const groups = new Map<string, FolderNode>();
   for (const c of [...p.conns].sort((a, b) => a.name.localeCompare(b.name))) {
     if (filter && !c.name.toLowerCase().includes(filter) && !hits.has(c.id)) continue;
-    const k = c.folder ?? "";
-    groups.set(k, [...(groups.get(k) ?? []), c]);
+    const parts = (c.folder ?? "").split("/").map((s) => s.trim()).filter(Boolean);
+    const top = parts[0] ?? "";
+    let node: FolderNode | undefined = groups.get(top);
+    if (!node) groups.set(top, (node = { name: top, conns: [], kids: new Map() }));
+    for (const name of parts.slice(1)) {
+      let k: FolderNode | undefined = node.kids.get(name);
+      if (!k) node.kids.set(name, (k = { name, conns: [], kids: new Map() }));
+      node = k;
+    }
+    node.conns.push(c);
   }
+  const renderFolder = (f: FolderNode, key: string, depth: number): React.ReactNode => (
+    <div key={key} className={depth ? "folder-sub" : undefined}>
+      {f.name && <div className="folder">{"\uf07b"} {f.name}</div>}
+      {f.conns.map((c) => <ConnNode key={c.id} c={c} {...p} onReset={reset} onFilterEdit={setEditFilter} />)}
+      {[...f.kids.values()].sort((a, b) => a.name.localeCompare(b.name)).map((k) => renderFolder(k, `${key}/${k.name}`, depth + 1))}
+    </div>
+  );
 
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const toggleConn = useCallback((id: string) => setCollapsed((s) => {
@@ -321,12 +337,7 @@ export default function Navigator(p: Props) {
             <button onClick={p.onImport}>{"\uf019"} {t.importDbeaver}</button>
           </div>
         )}
-        {[...groups].map(([folder, list]) => (
-          <div key={folder}>
-            {folder && <div className="folder">{"\uf07b"} {folder}</div>}
-            {list.map((c) => <ConnNode key={c.id} c={c} {...p} onReset={reset} onFilterEdit={setEditFilter} />)}
-          </div>
-        ))}
+        {[...groups.values()].map((f) => renderFolder(f, f.name, 0))}
       </div>
       {showSettings && <SettingsDialog conns={p.conns} onConnsChanged={p.onConnChanged} onClose={() => setShowSettings(false)} />}
       {editFilter && (
@@ -343,6 +354,9 @@ export default function Navigator(p: Props) {
     </TreeCtx.Provider>
   );
 }
+
+/** pasta de conexões: subpastas (`Pai/Filha`) e as conexões dela */
+interface FolderNode { name: string; conns: ConnectionConfig[]; kids: Map<string, FolderNode> }
 
 function ConnNode({ c, onReset, onFilterEdit, ...p }: Props & {
   c: ConnectionConfig; onReset(id: string, keepOpen?: boolean): void; onFilterEdit(c: ConnectionConfig): void;
@@ -426,9 +440,9 @@ function ObjectTree({ conn, path, depth, shown }: { conn: ConnectionConfig; path
       ...(isData ? [{ label: t.viewData, icon: "\uf0ce", run: () => actions.onViewData(conn, p) }] : []),
       ...(hasDdl ? [{ label: t.showDdl, icon: "\uf121", run: () => actions.onDdl(conn, p) }] : []),
       ...(isData && (kind === "table" || kind === "view") ? [{ label: t.trMenu, icon: "\uf019", run: () => tree.copyTable(conn, p) }] : []),
-      ...(kind === "table" && isEntityPath(p) ? [{ label: t.erdMenu, icon: "\uf1e0", run: () => window.dispatchEvent(new CustomEvent("rustql:erd", { detail: { connId: conn.id, base: conn.driver === "sqlite" ? [] : p.slice(0, 1), focus: p } })) }] : []),
-      ...(kind === "schema" || kind === "database" || (conn.driver === "sqlite" && kind === "folder" && p[p.length - 1] === "tables")
-        ? [{ label: t.erdMenuSchema, icon: "\uf1e0", run: () => window.dispatchEvent(new CustomEvent("rustql:erd", { detail: { connId: conn.id, base: conn.driver === "sqlite" ? [] : p.slice(0, 1), focus: null } })) }] : []),
+      ...(kind === "table" && isEntityPath(p) ? [{ label: t.erdMenu, icon: "\uf1e0", run: () => window.dispatchEvent(new CustomEvent("rustql:erd", { detail: { connId: conn.id, base: splitPath(conn, p).base, focus: p } })) }] : []),
+      ...(kind === "schema" || (kind === "database" && conn.driver !== "mssql") || (conn.driver === "sqlite" && kind === "folder" && p[p.length - 1] === "tables")
+        ? [{ label: t.erdMenuSchema, icon: "\uf1e0", run: () => window.dispatchEvent(new CustomEvent("rustql:erd", { detail: { connId: conn.id, base: splitPath(conn, p).base, focus: null } })) }] : []),
       ...obj.create.map((it, i) => ({ ...it, sep: i === 0 && (isData || hasDdl) })),
       ...(isData || hasDdl || kind === "schema" || kind === "database" ? [{
         label: t.copyName, icon: "\uf0c5", sep: true,

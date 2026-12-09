@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use dbviwear_core::driver::{CancelHandle, Driver, Session};
-use dbviwear_core::entity::{ConstraintKind, Entity, EntityColumn, EntityConstraint, EntityForeignKey, EntityIndex, EntityTrigger, prop};
+use dbviwear_core::entity::{ConstraintKind, Entity, EntityColumn, EntityConstraint, EntityForeignKey, EntityIndex, EntityTrigger, SchemaFilter, prop};
 use dbviwear_core::model::{Column, ConnectionConfig, DbObject, DriverKind, ObjectKind, ObjectPath, QueryResult, Value};
 use dbviwear_core::{Error, Result};
 use futures_util::TryStreamExt;
@@ -23,6 +23,11 @@ use tokio::sync::oneshot;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
 use crate::common::{base64, folder, folders, obj, page_size, wants_more};
+
+/// Nome de pasta do navegador (2º nível de `[schema, pasta, ...]`).
+fn is_folder(x: &str) -> bool {
+    [folder::TABLES, folder::VIEWS, folder::FUNCTIONS, folder::PROCEDURES, folder::SEQUENCES].contains(&x)
+}
 
 type Conn = Client<Compat<TcpStream>>;
 
@@ -82,6 +87,7 @@ impl Driver for MsDriver {
         let dispatch = tracing::Dispatch::new(tds_log::Capture(log.clone()));
         Ok(Box::new(MsSession {
             client: Some(client), cancel, read_only: cfg.read_only, cfg: c, log, dispatch, cursors: BTreeMap::new(), last_cursor: 0,
+            schema_filter: SchemaFilter::default(),
         }))
     }
 }
@@ -127,6 +133,9 @@ pub struct MsSession {
     /// cursores de API abertos para `fetch_more`, por id (crescente: o 1º é o mais antigo)
     cursors: BTreeMap<u64, Opened>,
     last_cursor: u64,
+    /// filtro de schemas da conexão (último `root`): vale para os schemas embaixo do nó
+    /// do banco da conexão (N6)
+    schema_filter: SchemaFilter,
 }
 
 /// Cursor de API do servidor (sp_cursoropen) deixado aberto para "buscar mais".
@@ -209,6 +218,17 @@ impl MsSession {
 
     async fn pairs(&mut self, sql: &str, params: &[&str]) -> Result<Vec<(String, Option<String>)>> {
         Ok(self.rows(sql, params).await?.iter().map(|r| (txt(&r[0]).unwrap_or_default(), r.get(1).and_then(txt))).collect())
+    }
+
+    /// `[x, rest..]` é caminho do banco DA CONEXÃO na árvore (`[banco, schema, pasta,
+    /// objeto]`, N6)? Caminho antigo `[schema, pasta, objeto]` continua valendo: com uma
+    /// pasta logo depois, `x` é schema.
+    async fn own_db(&mut self, x: &str, rest: &[String]) -> Result<bool> {
+        if rest.first().is_some_and(|r| is_folder(r)) {
+            return Ok(false);
+        }
+        let r = self.rows("SELECT CAST(CASE WHEN DB_ID(@P1) = DB_ID() THEN 1 ELSE 0 END AS int)", &[x]).await?;
+        Ok(r.first().is_some_and(|r| r[0] == Value::Int(1)))
     }
 
     /// `x` (1º nível de um caminho do navegador) é OUTRO banco do servidor e não um
@@ -879,9 +899,33 @@ impl Session for MsSession {
         Ok(r.first().and_then(|r| match r[0] { Value::Int(n) => Some(n > 0), _ => None }))
     }
 
+    /// Raiz: os bancos (o da conexão primeiro, sempre); o filtro de schemas vale para
+    /// os outros bancos (pelo nome, como antes) e para os schemas do banco da conexão.
+    async fn root(&mut self, filter: &SchemaFilter) -> Result<Vec<DbObject>> {
+        self.schema_filter = filter.clone();
+        let mut v = self.children(&Vec::new()).await?;
+        if v.is_empty() {
+            return Ok(v);
+        }
+        let own = v.remove(0);
+        let mut out = vec![own];
+        out.extend(filter.apply(v));
+        Ok(out)
+    }
+
     async fn children(&mut self, parent: &ObjectPath) -> Result<Vec<DbObject>> {
         let p: Vec<&str> = parent.iter().map(String::as_str).collect();
         let to = |v: Vec<(String, Option<String>)>, kind, kids| v.into_iter().map(|(n, d)| obj(n, kind, kids, d)).collect::<Vec<_>>();
+        // N6: o banco da conexão é um nó como os outros; embaixo, os schemas
+        if let [db, rest @ ..] = parent.as_slice()
+            && self.own_db(db, rest).await?
+        {
+            if rest.is_empty() {
+                let v = self.schemas().await?;
+                return Ok(self.schema_filter.apply(v));
+            }
+            return self.children(&rest.to_vec()).await;
+        }
         // B13: os outros bancos do servidor, navegáveis dentro do mesmo caminho
         if let [db, rest @ ..] = parent.as_slice()
             && self.other_db(db).await?
@@ -892,16 +936,17 @@ impl Session for MsSession {
             return r.and_then(|v| restored.map(|_| v));
         }
         Ok(match p.as_slice() {
-            // schemas do banco da conexão e, depois, os outros bancos que o login acessa
+            // o banco da conexão (primeiro) e os outros que o login acessa, todos como nó
+            // de banco com os schemas embaixo (N6): caminho `[banco, schema, pasta, objeto]`,
+            // o mesmo do `qualifiedName` da tela (gui/src/api.ts)
             [] => {
-                let mut v = self.schemas().await?;
                 let dbs = self.pairs(
-                    "SELECT name, NULL FROM sys.databases WHERE database_id <> DB_ID() AND state = 0 \
-                     AND HAS_DBACCESS(name) = 1 ORDER BY name",
+                    "SELECT name, NULL FROM sys.databases WHERE database_id = DB_ID() \
+                     OR (state = 0 AND HAS_DBACCESS(name) = 1) \
+                     ORDER BY CASE WHEN database_id = DB_ID() THEN 0 ELSE 1 END, name",
                     &[],
                 ).await?;
-                v.extend(to(dbs, ObjectKind::Database, true));
-                v
+                to(dbs, ObjectKind::Database, true)
             }
             [_] => folders(&[folder::TABLES, folder::VIEWS, folder::FUNCTIONS, folder::PROCEDURES, folder::SEQUENCES]),
             [s, folder::TABLES] => to(self.pairs(TABLES_SQL, &[s]).await?, ObjectKind::Table, true),
@@ -918,6 +963,12 @@ impl Session for MsSession {
     }
 
     async fn ddl(&mut self, path: &ObjectPath) -> Result<String> {
+        if let [db, rest @ ..] = path.as_slice()
+            && !rest.is_empty()
+            && self.own_db(db, rest).await?
+        {
+            return self.ddl(&rest.to_vec()).await;
+        }
         if let [db, rest @ ..] = path.as_slice()
             && !rest.is_empty()
             && self.other_db(db).await?
@@ -953,6 +1004,12 @@ impl Session for MsSession {
     }
 
     async fn entity(&mut self, path: &ObjectPath) -> Result<Entity> {
+        if let [db, rest @ ..] = path.as_slice()
+            && rest.len() >= 3
+            && self.own_db(db, rest).await?
+        {
+            return self.entity(&rest.to_vec()).await;
+        }
         if let [db, rest @ ..] = path.as_slice()
             && rest.len() >= 3
             && self.other_db(db).await?

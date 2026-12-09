@@ -1,5 +1,5 @@
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { ConnectionConfig } from "../api";
 import { Entity, EntityColumn } from "../entity/api";
 import { t, pl } from "../i18n";
@@ -78,6 +78,11 @@ const same = (a: ColumnDef, b: ColumnDef) =>
 
 const nn = (s: string) => (s.trim() ? s : null);
 
+/** N4: aplicou só parte (MySQL/Db2, sem transação): as pendências que não rodaram e o erro.
+ *  Fora do componente: recarregar a entidade desmonta o editor (EntityEditor mostra
+ *  "carregando"), e um ref perderia tudo. Chave: conexão + schema + tabela. */
+const leftovers = new Map<string, { rows: Row[]; keys: Set<string>; err: string }>();
+
 interface Props {
   conn: ConnectionConfig;
   ent: Entity;
@@ -99,22 +104,24 @@ export default function ColumnsEditor({ conn, ent, onApplied }: Props) {
   const [opStmts, setOpStmts] = useState<string[][]>([]);
   // aplicou só parte (sem transação): ao recarregar, as pendências que não rodaram
   // voltam por cima da estrutura nova, com o erro
-  const pending = useRef<{ rows: Row[]; keys: Set<string>; err: string } | null>(null);
+  const stashKey = `${conn.id}\u0000${ent.schema ?? ""}\u0000${ent.name}`;
 
   useEffect(() => { objectsApi.types(drv).then(setTypes, () => setTypes([])); }, [drv]);
   useEffect(() => {
     const fresh = ent.columns.map((c) => fromEntity(c, drv));
-    const p = pending.current;
-    pending.current = null;
+    const p = leftovers.get(stashKey);
+    leftovers.delete(stashKey);
     if (!p) { setRows(fresh); setRunErr(null); return; }
+    // pela coluna de origem; ou pelo nome novo (o RENAME rodou e o resto da alteração não)
     const out = fresh.map((f) => {
-      const o = p.rows.find((r) => r.orig && p.keys.has(r.key) && r.orig.name === f.orig!.name);
+      const o = p.rows.find((r) => r.orig && p.keys.has(r.key) && r.orig.name === f.orig!.name)
+        ?? p.rows.find((r) => r.orig && !r.drop && p.keys.has(r.key) && r.cur.name === f.orig!.name);
       return o ? { ...f, cur: o.drop ? f.cur : { ...o.cur }, drop: o.drop } : f;
     });
     for (const r of p.rows) if (!r.orig && p.keys.has(r.key)) out.push(r);
     setRows(out);
     setRunErr(p.err);
-  }, [ent, drv]);
+  }, [ent, drv]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const schema = ent.schema ?? null;
   const table = ent.name;
@@ -175,9 +182,11 @@ export default function ColumnsEditor({ conn, ent, onApplied }: Props) {
     if (!stmts.length || busy) return;
     if (conn.read_only) return setRunErr(t.objReadOnly);
     const drops = rows.some((r) => r.orig && r.drop);
+    // MySQL/MariaDB: DDL não volta atrás (cada ALTER grava na hora, sem transação)
+    const myNote = drv === "mysql" || drv === "mariadb" ? `\n\n${t.ceMyNoTx}` : "";
     if (policyOf(conn) !== "allow") {
-      if (!(await policyCheck(conn, t.objConfirmProd + `\n\n${script}`))) return;
-    } else if (drops && !(await ask(t.objConfirmDrop + `\n\n${script}`, true))) return;
+      if (!(await policyCheck(conn, t.objConfirmProd + myNote + `\n\n${script}`))) return;
+    } else if (drops && !(await ask(t.objConfirmDrop + myNote + `\n\n${script}`, true))) return;
     setBusy(true);
     setRunErr(null);
     // B5: o backend roda numa transação (PG/SQLite/SQL Server) ou para no 1º erro
@@ -195,7 +204,7 @@ export default function ColumnsEditor({ conn, ent, onApplied }: Props) {
         let n = 0;
         const left = new Set<string>();
         per.forEach((s, i) => { n += s.length; if (n > r.done) left.add(keys[i]); });
-        pending.current = { rows, keys: left, err: `${r.error}\n(${t.objPartial})` };
+        leftovers.set(stashKey, { rows, keys: left, err: `${r.error}\n(${t.objPartial})` });
         onApplied();
       }
     } catch (e) {

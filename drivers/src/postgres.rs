@@ -264,7 +264,9 @@ impl PgSession {
         let tx_control = TX_CONTROL.contains(&kw.as_str());
         if ro {
             ro_guard(sql, &kw)?;
-            if state == b'I' {
+            // antes de toda instrução, também dentro de transação (vale para as próximas;
+            // a atual já começou READ ONLY). Transação abortada recusaria o SET.
+            if state != b'E' {
                 client.batch_execute(RO_SET).await.map_err(pg_err)?;
             }
         }
@@ -516,6 +518,11 @@ fn ro_guard(sql: &str, kw: &str) -> Result<()> {
     if bad(&raw) || bad(&code) {
         return Err(Error::Database("conexão somente leitura: não é permitido mudar a transação para leitura e escrita".into()));
     }
+    // SET/RESET fora da lista segura (nome decodificado, `U&"..."`), set_config, DO,
+    // DISCARD, dblink e funções com efeito fora da transação
+    if let Some(w) = dbviwear_core::sql::pg_ro_violation(sql) {
+        return Err(Error::Database(format!("conexão somente leitura: {w} não é permitido")));
+    }
     Ok(())
 }
 
@@ -747,12 +754,17 @@ fn pg_err(e: tokio_postgres::Error) -> Error {
     if e.is_closed() || io { Error::ConnectionLost(s) } else { Error::Database(s) }
 }
 
-/// O servidor encerrou a sessão: FATAL/PANIC (o backend sai depois de mandar) ou os
-/// 57P0x (admin_shutdown, crash_shutdown, cannot_connect_now, idle_session_timeout).
-/// Classe 08 com severidade ERROR vem de FDW/dblink (conexão REMOTA): a nossa segue viva.
+/// O servidor encerrou a sessão: FATAL/PANIC (o backend sai depois de mandar; os 57P0x
+/// de verdade, admin_shutdown/idle_session_timeout..., vêm sempre como FATAL).
+/// Um 57P0x com severidade ERROR é `RAISE ... USING ERRCODE = '57P01'` de código do
+/// usuário, e classe 08 com ERROR vem de FDW/dblink (conexão REMOTA): a nossa segue viva.
+/// Sem severidade legível (servidor antigo), vale o código.
 fn session_ended(db: &tokio_postgres::error::DbError) -> bool {
     use tokio_postgres::error::Severity;
-    matches!(db.parsed_severity(), Some(Severity::Fatal | Severity::Panic)) || db.code().code().starts_with("57P0")
+    match db.parsed_severity() {
+        Some(s) => matches!(s, Severity::Fatal | Severity::Panic),
+        None => db.code().code().starts_with("57P0"),
+    }
 }
 
 const SCHEMA_SQL: &str = "select nspname::text, null::text from pg_namespace \
@@ -1669,6 +1681,12 @@ mod tests {
         assert!(ro_guard("select set_config('default_transaction_read_only', 'off', false)", "select").is_err());
         assert!(ro_guard("select 1", "select").is_ok());
         assert!(ro_guard("show transaction_read_only", "show").is_ok());
+        // C3/M1: U&, SET fora da lista, set_config montado, dblink
+        assert!(ro_guard(r#"set U&"transaction\005fread\005fonly" = off"#, "set").is_err());
+        assert!(ro_guard("set local default_transaction_read_only to off", "set").is_err());
+        assert!(ro_guard("select set_config('default_' || 'transaction_read_only', 'off', false)", "select").is_err());
+        assert!(ro_guard("select dblink_exec('dbname=x', 'delete from t')", "select").is_err());
+        assert!(ro_guard("set search_path = public", "set").is_ok());
     }
 
     #[test]

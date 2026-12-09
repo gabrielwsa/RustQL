@@ -20,6 +20,18 @@ async fn run(s: &mut Box<dyn Session>, sql: &str) -> dbviwear_core::model::Query
     s.execute(sql, None).await.unwrap_or_else(|e| panic!("{sql}: {e}"))
 }
 
+/// Limite do WITH RECURSIVE: `cte_max_recursion_depth` no MySQL,
+/// `max_recursive_iterations` no MariaDB.
+async fn recursion(s: &mut Box<dyn Session>, n: u64) {
+    if s.execute(&format!("SET SESSION cte_max_recursion_depth = {n}"), None).await.is_err() {
+        run(s, &format!("SET SESSION max_recursive_iterations = {n}")).await;
+    }
+}
+
+async fn is_mariadb(s: &mut Box<dyn Session>) -> bool {
+    matches!(&run(s, "SELECT VERSION()").await.rows[0][0], Value::Text(v) if v.contains("MariaDB"))
+}
+
 #[tokio::test]
 async fn my_update_sem_mudanca_conta_linha() {
     let Some((mut s, _)) = open(false).await else { return eprintln!("DBVIWEAR_TEST_MY ausente, pulando") };
@@ -86,7 +98,7 @@ async fn my_somente_leitura_nao_se_desfaz() {
 #[tokio::test]
 async fn my_limite_nao_le_tudo() {
     let Some((mut s, _)) = open(false).await else { return eprintln!("DBVIWEAR_TEST_MY ausente, pulando") };
-    run(&mut s, "SET SESSION cte_max_recursion_depth = 10000000").await;
+    recursion(&mut s, 10_000_000).await;
     let big = "select * from (with recursive c(n) as (select 1 union all select n+1 from c where n < 3000000) select n from c) x";
     let t0 = Instant::now();
     let r = s.execute(big, Some(200)).await.unwrap();
@@ -119,7 +131,8 @@ async fn my_limite_nao_le_tudo() {
     let n: Vec<Vec<Value>> = run(&mut s, "select count(*) from information_schema.tables where table_schema = database() and table_name = 'bug_big'").await.rows;
     if n[0][0] == Value::Int(0) {
         run(&mut s, "create table bug_big (n int primary key, t varchar(20))").await;
-        run(&mut s, "insert into bug_big with recursive c(n) as (select 1 union all select n+1 from c where n < 2000000) select n, concat('linha ', n) from c").await;
+        // INSERT ... SELECT de tabela derivada: o MariaDB não aceita WITH logo depois do INSERT
+        run(&mut s, "insert into bug_big select n, concat('linha ', n) from (with recursive c(n) as (select 1 union all select n+1 from c where n < 2000000) select n from c) x").await;
     }
     let t5 = Instant::now();
     let r = s.execute("select * from bug_big", Some(200)).await.unwrap();
@@ -167,8 +180,12 @@ async fn my_nomes_de_tipo_e_valores() {
     )
     .await;
     let r = run(&mut s, "select * from bug_ty").await;
-    let names: Vec<&str> = r.columns.iter().map(|c| c.type_name.as_str()).collect();
+    let mut names: Vec<&str> = r.columns.iter().map(|c| c.type_name.as_str()).collect();
     println!("{names:?}");
+    // MariaDB: JSON é LONGTEXT com CHECK (o protocolo não diz que é JSON)
+    if is_mariadb(&mut s).await && names[15] == "LONGTEXT" {
+        names[15] = "JSON";
+    }
     assert_eq!(
         names,
         [

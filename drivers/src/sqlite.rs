@@ -8,7 +8,7 @@ use dbviwear_core::{Error, Result};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, InterruptHandle, OpenFlags, params};
 
-use crate::common::{PageDialect, Pagers, base64, folder, folders, obj, page_size, page_sql, pageable_sql, wants_more};
+use crate::common::{KeyType, Page, PageDialect, Pagers, base64, folder, folders, next_page, obj, page_size, page_text, pageable_sql, plan_page, simple_select, wants_more};
 
 pub struct SqliteDriver;
 
@@ -118,6 +118,52 @@ const COLS_SQL: &str = "SELECT name, trim(type || CASE WHEN pk > 0 THEN ' pk' EL
      FROM pragma_table_info(?1) ORDER BY cid";
 const IDX_SQL: &str = "SELECT name, CASE WHEN \"unique\" THEN 'unique' END FROM pragma_index_list(?1) ORDER BY 1";
 
+impl LiteSession {
+    /// Paginação de `q` pela chave primária (`None` = sem chave ou nada a mudar).
+    async fn page_plan(&self, q: &str) -> Result<Option<Page>> {
+        let Some(s) = simple_select(q, PageDialect::Sqlite) else { return Ok(None) };
+        let (schema, table) = (s.schema.clone(), s.table.clone());
+        let pk = self
+            .run(move |c| {
+                let sql = match &schema {
+                    Some(_) => "SELECT name, type, \"notnull\" FROM pragma_table_info(?1, ?2) WHERE pk > 0 ORDER BY pk",
+                    None => "SELECT name, type, \"notnull\" FROM pragma_table_info(?1) WHERE pk > 0 ORDER BY pk",
+                };
+                let mut st = c.prepare(sql).map_err(lite_err)?;
+                let map = |r: &rusqlite::Row| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?.unwrap_or_default(), r.get::<_, i64>(2)? != 0));
+                let rows = match &schema {
+                    Some(sc) => st.query_map(params![table, sc], map),
+                    None => st.query_map(params![table], map),
+                }
+                .map_err(lite_err)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>().map_err(lite_err)
+            })
+            .await
+            .unwrap_or_default();
+        let single = pk.len() == 1;
+        let pk: Vec<(String, KeyType)> = pk
+            .into_iter()
+            .map(|(n, t, notnull)| {
+                // afinidade do tipo declarado (regras do SQLite). A chave do SQLite aceita
+                // NULL (fora do INTEGER PRIMARY KEY, que é o rowid): NULL fica fora do
+                // `chave > x`, então só keyset com NOT NULL
+                let t = t.to_ascii_uppercase();
+                let kt = if !notnull && !(single && t == "INTEGER") {
+                    KeyType::Other
+                } else if t.contains("INT") {
+                    KeyType::Int
+                } else if t.contains("CHAR") || t.contains("CLOB") || t.contains("TEXT") {
+                    KeyType::Text
+                } else {
+                    KeyType::Other
+                };
+                (n, kt)
+            })
+            .collect();
+        Ok(plan_page(&s, &pk, |n| format!("\"{}\"", n.replace('"', "\"\""))))
+    }
+}
+
 #[async_trait]
 impl Session for LiteSession {
     async fn server_version(&mut self) -> Result<String> {
@@ -130,9 +176,28 @@ impl Session for LiteSession {
 
     async fn execute(&mut self, sql: &str, fetch_size: Option<usize>) -> Result<QueryResult> {
         let sql_text = sql;
-        let sql = sql.to_string();
         // limite 0 = 1 linha (como "buscar mais"; ver `page_size`)
         let fetch_size = fetch_size.map(page_size);
+        // SELECT simples de uma tabela com chave: keyset pela chave ou chave como desempate
+        // (M6/M7/M8); a 1ª página já sai na mesma ordem das seguintes
+        if let Some(f) = fetch_size
+            && let Some(q) = pageable_sql(sql_text, PageDialect::Sqlite)
+            && let Some(p) = self.page_plan(q).await?
+        {
+            let text = page_text(&p, f);
+            let first = self.run(move |c| match c.prepare(&text) {
+                Ok(mut st) => read_rows(&mut st, Some(f)).map(Some),
+                Err(_) => Ok(None),
+            });
+            // a reescrita não serviu (erro de sintaxe/agregado): roda o original abaixo
+            if let Ok(Some(mut out)) = first.await {
+                if out.has_more {
+                    out.cursor = Some(self.pagers.add(next_page(DriverKind::Sqlite, p, &out)));
+                }
+                return Ok(out);
+            }
+        }
+        let sql = sql.to_string();
         let mut out = self.run(move |c| {
             // changes() é da última INSERT/UPDATE/DELETE, mesmo que a instrução atual
             // seja DDL/BEGIN/VACUUM: só vale se total_changes() andou
@@ -159,17 +224,17 @@ impl Session for LiteSession {
             && out.has_more
             && let Some(q) = pageable_sql(sql_text, PageDialect::Sqlite)
         {
-            out.cursor = Some(self.pagers.add(q, f));
+            out.cursor = Some(self.pagers.add(Page { sql: q.to_string(), offset: f, key: None }));
         }
         Ok(out)
     }
 
     async fn fetch_more(&mut self, cursor: u64, n: usize) -> Result<Option<QueryResult>> {
-        let Some((sql, offset)) = self.pagers.take(cursor) else { return Ok(None) };
+        let Some(page) = self.pagers.take(cursor) else { return Ok(None) };
         let n = page_size(n);
-        let page = page_sql(&sql, n, offset);
+        let text = page_text(&page, n);
         let out = self
-            .run(move |c| match c.prepare(&page) {
+            .run(move |c| match c.prepare(&text) {
                 Ok(mut st) => read_rows(&mut st, Some(n)).map(Some),
                 // o teste de paginação errou (não aceita LIMIT): a tela refaz a consulta
                 Err(_) => Ok(None),
@@ -177,7 +242,7 @@ impl Session for LiteSession {
             .await?;
         Ok(out.map(|mut out| {
             if out.has_more {
-                out.cursor = Some(self.pagers.add(&sql, offset + n));
+                out.cursor = Some(self.pagers.add(next_page(DriverKind::Sqlite, page, &out)));
             }
             out
         }))

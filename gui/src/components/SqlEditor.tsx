@@ -6,7 +6,7 @@ import { tablePath } from "../grid/edit";
 import { scriptsChanged } from "./ScriptsPanel";
 import { settings } from "../settings";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { api, byteOffset, ConnectionConfig, isReadOnlySql, QueryResult } from "../api";
+import { api, byteOffset, ConnectionConfig, inflightMark, isReadOnlySql, QueryResult } from "../api";
 import CodeEditor, { EditorHandle, markError } from "./CodeEditor";
 import { errorSpan, stmtOffset } from "../editor/errspan";
 import ResultGrid, { fmtMs } from "./ResultGrid";
@@ -58,6 +58,8 @@ interface ResTab { id: number; title: string; r: QueryResult; sql: string; fetch
 type Panel = number | "log" | "history" | "none";
 
 interface EdState {
+  /** P9: marca de inflightMark ao começar (consultas da conexão pedidas antes desta) */
+  mark?: number;
   results: ResTab[];
   log: LogLine[];
   panel: Panel;
@@ -174,7 +176,7 @@ export default function SqlEditor(p: Props) {
     const n = page();
     const cur = tab.r.cursor;
     if (cur != null && p.conn) {
-      set(() => ({ busy: true, err: null }));
+      set(() => ({ busy: true, err: null, mark: inflightMark() }));
       let m: QueryResult | null;
       try {
         m = await api.fetchMore(p.conn.id, cur, n);
@@ -210,7 +212,7 @@ export default function SqlEditor(p: Props) {
     if (!(await policyCheck(conn, t.prodConfirm, !ro))) return;
     if (store.s.busy) return;
     // o Log fica fechado: só volta quando der erro
-    set((x) => ({ busy: true, logClosed: true, err: null, panel: x.panel === "log" ? (x.results[x.results.length - 1]?.id ?? "none") : x.panel }));
+    set((x) => ({ busy: true, mark: inflightMark(), logClosed: true, err: null, panel: x.panel === "log" ? (x.results[x.results.length - 1]?.id ?? "none") : x.panel }));
     try {
       const fresh: ResTab[] = [];
       let lastAny: ResTab | null = null;
@@ -308,7 +310,7 @@ export default function SqlEditor(p: Props) {
     if (writes && !(await ask(t.edAnalyzeConfirm, true))) return;
     if (!(await policyCheck(conn, t.prodConfirm, writes))) return;
     if (store.s.busy) return;
-    set(() => ({ busy: true, err: null }));
+    set(() => ({ busy: true, err: null, mark: inflightMark() }));
     try {
       const plan = await editorApi.explainPlan(conn.id, sql, analyze, writes);
       addLog(plan.sql, `${t.edPlan}, ${fmtMs(plan.elapsed_ms)}`, true);
@@ -547,7 +549,7 @@ export default function SqlEditor(p: Props) {
         onDoubleClick={() => saveResH(null)} />
       <div className="result-panel" style={resH ? { flexBasis: resH } : undefined}>
         {/* executando: barra correndo + tempo + cancelar por cima do resultado/log */}
-        {s.busy && <RunOverlay solid={!active} onCancel={cancelRun} />}
+        {s.busy && <RunOverlay solid={!active} connId={p.conn?.id} mark={s.mark} onCancel={cancelRun} />}
         <div className="panel-tabs">
           {s.results.map((r) => (
             <span key={r.id} className={"res-tab" + (panel === r.id ? " on" : "")}

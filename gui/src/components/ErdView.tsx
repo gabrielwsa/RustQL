@@ -21,6 +21,8 @@ const MAX_COLS = 18;  // colunas mostradas por caixa (resto vira "+N")
 const GAP_X = 120, GAP_Y = 40;
 // zoom mínimo: "Caber na tela" precisa caber diagramas grandes (centenas de tabelas)
 const MIN_K = 0.02;
+/** N12: abaixo de 20% o arredondamento inteiro escondia a escala real (2..19%); uma casa abaixo de 10% */
+const zoomLabel = (k: number) => { const p = k * 100; return `${p < 10 ? p.toFixed(1) : Math.round(p)}%`; };
 
 interface Props {
   conn: ConnectionConfig;
@@ -56,7 +58,7 @@ export default function ErdView({ conn, base, focus, isConnected }: Props) {
   const [pending, setPending] = useState<[string | null, string][]>([]);
 
   const pathOf = useCallback((schema: string | null, name: string) =>
-    (conn.driver === "sqlite" ? ["tables", name] : [schema ?? base[0], "tables", name]), [conn.driver, base]);
+    (conn.driver === "sqlite" ? ["tables", name] : [...base.slice(0, -1), schema ?? base[base.length - 1], "tables", name]), [conn.driver, base]);
 
   const fetchOne = async (schema: string | null, name: string): Promise<Node | null> => {
     const path = pathOf(schema, name);
@@ -265,7 +267,7 @@ export default function ErdView({ conn, base, focus, isConnected }: Props) {
         )}
         <label className="check small"><input type="checkbox" checked={keysOnly} onChange={(e) => setKeysOnly(e.target.checked)} /> {t.erdKeysOnly}</label>
         <button className="icon" title={t.erdZoomOut} onClick={() => setView((v) => ({ ...v, k: Math.max(MIN_K, v.k / 1.2) }))}>{"\uf010"}</button>
-        <span className="muted small erd-zoom">{Math.round(view.k * 100)}%</span>
+        <span className="muted small erd-zoom" title={`${(view.k * 100).toFixed(2)}%`}>{zoomLabel(view.k)}</span>
         <button className="icon" title={t.erdZoomIn} onClick={() => setView((v) => ({ ...v, k: Math.min(2.5, v.k * 1.2) }))}>{"\uf00e"}</button>
         <button title={t.erdFit} onClick={fit}>{"\uf065"} {t.erdFit}</button>
         <button title={t.erdRelayout} onClick={() => { fitted.current = false; setPos(layout(nodes)); }}>{"\uf0e8"} {t.erdRelayout}</button>

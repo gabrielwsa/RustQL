@@ -37,8 +37,15 @@ enum Fam {
 #[derive(Debug, Clone, Copy, Default)]
 struct Dialect {
     f: Fam,
-    /// `\` escapa dentro de '...' e "..." (MySQL sem NO_BACKSLASH_ESCAPES)
+    /// `\` escapa dentro de '...' (MySQL sem NO_BACKSLASH_ESCAPES; PG com
+    /// standard_conforming_strings=off)
     backslash: bool,
+    /// `\` escapa também dentro de "..." (MySQL sem ANSI_QUOTES)
+    dq_backslash: bool,
+    /// CR sozinho termina comentário `--` (PG, T-SQL)
+    cr: bool,
+    /// PG: `;` dentro de parênteses de um CREATE não separa (`create rule ... do also (a; b)`)
+    parens: bool,
 }
 
 impl Dialect {
@@ -51,7 +58,8 @@ impl Dialect {
             Some(DriverKind::Db2 | DriverKind::Db2i) => Fam::Db2,
             _ => Fam::Generic,
         };
-        Self { f, backslash: f == Fam::MySql }
+        let mysql = f == Fam::MySql;
+        Self { f, backslash: mysql, dq_backslash: mysql, cr: matches!(f, Fam::Postgres | Fam::MsSql), parens: f == Fam::Postgres }
     }
     fn mysql(self) -> bool {
         self.f == Fam::MySql
@@ -72,16 +80,82 @@ impl Dialect {
     fn end_if(self) -> bool {
         !matches!(self.f, Fam::MsSql | Fam::Sqlite)
     }
-    /// Leituras do servidor que mudam o significado de `\` (MySQL com/sem
-    /// NO_BACKSLASH_ESCAPES; dialeto desconhecido): a checagem de segurança tem de
-    /// passar nas duas. PG fica só no padrão (standard_conforming_strings on desde 9.1).
-    fn variants(self) -> Vec<Dialect> {
+    /// Leituras do servidor que mudam o significado de `\` e de CR: MySQL com/sem
+    /// NO_BACKSLASH_ESCAPES e ANSI_QUOTES, PG com standard_conforming_strings off,
+    /// dialeto desconhecido em todas. A checagem de segurança tem de passar em todas
+    /// (quando as leituras discordam sobre onde termina a instrução, uma delas mostra
+    /// a escrita). `cr`: o texto tem CR, então CR terminando `--` também é testado nos
+    /// dialetos em que o servidor não está confirmado (Generic, Db2).
+    fn variants(self, cr: bool) -> Vec<Dialect> {
         let mut v = vec![self];
-        if matches!(self.f, Fam::MySql | Fam::Generic) {
-            v.push(Dialect { backslash: !self.backslash, ..self });
+        match self.f {
+            Fam::MySql | Fam::Generic => {
+                // sem escape nenhum (NO_BACKSLASH_ESCAPES) e escape só em '...' (ANSI_QUOTES)
+                v.push(Dialect { backslash: false, dq_backslash: false, ..self });
+                v.push(Dialect { backslash: true, dq_backslash: false, ..self });
+                if self.f == Fam::Generic {
+                    v.push(Dialect { backslash: true, dq_backslash: true, ..self });
+                }
+            }
+            Fam::Postgres => v.push(Dialect { backslash: true, ..self }),
+            _ => {}
+        }
+        if cr && matches!(self.f, Fam::Generic | Fam::Db2) {
+            let more: Vec<Dialect> = v.iter().map(|d| Dialect { cr: !d.cr, ..*d }).collect();
+            v.extend(more);
         }
         v
     }
+}
+
+/// Espaço Unicode que o SQL Server (e outros) tratam como separador: todo
+/// `char::is_whitespace` fora do ASCII mais os de largura zero.
+fn uni_space(c: char) -> bool {
+    !c.is_ascii() && (c.is_whitespace() || matches!(c, '\u{180e}' | '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{feff}'))
+}
+
+/// Leituras do texto para a checagem de segurança: o próprio texto (PG trata esses
+/// caracteres como parte do nome) e, se houver espaço Unicode fora do ASCII, o texto
+/// com eles virando espaço, e com NEL/LS/PS virando quebra de linha (terminam `--`
+/// em algum servidor?). Mesmo tamanho em bytes: os offsets continuam valendo.
+fn text_readings(sql: &str) -> Vec<std::borrow::Cow<'_, str>> {
+    use std::borrow::Cow;
+    let mut out = vec![Cow::Borrowed(sql)];
+    if sql.is_ascii() || !sql.chars().any(uni_space) {
+        return out;
+    }
+    for lines in [false, true] {
+        let mut s = String::with_capacity(sql.len());
+        for c in sql.chars() {
+            if uni_space(c) {
+                let brk = lines && matches!(c, '\u{85}' | '\u{2028}' | '\u{2029}');
+                s.push(if brk { '\n' } else { ' ' });
+                s.extend(std::iter::repeat_n(' ', c.len_utf8() - 1));
+            } else {
+                s.push(c);
+            }
+        }
+        out.push(Cow::Owned(s));
+    }
+    out
+}
+
+/// Todas as leituras (texto x dialeto) que a checagem de segurança tem de aprovar.
+fn readings(sql: &str, driver: Option<DriverKind>) -> Vec<(std::borrow::Cow<'_, str>, Dialect)> {
+    let mut ds = Dialect::of(driver).variants(sql.contains('\r'));
+    // sem `\` no texto as leituras de escape são iguais: uma só (custo linear, M9)
+    if !sql.contains('\\') {
+        let base = ds[0];
+        let mut uniq: Vec<Dialect> = Vec::new();
+        for d in ds {
+            let d = Dialect { backslash: base.backslash, dq_backslash: base.dq_backslash, ..d };
+            if !uniq.iter().any(|u| u.cr == d.cr) {
+                uniq.push(d);
+            }
+        }
+        ds = uniq;
+    }
+    text_readings(sql).into_iter().flat_map(|t| ds.iter().map(move |d| (t.clone(), *d))).collect()
 }
 
 // ---------------------------------------------------------------- análise léxica
@@ -134,6 +208,10 @@ fn scan(script: &str, d: Dialect) -> Scan {
     let mut skip_word = false;
     // dentro de /*! ... */ do MySQL (o servidor executa o conteúdo)
     let mut exec = false;
+    // última palavra de código (início, fim)
+    let mut pw = (0usize, 0usize);
+    // PG: instrução CREATE e parênteses abertos nela (`;` dentro não separa)
+    let (mut create_stmt, mut paren) = (false, 0u32);
     let mut i = 0;
     while i < n {
         let start = i;
@@ -147,6 +225,7 @@ fn scan(script: &str, d: Dialect) -> Scan {
                     delim = if x == b";" { None } else { Some(x) };
                 }
                 (seg, i, depth, words, skip_word, stmt_code, prev_code) = (eol, eol, 0, 0, false, false, b';');
+                (create_stmt, paren) = (false, 0);
                 continue;
             }
         let c = b[i];
@@ -160,14 +239,16 @@ fn scan(script: &str, d: Dialect) -> Scan {
                 seps += 1;
                 i += dl.len();
                 (seg, words, stmt_code, prev_code) = (i, 0, false, b';');
+                (create_stmt, paren) = (false, 0);
                 continue;
             }
-        } else if c == b';' && depth == 0 {
+        } else if c == b';' && depth == 0 && paren == 0 {
             segs.push((seg, i));
             reps.push(0);
             seps += 1;
             i += 1;
             (seg, words, skip_word, stmt_code, prev_code) = (i, 0, false, false, b';');
+            create_stmt = false;
             continue;
         }
         let next = b.get(i + 1).copied();
@@ -178,7 +259,7 @@ fn scan(script: &str, d: Dialect) -> Scan {
                 Some((e, QUOTED, ok))
             }
             b'"' => {
-                let (e, ok) = skip_quoted(b, i, c, d.backslash);
+                let (e, ok) = skip_quoted(b, i, c, d.backslash && d.dq_backslash);
                 Some((e, QUOTED, ok))
             }
             b'`' if d.backtick() => {
@@ -193,9 +274,9 @@ fn scan(script: &str, d: Dialect) -> Scan {
             b'-' if next == Some(b'-')
                 && (!d.mysql() || b.get(i + 2).is_none_or(|x| x.is_ascii_whitespace() || x.is_ascii_control())) =>
             {
-                Some((line_end(b, i), COMMENT, true))
+                Some((line_end(b, i, d.cr), COMMENT, true))
             }
-            b'#' if d.mysql() || (d.f == Fam::Generic && is_line_start(b, i)) => Some((line_end(b, i), COMMENT, true)),
+            b'#' if d.mysql() || (d.f == Fam::Generic && is_line_start(b, i)) => Some((line_end(b, i, d.cr), COMMENT, true)),
             b'/' if next == Some(b'*') => {
                 if d.mysql() && (b.get(i + 2) == Some(&b'!') || b[i + 2..].starts_with(b"M!")) {
                     // /*!50000 ... */: só o prefixo é comentário
@@ -214,7 +295,7 @@ fn scan(script: &str, d: Dialect) -> Scan {
                 exec = false;
                 Some((i + 2, COMMENT, true))
             }
-            b'$' if d.dollar() && delim.is_none() => dollar_tag(b, i).map(|t| match find_from(b, i + t.len(), t) {
+            b'$' if d.dollar() && delim.is_none() => dollar_tag_at(b, i).map(|t| match find_from(b, i + t.len(), t) {
                 Some(p) => (p + t.len(), QUOTED, true),
                 None => (n, QUOTED, false),
             }),
@@ -228,18 +309,28 @@ fn scan(script: &str, d: Dialect) -> Scan {
             k[i..e].fill(kind);
             i = e;
         } else if is_word_byte(c) {
+            // PG: número/parâmetro termina antes de `$` (`1$a$` = 1 seguido de $a$...$a$)
+            let num = d.dollar() && (c.is_ascii_digit() || (c == b'$' && next.is_some_and(|x| x.is_ascii_digit())));
             let mut j = i;
-            while j < n && is_word_byte(b[j]) && !delim.as_ref().is_some_and(|dl| b[j..].starts_with(dl)) {
+            while j < n
+                && is_word_byte(b[j])
+                && !(num && j > i && b[j] == b'$')
+                && !delim.as_ref().is_some_and(|dl| b[j..].starts_with(dl))
+            {
                 j += 1;
             }
             if delim.is_none() {
                 let w = &script[i..j];
                 let after_dot = i > 0 && b[i - 1] == b'.';
+                if words == 0 && w.eq_ignore_ascii_case("create") {
+                    create_stmt = true;
+                }
                 if skip_word {
                     skip_word = false;
                 } else if !after_dot {
-                    // `(begin int, ...)`, `a, begin`: nome de coluna
-                    if w.eq_ignore_ascii_case("begin") && !matches!(prev_code, b'(' | b',') {
+                    // `(begin int, ...)`, `a, begin`, `add column begin`, `select begin`: nome
+                    let named = matches!(prev_code, b'(' | b',') || (prev_code == b'w' && names_begin(&script[pw.0..pw.1], d));
+                    if w.eq_ignore_ascii_case("begin") && !named {
                         let (n1, n2) = next_words(b, j, d);
                         if begin_opens(&n1, &n2, words == 0, depth > 0, d) {
                             depth += 1;
@@ -258,11 +349,18 @@ fn scan(script: &str, d: Dialect) -> Scan {
                 }
             }
             words += 1;
-            (stmt_code, prev_code) = (true, b'w');
+            (stmt_code, prev_code, pw) = (true, b'w', (i, j));
             i = j;
         } else {
             if !c.is_ascii_whitespace() {
                 (stmt_code, prev_code) = (true, c);
+                if d.parens && create_stmt {
+                    match c {
+                        b'(' => paren += 1,
+                        b')' => paren = paren.saturating_sub(1),
+                        _ => {}
+                    }
+                }
             }
             i += 1;
         }
@@ -347,12 +445,31 @@ fn begin_opens(n1: &str, n2: &str, at_start: bool, in_body: bool, d: Dialect) ->
         // PG/MySQL/SQLite: BEGIN no começo da instrução é transação
         return matches!(d.f, Fam::MsSql | Fam::Db2) || n1 == "atomic";
     }
+    if d.f == Fam::Postgres {
+        // fora de $$...$$ o PG só tem corpo BEGIN ATOMIC (tratado acima)
+        return n1 == "atomic";
+    }
     // `begin` usado como nome de coluna
     !matches!(
         n1,
         "from" | "as" | "and" | "or" | "is" | "in" | "between" | "like" | "then" | "else" | "when" | "end" | "asc" | "desc" | "on"
             | "where" | "group" | "order" | "limit" | "union"
     )
+}
+
+/// Palavra antes de `begin` que faz dele nome de coluna/tabela (`add column begin int`,
+/// `rename column begin to x`, `select begin x from t`). T-SQL: BEGIN é reservada.
+fn names_begin(prev: &str, d: Dialect) -> bool {
+    if prev.eq_ignore_ascii_case("as") {
+        return matches!(d.f, Fam::MySql | Fam::Sqlite);
+    }
+    d.f != Fam::MsSql
+        && [
+            "column", "add", "rename", "alter", "modify", "change", "drop", "select", "distinct", "by", "to", "set", "from",
+            "join", "into", "update", "table",
+        ]
+        .iter()
+        .any(|w| prev.eq_ignore_ascii_case(w))
 }
 
 /// Próximas duas palavras depois de `i` (pulando espaços e comentários), minúsculas;
@@ -365,7 +482,7 @@ fn next_words(b: &[u8], mut i: usize, d: Dialect) -> (String, String) {
                 i += 1;
             }
             if b[i..].starts_with(b"--") || (d.mysql() && b.get(i) == Some(&b'#')) {
-                i = line_end(b, i);
+                i = line_end(b, i, d.cr);
             } else if b[i..].starts_with(b"/*") {
                 i = skip_block_comment(b, i, d.nested()).0;
             } else {
@@ -429,6 +546,8 @@ struct Cur {
     depth: i32,
     /// T-SQL com DECLARE/IF/WHILE...: não separa por linha nem por `;` até o GO
     batch: bool,
+    /// CREATE TRIGGER: `EXECUTE FUNCTION f()` numa linha própria continua a instrução
+    trigger: bool,
 }
 
 /// Como `split`, mas também separa instruções sem `;` (modo do editor, como o DBeaver):
@@ -489,6 +608,9 @@ fn smart(script: &str, driver: Option<DriverKind>, repeat: bool) -> Vec<Statemen
                 }
                 if tsql && TSQL_BATCH.contains(&w.as_str()) {
                     cur.batch = true;
+                }
+                if cur.head == "create" && w == "trigger" {
+                    cur.trigger = true;
                 }
                 cur.last_word = Some(w);
                 cur.last_ch = b[i - 1];
@@ -559,7 +681,10 @@ fn smart(script: &str, driver: Option<DriverKind>, repeat: bool) -> Vec<Statemen
             let clause = head == "alter"
                 && matches!(fw.as_str(), "alter" | "drop" | "add" | "rename")
                 && !OBJECT_KINDS.contains(&first_word(&line.trim_start()[fw.len()..]).as_str());
-            let starts = STARTERS.contains(&fw.as_str()) && !continues && !nested && !set_cont && !upsert && !clause;
+            // CREATE TRIGGER ...\nEXECUTE FUNCTION f() (PG); CREATE RULE ... DO [ALSO|INSTEAD]\nUPDATE ...
+            let create_cont = head == "create"
+                && ((cur.trigger && fw == "execute") || matches!(last, Some("do" | "also" | "instead")));
+            let starts = STARTERS.contains(&fw.as_str()) && !continues && !nested && !set_cont && !upsert && !clause && !create_cont;
             if blank_before || starts {
                 push(script, k, seg, i, &mut out);
                 seg = ls;
@@ -603,8 +728,8 @@ pub fn statement_at(script: &str, offset: usize, driver: Option<DriverKind>) -> 
 /// Trecho de WHERE/ORDER BY (aba de dados) sem segunda instrução: nenhum `;`,
 /// linha GO/DELIMITER, nem string/comentário sem fechar fora de strings e comentários.
 pub fn is_single_fragment(fragment: &str, driver: Option<DriverKind>) -> bool {
-    Dialect::of(driver).variants().into_iter().all(|d| {
-        let sc = scan(fragment, d);
+    readings(fragment, driver).iter().all(|(t, d)| {
+        let sc = scan(t, *d);
         !sc.unterminated && sc.semis == 0 && sc.seps == 0
     })
 }
@@ -817,7 +942,11 @@ const WRITE_FUNCS: &[&str] = &[
     "load_extension", "get_lock", "release_lock", "release_all_locks",
 ];
 /// Prefixos de famílias de funções com efeito (advisory locks, reset de estatísticas...).
-const WRITE_FUNC_PREFIX: &[&str] = &["pg_advisory", "pg_try_advisory", "pg_stat_reset", "pg_replication_origin", "pg_wal_replay"];
+const WRITE_FUNC_PREFIX: &[&str] = &[
+    "pg_advisory", "pg_try_advisory", "pg_stat_reset", "pg_replication_origin", "pg_wal_replay",
+    // dblink abre outra conexão (fora do READ ONLY da sessão); binary_upgrade_* mexe no catálogo
+    "dblink", "binary_upgrade_", "pg_logical_slot_get_", "pg_stat_statements_reset",
+];
 
 fn write_func(name: &str) -> bool {
     WRITE_FUNCS.contains(&name) || WRITE_FUNC_PREFIX.iter().any(|p| name.starts_with(p))
@@ -838,6 +967,80 @@ fn glued(sql: &str, words: &[(String, usize, usize)], n: usize) -> bool {
         && n > 0
         && words[n - 1].2 == a - 1
         && words[n - 1].0.starts_with(|c: char| c.is_ascii_digit() || c == '$')
+}
+
+/// Identificador entre aspas em `i` (`"x"`, `` `x` ``, `[x]`, PG `U&"x"` com ou sem
+/// UESCAPE), em minúsculas e decodificado: (nome, fim, incluindo o UESCAPE '?').
+fn quoted_ident(sql: &str, k: &[u8], i: usize, d: Dialect) -> (String, usize) {
+    let b = sql.as_bytes();
+    let close = if b[i] == b'[' { b']' } else { b[i] };
+    let z = skip_quoted(b, i, close, false).0.min(b.len());
+    let raw = sql[i + 1..z.saturating_sub(1).max(i + 1)].replace(if close == b']' { "]]" } else if close == b'`' { "``" } else { "\"\"" }, &(close as char).to_string());
+    let uamp = matches!(d.f, Fam::Postgres | Fam::Generic)
+        && b[i] == b'"'
+        && i >= 2
+        && b[i - 1] == b'&'
+        && matches!(b[i - 2], b'U' | b'u')
+        && (i < 3 || !is_word_byte(b[i - 3]));
+    if !uamp {
+        return (raw.to_lowercase(), z);
+    }
+    let (esc, z) = uescape(b, k, z).unwrap_or(('\\', z));
+    (pg_unescape(&raw, esc).to_lowercase(), z)
+}
+
+/// `UESCAPE 'c'` depois de um `U&"..."`: (caractere, fim).
+fn uescape(b: &[u8], k: &[u8], mut j: usize) -> Option<(char, usize)> {
+    while j < b.len() && (k[j] & KIND == COMMENT || (k[j] & KIND == CODE && b[j].is_ascii_whitespace())) {
+        j += 1;
+    }
+    if !(b.len() >= j + 7 && b[j..j + 7].eq_ignore_ascii_case(b"uescape") && !b.get(j + 7).is_some_and(|c| is_word_byte(*c))) {
+        return None;
+    }
+    j += 7;
+    while j < b.len() && (k[j] & KIND == COMMENT || (k[j] & KIND == CODE && b[j].is_ascii_whitespace())) {
+        j += 1;
+    }
+    if b.get(j) != Some(&b'\'') {
+        return None;
+    }
+    let e = skip_quoted(b, j, b'\'', false).0;
+    let lit = std::str::from_utf8(&b[j + 1..e.saturating_sub(1).max(j + 1)]).ok()?.replace("''", "'");
+    let mut cs = lit.chars();
+    match (cs.next(), cs.next()) {
+        (Some(c), None) => Some((c, e)),
+        _ => None,
+    }
+}
+
+/// Decodifica o corpo de `U&"..."`: `\XXXX`, `\+XXXXXX` e `\\` (com `esc` no lugar de `\`).
+fn pg_unescape(raw: &str, esc: char) -> String {
+    let cs: Vec<char> = raw.chars().collect();
+    let mut out = String::with_capacity(raw.len());
+    let hex = |from: usize, n: usize| -> Option<char> {
+        let h: String = cs.get(from..from + n)?.iter().collect();
+        char::from_u32(u32::from_str_radix(&h, 16).ok()?)
+    };
+    let mut i = 0;
+    while i < cs.len() {
+        if cs[i] != esc {
+            out.push(cs[i]);
+            i += 1;
+        } else if cs.get(i + 1) == Some(&esc) {
+            out.push(esc);
+            i += 2;
+        } else if cs.get(i + 1) == Some(&'+') && let Some(c) = hex(i + 2, 6) {
+            out.push(c);
+            i += 8;
+        } else if let Some(c) = hex(i + 1, 4) {
+            out.push(c);
+            i += 5;
+        } else {
+            out.push(cs[i]);
+            i += 1;
+        }
+    }
+    out
 }
 
 /// Primeira violação de somente leitura (palavra em maiúsculas), ou None.
@@ -863,9 +1066,7 @@ fn write_with(sql: &str, d: Dialect, first_ok: &[&str]) -> Option<String> {
         } else if kind == QUOTED && matches!(b[i], b'"' | b'`' | b'[') {
             // identificador entre aspas chamado como função: `"setval"(...)`
             let a = i;
-            let close = if b[i] == b'[' { b']' } else { b[i] };
-            let z = skip_quoted(b, i, close, false).0.min(b.len());
-            let name = sql[a + 1..z.saturating_sub(1).max(a + 1)].to_lowercase();
+            let (name, z) = quoted_ident(sql, k, i, d);
             if next_code_byte(b, k, z) == Some(b'(') && write_func(&name) {
                 return Some(name.to_uppercase());
             }
@@ -874,9 +1075,14 @@ fn write_with(sql: &str, d: Dialect, first_ok: &[&str]) -> Option<String> {
             i += 1;
         }
     }
-    // cada instrução começa com uma palavra de leitura
+    // cada instrução começa com uma palavra de leitura (instruções e palavras em ordem:
+    // um cursor só, linear)
+    let mut wi = 0;
     for st in statements(sql, &sc) {
-        let first = words.iter().find(|w| w.1 >= st.start && w.1 < st.end).map(|w| w.0.as_str());
+        while wi < words.len() && words[wi].1 < st.start {
+            wi += 1;
+        }
+        let first = words.get(wi).filter(|w| w.1 < st.end).map(|w| w.0.as_str());
         match first {
             Some(f) if first_ok.contains(&f) => {}
             Some(f) => return Some(f.to_uppercase()),
@@ -927,7 +1133,111 @@ pub fn is_read_only(sql: &str, driver: Option<DriverKind>, extra: &[&str]) -> bo
 pub fn write_word(sql: &str, driver: Option<DriverKind>, extra: &[&str]) -> Option<String> {
     let mut ok: Vec<&str> = vec!["select", "with", "values", "table"];
     ok.extend_from_slice(extra);
-    Dialect::of(driver).variants().into_iter().find_map(|d| write_with(sql, d, &ok))
+    readings(sql, driver).iter().find_map(|(t, d)| write_with(t, *d, &ok))
+}
+
+/// Parâmetros que uma sessão somente leitura do PG pode mudar com SET/RESET (nenhum
+/// mexe em `transaction_read_only`/`default_transaction_read_only`).
+const PG_SAFE_SET: &[&str] = &[
+    "search_path", "timezone", "time", "datestyle", "intervalstyle", "extra_float_digits", "statement_timeout",
+    "lock_timeout", "idle_in_transaction_session_timeout", "application_name", "client_min_messages", "work_mem",
+    "bytea_output", "client_encoding", "names",
+];
+
+/// PG somente leitura (`READ ONLY` da sessão): o que poderia desfazê-lo ou escapar
+/// dele. SET/RESET fora de [`PG_SAFE_SET`] (nome decodificado: `U&"..."` e UESCAPE),
+/// `SET TRANSACTION`/`SESSION CHARACTERISTICS` com READ WRITE, DISCARD, DO, LOAD,
+/// ALTER SYSTEM, `set_config`, dblink e as demais funções com efeito fora da
+/// transação, em todas as leituras de `\`. Devolve a palavra que impede.
+pub fn pg_ro_violation(sql: &str) -> Option<String> {
+    readings(sql, Some(DriverKind::Postgres)).iter().find_map(|(t, d)| pg_ro_with(t, *d))
+}
+
+fn pg_ro_with(sql: &str, d: Dialect) -> Option<String> {
+    let sc = scan(sql, d);
+    if sc.unterminated {
+        return Some("STRING/COMENTÁRIO SEM FECHAR".into());
+    }
+    let b = sql.as_bytes();
+    let k = &sc.kinds;
+    // fichas de código: (texto minúsculo decodificado, início, fim)
+    let mut toks: Vec<(String, usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let kind = k[i] & KIND;
+        if kind == CODE && is_word_byte(b[i]) {
+            let a = i;
+            while i < b.len() && k[i] & KIND == CODE && is_word_byte(b[i]) {
+                i += 1;
+            }
+            toks.push((sql[a..i].to_lowercase(), a, i));
+        } else if kind == QUOTED && b[i] == b'"' {
+            let a = i;
+            let (name, z) = quoted_ident(sql, k, i, d);
+            // `U&` antes das aspas não é uma palavra à parte
+            if toks.last().is_some_and(|t| t.0 == "u" && t.2 + 1 == a) {
+                toks.pop();
+            }
+            toks.push((name, a, z.max(a + 1)));
+            i = z.max(a + 1);
+        } else if kind == QUOTED {
+            // string: pula inteira, marcando a posição (um valor, não um nome)
+            let a = i;
+            while i < b.len() && k[i] & KIND == QUOTED {
+                i += 1;
+            }
+            toks.push(("'".into(), a, i));
+        } else {
+            i += 1;
+        }
+    }
+    let tok = |n: usize| toks.get(n).map_or("", |t| t.0.as_str());
+    let mut ti = 0;
+    for st in statements(sql, &sc) {
+        while ti < toks.len() && toks[ti].1 < st.start {
+            ti += 1;
+        }
+        let f = ti;
+        if toks.get(f).is_none_or(|t| t.1 >= st.end) {
+            continue;
+        }
+        let first = tok(f);
+        let bad = match first {
+            "discard" | "do" | "load" => true,
+            "alter" => tok(f + 1) == "system",
+            "set" | "reset" => {
+                let mut n = f + 1;
+                if matches!(tok(n), "session" | "local") && first == "set" {
+                    n += 1;
+                }
+                match tok(n) {
+                    "transaction" | "characteristics" => {
+                        // só nível de isolamento / READ ONLY / DEFERRABLE
+                        toks.get(n..).unwrap_or(&[]).iter().take_while(|t| t.1 < st.end).any(|t| t.0 == "write")
+                    }
+                    "session" if tok(n + 1) == "characteristics" => {
+                        toks.get(n..).unwrap_or(&[]).iter().take_while(|t| t.1 < st.end).any(|t| t.0 == "write")
+                    }
+                    name => !PG_SAFE_SET.contains(&name) || (name == "time" && tok(n + 1) != "zone"),
+                }
+            }
+            _ => false,
+        };
+        if bad {
+            return Some(first.to_uppercase());
+        }
+    }
+    // funções com efeito (set_config, dblink...) em qualquer ponto, também entre aspas
+    for (n, (w, _, z)) in toks.iter().enumerate() {
+        if (write_func(w) || w == "set_config") && next_code_byte(b, k, *z) == Some(b'(') {
+            return Some(w.to_uppercase());
+        }
+        // `begin read write`, `start transaction read write`
+        if w == "read" && tok(n + 1) == "write" {
+            return Some("READ WRITE".into());
+        }
+    }
+    None
 }
 
 /// Só leitura de dados (SELECT/WITH sem DML/VALUES/TABLE): ANALYZE do explain pode
@@ -1081,6 +1391,67 @@ pub fn redact_secrets(sql: &str) -> String {
             }
     }
     out.push_str(&sql[last..]);
+    redact_conn_strings(&out)
+}
+
+/// Senha dentro de string de conexão (`dblink_connect('host=x password=y')`,
+/// `'...;PWD=y;'`): o valor vira `***`.
+fn redact_conn_strings(sql: &str) -> String {
+    let b = sql.as_bytes();
+    let k = scan(sql, Dialect::default()).kinds;
+    let mut out = String::with_capacity(sql.len());
+    let mut last = 0;
+    let mut i = 0;
+    while i < b.len() {
+        if k[i] & KIND != QUOTED || b[i] != b'\'' {
+            i += 1;
+            continue;
+        }
+        let a = i;
+        while i < b.len() && k[i] & KIND == QUOTED {
+            i += 1;
+        }
+        // dentro da string: chave=valor
+        let mut j = a + 1;
+        while j < i {
+            let key = [&b"password"[..], b"pwd"].into_iter().find(|w| {
+                b.len() >= j + w.len() && b[j..j + w.len()].eq_ignore_ascii_case(w) && !is_word_byte(b[j - 1])
+            });
+            let Some(key) = key else {
+                j += 1;
+                continue;
+            };
+            let mut v = j + key.len();
+            while v < i && b[v] == b' ' {
+                v += 1;
+            }
+            if b.get(v) != Some(&b'=') {
+                j += key.len();
+                continue;
+            }
+            v += 1;
+            while v < i && b[v] == b' ' {
+                v += 1;
+            }
+            // valor: `''entre aspas''` (aspas dobradas dentro da string) ou até espaço/;/'
+            let e = if b[v..].starts_with(b"''") {
+                find_from(b, v + 2, b"''").map_or(i, |p| p + 2).min(i)
+            } else {
+                let mut e = v;
+                while e < i && !matches!(b[e], b' ' | b';' | b'\'' | b'\t' | b'\n' | b'\r') {
+                    e += 1;
+                }
+                e
+            };
+            if e > v {
+                out.push_str(&sql[last..v]);
+                out.push_str("***");
+                last = e;
+            }
+            j = e.max(j + 1);
+        }
+    }
+    out.push_str(&sql[last..]);
     out
 }
 
@@ -1152,9 +1523,9 @@ fn skip_block_comment(b: &[u8], start: usize, nested: bool) -> (usize, bool) {
     (b.len(), false)
 }
 
-/// Fim de um comentário de linha (no `\n`, que fica como código).
-fn line_end(b: &[u8], from: usize) -> usize {
-    b[from..].iter().position(|&c| c == b'\n').map_or(b.len(), |p| from + p)
+/// Fim de um comentário de linha (no `\n`, que fica como código; com `cr`, também no `\r`).
+fn line_end(b: &[u8], from: usize, cr: bool) -> usize {
+    b[from..].iter().position(|&c| c == b'\n' || (cr && c == b'\r')).map_or(b.len(), |p| from + p)
 }
 
 /// Posição da próxima ocorrência de `pat` a partir de `from`.
@@ -1170,8 +1541,14 @@ fn dollar_tag(b: &[u8], i: usize) -> Option<&[u8]> {
     if i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_') {
         return None;
     }
+    dollar_tag_at(b, i)
+}
+
+/// Como `dollar_tag`, sem olhar o byte anterior (o `scan` só chega aqui no começo de
+/// um token). A etiqueta segue as regras de nome do PG, inclusive bytes não ASCII.
+fn dollar_tag_at(b: &[u8], i: usize) -> Option<&[u8]> {
     let mut j = i + 1;
-    while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
+    while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] >= 0x80) {
         j += 1;
     }
     if b.get(j) == Some(&b'$') && !b[i + 1..j].first().is_some_and(u8::is_ascii_digit) {
@@ -1654,5 +2031,121 @@ mod tests {
         assert_eq!(v.len(), 6000);
         assert!(v.iter().all(|x| !is_read_only(&x.text, Some(Sqlite), &[])));
         assert!(t0.elapsed().as_millis() < 2000, "{:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn unicode_space_and_cr_separate() {
+        // C1: espaço Unicode que o SQL Server trata como separador
+        for sp in ['\u{a0}', '\u{2002}', '\u{2009}', '\u{3000}', '\u{200b}', '\u{85}', '\u{2028}'] {
+            for d in [MsSql, Postgres, MySql, Sqlite] {
+                let q = format!("select 1 as a{sp}delete from t where id=1");
+                assert!(!is_read_only(&q, Some(d), &[]), "{d:?} {:?}", sp);
+                assert!(!is_read_only(&format!("select 1{sp}delete from t"), Some(d), &[]), "{d:?} {:?}", sp);
+                assert!(!is_read_only(&format!("select 1 as a{sp}exec('x')"), Some(MsSql), &[]));
+            }
+            // dentro de string continua leitura
+            assert!(is_read_only(&format!("select 'a{sp}delete'"), Some(MsSql), &[]));
+        }
+        assert!(is_read_only("select 'ação' as \"coluna é\"", Some(Postgres), &[]));
+        // C2: CR sozinho termina `--` no PG e no T-SQL
+        assert!(!is_read_only("select 1 as a --x\rdelete from t where id=20", Some(MsSql), &[]));
+        assert!(!is_read_only("select 1 --x\r; delete from t where id = 9", Some(Postgres), &[]));
+        assert!(!is_read_only("select 1 --x\r; delete from t", None, &[]));
+        assert!(is_read_only("select 1 -- x\r\nfrom t", Some(Postgres), &[]));
+        assert_eq!(split("select 1 --x\r; select 2", Some(Postgres)).len(), 2);
+        assert!(!is_single_fragment("a = 1 --x\r; delete from t", Some(MsSql)));
+    }
+
+    #[test]
+    fn pg_unicode_identifiers_are_decoded() {
+        // A1
+        let pg = |s: &str| is_read_only(s, Some(Postgres), &[]);
+        assert!(!pg(r#"select U&"setv\0061l"('s', 500)"#));
+        assert!(!pg(r#"select U&"set\005fconfig"('application_name','x',false)"#));
+        assert!(!pg(r#"select u&"set!005fconfig" UESCAPE '!' ('a','b',false)"#));
+        assert!(!pg(r#"select U&"\+000073etval"('s', 1)"#));
+        assert!(pg(r#"select U&"d\0061ta" from t"#));
+        // C3: sessão somente leitura
+        let v = |s: &str| pg_ro_violation(s);
+        assert!(v(r#"set U&"transaction\005fread\005fonly" = off"#).is_some());
+        assert!(v(r#"set local U&"transaction!005fread!005fonly" UESCAPE '!' to off"#).is_some());
+        assert!(v("set transaction_read_only = off").is_some());
+        assert!(v("SET default_transaction_read_only TO off").is_some());
+        assert!(v("reset all").is_some());
+        assert!(v("discard all").is_some());
+        assert!(v("set session characteristics as transaction read write").is_some());
+        assert!(v("set transaction read /**/ write").is_some());
+        assert!(v("begin read write").is_some());
+        assert!(v("select set_config('default_' || 'transaction_read_only', 'off', false)").is_some());
+        assert!(v(r#"select "set_config"('a', 'b', false)"#).is_some());
+        assert!(v("do $$ begin execute 'set transaction_read_only = off'; end $$").is_some());
+        assert!(v("set role postgres").is_some());
+        assert!(v("alter system set x = 1").is_some());
+        // M1
+        for f in ["dblink_exec('dbname=x', 'delete from t')", "dblink('c', 'delete from t returning 1')", "pg_terminate_backend(1)",
+            "pg_cancel_backend(1)", "pg_logical_slot_get_changes('s', null, null)", "pg_stat_statements_reset()",
+            "binary_upgrade_set_next_pg_type_oid(1)", "dblink_connect('c', 'x')"] {
+            assert!(v(&format!("select {f}")).is_some(), "{f}");
+            assert!(!pg(&format!("select {f}")), "{f}");
+        }
+        // permitido
+        for ok in ["select 1", "set search_path = a, public", "set time zone 'UTC'", "SET statement_timeout = 0", "reset search_path",
+            "set transaction isolation level serializable, read only", "begin", "commit", "show transaction_read_only",
+            "select 'set_config(' from t", "set session timezone = 'UTC'", "begin isolation level repeatable read"] {
+            assert_eq!(v(ok), None, "{ok}");
+        }
+    }
+
+    #[test]
+    fn server_mode_readings() {
+        // M2: MySQL com ANSI_QUOTES (\ escapa em '...' mas não em "...")
+        assert!(!is_read_only(r#"select 1 as "\", '\'' ; delete from t where id = 3 ; #"'\''"#, Some(MySql), &[]));
+        assert!(!is_read_only(r#"select 1 as "\", '\'' ; delete from t where id = 3 ; #"'\''"#, Some(MariaDb), &[]));
+        // PG com standard_conforming_strings=off
+        assert!(!is_read_only(r"select 'x\'' ; delete from t where id = 8; -- '", Some(Postgres), &[]));
+        assert!(is_read_only(r"select 'x\\' from t", Some(Postgres), &[]));
+    }
+
+    #[test]
+    fn begin_names_and_pg_create_bodies() {
+        // K9
+        for s in ["alter table t add column begin int;\nselect 1;\nselect 2;", "alter table t rename column begin to x;\nselect 1;\nselect 2;",
+            "alter table t alter column begin type text;\nselect 1;\nselect 2;", "select begin x from t;\nselect 1;\nselect 2;"] {
+            for d in [None, Some(Postgres), Some(MySql), Some(Sqlite)] {
+                assert_eq!(split(s, d).len(), 3, "{d:?} {s}");
+            }
+        }
+        // K10
+        let trig = "create trigger tr\nbefore update on t\nfor each row\nexecute function f()\n\nselect 1";
+        assert_eq!(split_smart(trig, Some(Postgres)).len(), 2, "{:?}", split_smart(trig, Some(Postgres)));
+        let trig2 = "create trigger tr\nbefore update on t\nfor each row\nexecute function f()";
+        assert_eq!(split_smart(trig2, Some(Postgres)).len(), 1);
+        let rule = "create rule r as on update to t do also (insert into a values (1); delete from b);\nselect 1;";
+        assert_eq!(split(rule, Some(Postgres)).len(), 2);
+        let rule2 = "create rule r as on insert to t do also\ninsert into a values (1);\nselect 1;";
+        assert_eq!(split_smart(rule2, Some(Postgres)).len(), 2);
+    }
+
+    #[test]
+    fn classifier_is_linear() {
+        // M9: 40 mil SELECTs bem abaixo de 1 s (debug)
+        let s = "select a, b from t where id = 1;\n".repeat(40_000);
+        for d in [Sqlite, MsSql, Postgres, MySql] {
+            let t0 = std::time::Instant::now();
+            assert!(is_read_only(&s, Some(d), &[]));
+            assert!(t0.elapsed().as_millis() < 1000, "{d:?} {:?}", t0.elapsed());
+        }
+    }
+
+    #[test]
+    fn connection_string_secrets() {
+        assert_eq!(
+            redact_secrets("select dblink_connect('c', 'host=x password=segredo dbname=y')"),
+            "select dblink_connect('c', 'host=x password=*** dbname=y')"
+        );
+        assert_eq!(redact_secrets("select dblink('host=x PASSWORD = ''a b'' user=u', 'select 1')"), "select dblink('host=x PASSWORD = *** user=u', 'select 1')");
+        assert_eq!(redact_secrets("exec x 'Server=s;Uid=u;Pwd=abc;'"), "exec x 'Server=s;Uid=u;Pwd=***;'");
+        assert_eq!(redact_secrets("select 'password' from t"), "select 'password' from t");
+        assert_eq!(redact_secrets("select 'nopassword=1'"), "select 'nopassword=1'");
     }
 }

@@ -2,7 +2,7 @@ import Spinner from "./Spinner";
 import Select from "./Select";
 import { useState } from "react";
 import { open as openFile } from "@tauri-apps/plugin-dialog";
-import { api, ConnectionConfig, DriverInfo, DriverKind, SshAuth, SshTunnel } from "../api";
+import { api, ConnectionConfig, DriverInfo, DriverKind, PASSWORD_REQUIRED, SshAuth, SshTunnel } from "../api";
 import { isHostKey, SSH_PASSWORD_REQUIRED, trustHostKey } from "./SshPrompt";
 import { t } from "../i18n";
 import { useProfiles } from "../profiles";
@@ -110,11 +110,13 @@ export default function ConnectionDialog({ initial, drivers, onSave, onClose }: 
 
   const final = () => ({ ...c, name: c.name.trim() || `${drv?.label} ${c.host || c.database}`.trim() });
 
-  const test = async (trust?: string) => {
+  /** `emptyPw`: sem senha digitada nem no cofre, testa com a senha vazia (servidor
+   *  trust/peer), como o Enter vazio no pedido de senha do Conectar */
+  const test = async (trust?: string, emptyPw = false) => {
     setTesting(true);
     setMsg(null);
     try {
-      const r = await api.testConnection(final(), password || undefined, sshPassword || undefined, trust);
+      const r = await api.testConnection(final(), emptyPw ? "" : password || undefined, sshPassword || undefined, trust);
       setMsg({ ok: true, text: `${t.testOk}: ${r.version}` });
     } catch (e) {
       const m = String(e);
@@ -122,11 +124,12 @@ export default function ConnectionDialog({ initial, drivers, onSave, onClose }: 
       if (isHostKey(m)) {
         setTesting(false);
         const fp = await trustHostKey(m);
-        if (fp) return test(fp);
+        if (fp) return await test(fp, emptyPw);
         return;
       }
-      const text = m === "PASSWORD_REQUIRED" ? `${t.password}?`
-        : m === SSH_PASSWORD_REQUIRED ? `${c.ssh?.auth === "key" ? t.sshPassphrase : t.sshPassword}?` : m;
+      if (m === PASSWORD_REQUIRED && !emptyPw) return await test(trust, true);
+      const text = m === SSH_PASSWORD_REQUIRED ? (c.ssh?.auth === "key" ? t.cdNeedSshPassphrase : t.cdNeedSshPassword)
+        : emptyPw ? `${t.cdTestEmptyPw}\n${m}` : m;
       setMsg({ ok: false, text });
     } finally { setTesting(false); }
   };
@@ -142,7 +145,7 @@ export default function ConnectionDialog({ initial, drivers, onSave, onClose }: 
 
   return (
     <div className="overlay" onMouseDown={onClose}>
-      <form className="dialog wide" style={{ maxHeight: "92vh", overflowY: "auto" }} onMouseDown={(e) => e.stopPropagation()} onSubmit={submit}>
+      <form className="dialog wide conn-dialog" onMouseDown={(e) => e.stopPropagation()} onSubmit={submit}>
         <h3>{initial ? t.edit : t.newConnection}</h3>
         <div className="form">
           <F label={t.urlShort}>

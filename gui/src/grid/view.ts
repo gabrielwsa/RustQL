@@ -146,5 +146,6 @@ export const exportResult = (req: {
   dialect: DriverKind | null;
   columns: QueryResult["columns"];
   rows: Value[][];
-  rerun: { id: string; sql: string; filter?: string | null } | null;
+  /** `confirmed`: o usuário confirmou o filtro que altera dados (N2) */
+  rerun: { id: string; sql: string; filter?: string | null; confirmed?: boolean } | null;
 }) => invoke<{ rows: number; elapsed_ms: number }>("export_result", { req });

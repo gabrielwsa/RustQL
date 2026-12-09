@@ -108,7 +108,9 @@ export function Changelog({ current }: { current: string }) {
   const [err, setErr] = useState<string | null>(null);
   const [open, setOpen] = useState<Set<string>>(new Set());
   useEffect(() => {
-    updateApi.changelog().then((l) => {
+    updateApi.changelog().then((all) => {
+      // só as 5 versões mais recentes
+      const l = all.slice(0, 5);
       setList(l);
       // as 3 mais novas abertas; o resto recolhido
       setOpen(new Set(l.slice(0, 3).map((e) => e.version)));

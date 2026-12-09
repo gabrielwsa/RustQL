@@ -68,6 +68,31 @@ export interface Statement { text: string; start: number; end: number }
 export const PASSWORD_REQUIRED = "PASSWORD_REQUIRED";
 /** `UNREACHABLE|host:porta|detalhe` (Error::Unreachable) */
 export const UNREACHABLE = "UNREACHABLE|";
+/** `CONFIRM_WRITE|perfil`: o WHERE/ORDER BY altera dados e a tela ainda não confirmou (N2) */
+export const CONFIRM_WRITE = "CONFIRM_WRITE|";
+export const isConfirmWrite = (e: unknown) => String(e).startsWith(CONFIRM_WRITE);
+
+// consultas em andamento por conexão (P9): a sessão é uma só, a próxima espera a atual
+const inflight = new Map<string, Set<number>>();
+const inflightSubs = new Set<() => void>();
+let inflightSeq = 0;
+function tracked<T>(id: string, call: () => Promise<T>): Promise<T> {
+  const k = ++inflightSeq;
+  let s = inflight.get(id);
+  if (!s) inflight.set(id, (s = new Set()));
+  const set = s;
+  set.add(k);
+  inflightSubs.forEach((f) => f());
+  return call().finally(() => { set.delete(k); inflightSubs.forEach((f) => f()); });
+}
+/** marca do momento: guardar antes de pedir a própria consulta */
+export const inflightMark = () => inflightSeq;
+/** alguma consulta da conexão pedida até `mark` ainda está rodando? */
+export const busyBefore = (id: string, mark: number) => [...(inflight.get(id) ?? [])].some((k) => k <= mark);
+export function onInflight(f: () => void): () => void {
+  inflightSubs.add(f);
+  return () => { inflightSubs.delete(f); };
+}
 
 export const api = {
   listDrivers: () => invoke<DriverInfo[]>("list_drivers"),
@@ -89,10 +114,10 @@ export const api = {
   children: (id: string, path: string[]) => invoke<DbObject[]>("children", { id, path }),
   ddl: (id: string, path: string[]) => invoke<string>("ddl", { id, path }),
   /** `fragments`: WHERE/ORDER BY da aba de dados, conferidos no backend (um pedaço só cada) */
-  execute: (id: string, sql: string, fetchSize: number | null, fragments?: string[]) =>
-    invoke<QueryResult>("execute", { id, sql, fetchSize, fragments: fragments ?? null }),
+  execute: (id: string, sql: string, fetchSize: number | null, fragments?: string[], confirmed?: boolean) =>
+    tracked(id, () => invoke<QueryResult>("execute", { id, sql, fetchSize, fragments: fragments ?? null, confirmed: confirmed ?? null })),
   /** próximas `n` linhas do cursor; null = cursor fechado (refazer a consulta com limite maior) */
-  fetchMore: (id: string, cursor: number, n: number) => invoke<QueryResult | null>("fetch_more", { id, cursor, n }),
+  fetchMore: (id: string, cursor: number, n: number) => tracked(id, () => invoke<QueryResult | null>("fetch_more", { id, cursor, n })),
   cancel: (id: string) => invoke<void>("cancel", { id }),
   /** transação aberta pelo usuário? `null`: não dá para saber (ocupada, driver sem suporte) */
   txPending: (id: string) => invoke<boolean | null>("tx_pending", { id }),

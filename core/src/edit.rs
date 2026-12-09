@@ -428,6 +428,24 @@ pub async fn tx_open(s: &mut dyn Session, d: DriverKind, no_tx: bool) -> Result<
     Ok(if s.tx_begin().await? { TxMode::Driver } else { TxMode::None })
 }
 
+/// O usuário tem transação aberta nesta sessão (BEGIN no editor)? Como [`tx_open`]:
+/// pergunta ao driver e, no MySQL/MariaDB que não sabe dizer, testa com o SAVEPOINT
+/// (que é liberado). `false` também quando ninguém sabe dizer (Db2 for i).
+pub async fn user_tx_open(s: &mut dyn Session, d: DriverKind) -> Result<bool> {
+    match s.in_transaction().await? {
+        Some(b) => Ok(b),
+        None if is_mysql(d) => match mysql_probe(s, d).await? {
+            Some(TxMode::Savepoint(_, _, Some(release))) => {
+                s.execute(release, None).await.ok();
+                Ok(true)
+            }
+            Some(_) => Ok(true),
+            None => Ok(false),
+        },
+        None => Ok(false),
+    }
+}
+
 /// MySQL sem como saber se há transação (usuário sem acesso ao performance_schema e
 /// sem PROCESS): cria o SAVEPOINT da gravação e volta até ele. Dentro de uma transação
 /// (ou com autocommit=0) o ROLLBACK TO funciona e o SAVEPOINT continua valendo: a

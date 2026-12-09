@@ -697,6 +697,18 @@ const pt = {
   objStmtFailed: "Falhou na instrução",
   objPartial: "as anteriores já foram aplicadas",
   // objects fim
+  // 3ª rodada de testes (tela)
+  dfHeldWrite: "O filtro salvo desta aba altera dados (ex.: setval) e não foi executado sozinho. Confira o WHERE / ORDER BY e clique em Aplicar para executar.",
+  runWaiting: "aguardando a consulta em andamento nesta conexão",
+  trFilterWrites: "O WHERE altera dados (ex.: setval): a contagem e a cópia só rodam depois de confirmar.",
+  trFilterRunAnyway: "Executar mesmo assim",
+  trConfirmReplace: "Apagar TODAS as linhas que já existem em {0} no destino e copiar as linhas para esta conexão? As linhas apagadas não voltam.",
+  ceMyNoTx: "MySQL/MariaDB: cada ALTER é gravado na hora (sem transação). Se uma instrução falhar, as anteriores ficam aplicadas e não dá para desfazer.",
+  cdNeedSshPassword: "O servidor SSH pediu senha: preencha \"Senha SSH\" acima e clique em Testar de novo.",
+  cdNeedSshPassphrase: "A chave privada tem frase-senha: preencha \"Senha da chave\" acima e clique em Testar de novo.",
+  cdTestEmptyPw: "Sem senha do banco (nem digitada, nem salva): testado com a senha vazia.",
+  kTakeFrom: "{0} já é o atalho de {1}. Tirar de {1} e usar aqui?",
+  dfWriteAsk: "O WHERE / ORDER BY altera dados (ex.: setval). Executar mesmo assim?",
 };
 
 const es: typeof pt = {
@@ -1396,6 +1408,18 @@ const es: typeof pt = {
   objStmtFailed: "Falló la instrucción",
   objPartial: "las anteriores ya se aplicaron",
   // objects fin
+  // 3ª ronda de pruebas (pantalla)
+  dfHeldWrite: "El filtro guardado de esta pestaña modifica datos (ej.: setval) y no se ejecutó solo. Revise el WHERE / ORDER BY y haga clic en Aplicar para ejecutarlo.",
+  runWaiting: "esperando la consulta en curso en esta conexión",
+  trFilterWrites: "El WHERE modifica datos (ej.: setval): el conteo y la copia solo se ejecutan después de confirmar.",
+  trFilterRunAnyway: "Ejecutar de todos modos",
+  trConfirmReplace: "¿Borrar TODAS las filas que ya existen en {0} en el destino y copiar las filas a esta conexión? Las filas borradas no vuelven.",
+  ceMyNoTx: "MySQL/MariaDB: cada ALTER se grava al instante (sin transacción). Si una instrucción falla, las anteriores quedan aplicadas y no se pueden deshacer.",
+  cdNeedSshPassword: "El servidor SSH pidió contraseña: complete \"Contraseña SSH\" arriba y haga clic en Probar de nuevo.",
+  cdNeedSshPassphrase: "La clave privada tiene frase de paso: complete \"Frase de la clave\" arriba y haga clic en Probar de nuevo.",
+  cdTestEmptyPw: "Sin contraseña de la base (ni escrita, ni guardada): se probó con la contraseña vacía.",
+  kTakeFrom: "{0} ya es el atajo de {1}. ¿Quitarlo de {1} y usarlo aquí?",
+  dfWriteAsk: "El WHERE / ORDER BY modifica datos (ej.: setval). ¿Ejecutar de todos modos?",
 };
 
 export const t = langCode() === "es" ? es : pt;

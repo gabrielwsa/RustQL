@@ -40,7 +40,7 @@ export const objectsApi = {
 };
 
 /** espelha core::ddlgen::ScriptRun */
-export interface ScriptRun { done: number; total: number; transactional: boolean; in_user_tx: boolean; error: string | null }
+export interface ScriptRun { done: number; total: number; transactional: boolean; in_user_tx: boolean; user_tx_lost?: boolean; error: string | null }
 
 /** bancos com gerador de DDL (core::ddlgen) */
 export const ddlSupported = (d: DriverKind) => ["postgres", "mysql", "mariadb", "sqlite", "db2i"].includes(d);
@@ -64,9 +64,16 @@ export interface ObjTarget {
   base: string[];
 }
 
-/** Caminho do navegador -> schema + resto (SQLite não tem schema). */
+const MS_FOLDERS = ["tables", "views", "functions", "procedures", "sequences"];
+
+/** Caminho do navegador -> schema + resto (SQLite não tem schema). SQL Server: a árvore
+ * traz o banco na frente (`[banco, schema, pasta, ...]`, N6); o caminho antigo
+ * `[schema, pasta, ...]` (busca, Ctrl+clique) continua valendo. */
 export function splitPath(conn: ConnectionConfig, path: string[]): { schema: string | null; base: string[]; rest: string[] } {
   if (conn.driver === "sqlite") return { schema: null, base: [], rest: path };
+  if (conn.driver === "mssql" && path.length >= 2 && !MS_FOLDERS.includes(path[1])) {
+    return { schema: path[1], base: path.slice(0, 2), rest: path.slice(2) };
+  }
   return { schema: path[0] ?? null, base: path.slice(0, 1), rest: path.slice(1) };
 }
 

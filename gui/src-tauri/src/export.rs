@@ -46,6 +46,9 @@ pub struct Rerun {
     /// antes de juntar ao `sql`
     #[serde(default)]
     pub filter: Option<String>,
+    /// o usuário já confirmou o filtro que grava (erro `CONFIRM_WRITE|...`, N2/N3)
+    #[serde(default)]
+    pub confirmed: bool,
 }
 
 #[derive(Serialize)]
@@ -63,11 +66,20 @@ pub async fn export_result(state: tauri::State<'_, AppState>, req: ExportRequest
                 return Err(Error::Database("só consultas (SELECT/WITH/VALUES) podem ser reexecutadas para exportar".into()));
             }
             let mut sql = r.sql.clone();
+            let mut filtered = false;
             if r.filter.as_deref().is_some_and(|w| !w.trim().is_empty()) {
                 let driver = state.store.lock().await.get(r.id)?.driver;
                 if let Some(w) = dbviwear_core::transfer::check_filter(driver, r.filter.as_deref())? {
-                    sql.push_str(&format!(" WHERE {w}"));
+                    sql.push_str(&dbviwear_core::transfer::where_clause(&w));
+                    filtered = true;
                 }
+            }
+            // N3: o texto final passa pelo perfil. Com o WHERE do diálogo, escrita só
+            // depois de confirmar (em qualquer perfil); sem, o Bloquear recusa
+            if filtered {
+                state.policy_confirm(r.id, &sql, r.confirmed, true).await?;
+            } else {
+                state.policy_guard(r.id, &sql).await?;
             }
             let s = state.session(r.id).await?;
             let mut s = s.lock().await;

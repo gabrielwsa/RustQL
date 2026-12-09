@@ -598,7 +598,7 @@ export default function App() {
       o && "sep",
       o && !x.data && { label: t.viewData, icon: "\uf0ce", onClick: () => viewData(o.c, o.path) },
       o && !x.entity && { label: t.navOpen, icon: "\uf2d0", onClick: () => openEntity(o.c, o.path) },
-      o && o.path[o.path.length - 2] === "tables" && { label: t.erdMenu, icon: "\uf1e0", onClick: () => window.dispatchEvent(new CustomEvent("rustql:erd", { detail: { connId: o.c.id, base: o.c.driver === "sqlite" ? [] : o.path.slice(0, 1), focus: o.path } })) },
+      o && o.path[o.path.length - 2] === "tables" && { label: t.erdMenu, icon: "\uf1e0", onClick: () => window.dispatchEvent(new CustomEvent("rustql:erd", { detail: { connId: o.c.id, base: splitPath(o.c, o.path).base, focus: o.path } })) },
       o && { label: t.showDdl, icon: "\uf121", onClick: () => showDdl(o.c, o.path) },
       o && { label: t.trMenu, icon: "\uf019", onClick: () => window.dispatchEvent(new CustomEvent("rustql:export", { detail: { connId: o.c.id, path: o.path } })) },
       "sep",

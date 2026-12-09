@@ -63,6 +63,7 @@ body.resizing { cursor: col-resize; user-select: none; -webkit-user-select: none
 
 .panel-head { display: flex; justify-content: space-between; align-items: center; padding: 6px 8px; border-bottom: 1px solid var(--line); text-transform: uppercase; font-size: calc(var(--ui-font, 14px) - 1px); color: var(--muted); }
 .folder { padding: 4px 8px; color: var(--muted); }
+.folder-sub { padding-left: 12px; }
 .node { user-select: none; -webkit-user-select: none; display: flex; align-items: center; gap: 6px; padding: 3px 8px; cursor: default; white-space: nowrap; }
 .node:hover { background: var(--sel); }
 .node.sel { background: var(--sel); outline: 1px solid var(--line); }
@@ -216,6 +217,10 @@ input[type="checkbox"]:checked::after { content: ""; width: 7px; height: 7px; ba
 .form .f-field .port { width: 110px; flex: none; }
 .form .f-field .type { width: 150px; flex: none; }
 .form .f-inline { font-size: var(--ui-font, 14px); color: var(--muted); flex: none; }
+/* N8: só o corpo rola; a mensagem do Testar e os botões ficam sempre visíveis */
+.overlay .dialog.conn-dialog { max-height: 92vh; min-height: 0; overflow: hidden; }
+.dialog.conn-dialog > .form { overflow-y: auto; min-height: 0; flex: 1 1 auto; padding-right: 6px; }
+.dialog.conn-dialog > h3, .dialog.conn-dialog > .msg, .dialog.conn-dialog > .buttons { flex: none; }
 .form .f-section { grid-column: 1 / -1; margin-top: 8px; padding-bottom: 4px; border-bottom: 1px solid var(--line); font-size: calc(var(--ui-font, 14px) - 1px); color: var(--accent); text-transform: uppercase; letter-spacing: 0.06em; }
 .form label.check { display: flex; flex-direction: row; align-items: center; gap: 8px; font-size: var(--ui-font, 14px); color: var(--fg); }
 .dialog.wide .buttons button { display: inline-flex; align-items: center; gap: 6px; height: 28px; }
@@ -603,7 +608,7 @@ button.sel.open .sel-caret { color: var(--accent); }
 .erd-bar .spacer { flex: 1; }
 .erd-title { font-weight: 700; }
 .erd-note { color: var(--test); }
-.erd-zoom { width: 3.2em; text-align: center; }
+.erd-zoom { width: 3.6em; text-align: center; }
 .erd-canvas { position: relative; flex: 1; min-height: 0; overflow: hidden; cursor: grab;
   background-image: radial-gradient(color-mix(in srgb, var(--fg) 10%, transparent) 1px, transparent 1px); background-size: 22px 22px; }
 body.erd-dragging, body.erd-dragging * { cursor: grabbing !important; user-select: none; }

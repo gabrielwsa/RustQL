@@ -30,6 +30,14 @@ export async function policyCheck(conn: ConnectionConfig | null | undefined, con
   return ask(`[${name}] ${confirmMsg}`, true);
 }
 
+/** Filtro (WHERE/ORDER BY) que altera dados: perfil "Pedir confirmação" faz a pergunta do
+ *  editor; sem perfil/"Permitir" pergunta também (o backend não roda sem `confirmed`).
+ *  O perfil Bloquear o chamador trata antes (mostra o erro no lugar). */
+export async function confirmWriteFilter(conn: ConnectionConfig | null | undefined): Promise<boolean> {
+  if (policyOf(conn) === "allow") return ask(t.dfWriteAsk, true);
+  return policyCheck(conn, t.prodConfirm);
+}
+
 export function ConfirmHost() {
   const [p, setP] = useState<Pending | null>(null);
   useEffect(() => { g.__dbvConfirm = setP; return () => { if (g.__dbvConfirm === setP) g.__dbvConfirm = null; }; }, []);

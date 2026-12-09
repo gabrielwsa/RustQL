@@ -58,6 +58,25 @@ impl AppState {
         profile::guard(policy, sql_text, Some(cfg.driver))
     }
 
+    /// Como [`Self::policy_guard`] (o perfil Bloquear recusa) e, para texto que altera
+    /// dados ainda não confirmado pela tela, devolve o erro [`CONFIRM_WRITE`]: no perfil
+    /// "Pedir confirmação" e, com `always`, em qualquer perfil. `always` vale para os
+    /// pedaços que deveriam só ler (WHERE da aba de dados e do Exportar/Copiar): um
+    /// `setval(...)` ali não pode rodar sozinho ao digitar, abrir o diálogo ou restaurar
+    /// a sessão (N2, N3, N14).
+    pub(crate) async fn policy_confirm(&self, id: Uuid, sql_text: &str, confirmed: bool, always: bool) -> Result<()> {
+        let Ok(cfg) = self.store.lock().await.get(id).cloned() else { return Ok(()) };
+        let (policy, name) = {
+            let p = self.profiles.lock().await;
+            (p.policy_of(&cfg), cfg.profile_id.and_then(|i| p.get(i)).map(|p| p.name.clone()).unwrap_or_default())
+        };
+        profile::guard(policy, sql_text, Some(cfg.driver))?;
+        if !confirmed && (always || policy == profile::EditPolicy::Confirm) && !profile::read_only_stmt(sql_text, Some(cfg.driver)) {
+            return Err(Error::Database(format!("{CONFIRM_WRITE}{name}")));
+        }
+        Ok(())
+    }
+
     pub(crate) async fn session(&self, id: Uuid) -> Result<Arc<Mutex<Box<dyn Session>>>> {
         self.sessions
             .lock()
@@ -101,6 +120,11 @@ impl AppState {
         }
     }
 }
+
+/// Prefixo do erro "confirme antes" (ver [`AppState::policy_confirm`]): o texto é
+/// `CONFIRM_WRITE|<nome do perfil, vazio sem perfil>` (gui/src/api.ts `isConfirmWrite`). A tela pergunta e repete o
+/// pedido com `confirmed: true` (execute da aba de dados, transfer_*, export_result).
+pub(crate) const CONFIRM_WRITE: &str = "CONFIRM_WRITE|";
 
 #[derive(Serialize)]
 struct ConnectInfo {
@@ -162,7 +186,14 @@ async fn import_dbeaver(state: tauri::State<'_, AppState>) -> Result<dbeaver::Im
     let profiles = state.profiles.lock().await.list().to_vec();
     let mut total = dbeaver::ImportReport::default();
     for f in files {
-        let (conns, rep) = dbeaver::import_file(&f, store.list(), &profiles)?;
+        // N9: arquivo ruim (JSON quebrado, sem permissão) não derruba os outros
+        let (conns, rep) = match dbeaver::import_file(&f, store.list(), &profiles) {
+            Ok(r) => r,
+            Err(e) => {
+                total.skipped.push((f.display().to_string(), format!("arquivo ignorado: {e}")));
+                continue;
+            }
+        };
         for c in conns {
             store.upsert(c)?;
         }
@@ -310,6 +341,7 @@ async fn ddl(state: tauri::State<'_, AppState>, id: Uuid, path: ObjectPath) -> R
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // parâmetros do comando Tauri (vêm da tela)
 async fn execute(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
@@ -320,14 +352,22 @@ async fn execute(
     // aba de dados: WHERE / ORDER BY digitados; cada um tem de ser um pedaço só
     // (`1=1; drop table x` não pode virar outra instrução)
     fragments: Option<Vec<String>>,
+    // aba de dados: o usuário já confirmou a escrita que o WHERE/ORDER BY faz (N2)
+    confirmed: Option<bool>,
 ) -> Result<QueryResult> {
-    if let Some(f) = fragments.filter(|f| !f.is_empty()) {
-        let driver = state.store.lock().await.get(id)?.driver;
-        if f.iter().any(|x| !sql::is_single_fragment(x, Some(driver))) {
-            return Err(dbviwear_core::Error::Database("WHERE / ORDER BY aceitam só um pedaço da consulta: tire o ; (outra instrução não roda aqui)".into()));
+    match fragments.filter(|f| !f.is_empty()) {
+        Some(f) => {
+            let driver = state.store.lock().await.get(id)?.driver;
+            if f.iter().any(|x| !sql::is_single_fragment(x, Some(driver))) {
+                return Err(dbviwear_core::Error::Database("WHERE / ORDER BY aceitam só um pedaço da consulta: tire o ; (outra instrução não roda aqui)".into()));
+            }
+            // filtro que grava (`id = (select setval(...))`) não roda sem perguntar, em
+            // perfil nenhum: nem ao digitar, nem ao restaurar a sessão (N2, N14)
+            state.policy_confirm(id, &sql, confirmed == Some(true), true).await?;
         }
+        // editor: a tela já perguntou no perfil "Pedir confirmação"
+        None => state.policy_guard(id, &sql).await?,
     }
-    state.policy_guard(id, &sql).await?;
     let sess = state.session(id).await?;
     let mut s = sess.lock().await;
     let t0 = Instant::now();
@@ -362,8 +402,9 @@ async fn execute(
 }
 
 /// Cursor sem "buscar mais" por um tempo: fecha no servidor. No PostgreSQL ele segura
-/// uma transação aberta ("idle in transaction": locks que travam ALTER TABLE de outra
-/// sessão e o `idle_in_transaction_session_timeout` do servidor), então fecha em 10 s;
+/// uma transação aberta ("idle in transaction": o AccessShareLock trava ALTER TABLE de
+/// outra sessão, e as leituras que chegam depois ficam na fila atrás do ALTER), então
+/// fecha em [`PG_CURSOR_IDLE_SECS`];
 /// nos outros (paginação sem estado, cursor de API do SQL Server, Db2 for i sem
 /// transação) em 60 s. Se o usuário rolar depois, a tela refaz a consulta.
 async fn close_idle_cursor(state: &AppState, id: Uuid, sess: std::sync::Arc<tokio::sync::Mutex<Box<dyn Session>>>, cursor: u64) {
@@ -375,9 +416,11 @@ async fn close_idle_cursor(state: &AppState, id: Uuid, sess: std::sync::Arc<toki
     });
 }
 
-/// Ver `close_idle_cursor`; menor que os 30 s que o driver do PG garante na transação
-/// do cursor (`IDLE_GUARD` em drivers/src/postgres.rs).
-const PG_CURSOR_IDLE_SECS: u64 = 10;
+/// Ver `close_idle_cursor` (M10). Rolando a grade, cada página chega bem antes disso
+/// (e ganha um cursor novo, com prazo novo); parado lendo, o lock some em 3 s e a
+/// próxima página refaz a consulta. Qualquer outro pedido na conexão já fecha o cursor
+/// antes (`release` no driver). Menor que os 30 s do `IDLE_GUARD` (drivers/src/postgres.rs).
+const PG_CURSOR_IDLE_SECS: u64 = 3;
 
 /// "Buscar mais": continua o cursor deixado aberto pelo `execute` (sem refazer a
 /// consulta). `None` = cursor já fechado; a tela refaz a consulta com limite maior.

@@ -67,6 +67,10 @@ pub struct Source {
     /// condição extra (sem WHERE)
     #[serde(default)]
     pub filter: Option<String>,
+    /// o usuário já confirmou o filtro que o perfil/classificador marcou como escrita
+    /// (erro `CONFIRM_WRITE|...`, ver `AppState::policy_confirm`, N2/N3)
+    #[serde(default)]
+    pub confirmed: bool,
 }
 
 #[derive(Serialize)]
@@ -77,6 +81,9 @@ pub struct Plan {
     pub total: Option<u64>,
     pub warnings: Vec<String>,
     pub journal: Journal,
+    /// a cópia apaga as linhas que já estão no destino (modo "apagar e copiar"): a
+    /// confirmação da tela tem de dizer isso (N13)
+    pub deletes: bool,
 }
 
 fn lit(s: &str) -> String {
@@ -121,8 +128,21 @@ fn src_table(path: &ObjectPath) -> Result<EditTable> {
     match path.as_slice() {
         [f, t] if f == "tables" || f == "views" => Ok(EditTable { schema: None, name: t.clone() }),
         [s, f, t, ..] if f == "tables" || f == "views" => Ok(EditTable { schema: Some(s.clone()), name: t.clone() }),
+        // SQL Server: [banco, schema, pasta, objeto] (N6); o banco entra em `src_ref`
+        [_, s, f, t, ..] if f == "tables" || f == "views" => Ok(EditTable { schema: Some(s.clone()), name: t.clone() }),
         _ => Err(Error::Database("escolha uma tabela ou view".into())),
     }
+}
+
+/// Tabela de origem no SQL; no SQL Server com o banco na frente quando o caminho
+/// traz o banco (`[banco].[schema].[tabela]`, N6/B13).
+fn src_ref(cfg: &dbviwear_core::model::ConnectionConfig, path: &ObjectPath) -> Result<String> {
+    let t = src_table(path)?;
+    let r = edit::table_ref(cfg.driver, &t, system_naming(cfg));
+    Ok(match path.as_slice() {
+        [db, _, f, _, ..] if cfg.driver == DriverKind::MsSql && (f == "tables" || f == "views") => format!("[{}].{r}", db.replace(']', "]]")),
+        _ => r,
+    })
 }
 
 fn system_naming(cfg: &dbviwear_core::model::ConnectionConfig) -> bool {
@@ -195,11 +215,15 @@ pub async fn transfer_plan(state: tauri::State<'_, AppState>, source: Source, ta
     }
 
     // total de linhas para a barra de progresso (não é obrigatório)
-    let t = src_table(&source.path)?;
-    let tref = edit::table_ref(src_cfg.driver, &t, system_naming(&src_cfg));
+    let tref = src_ref(&src_cfg, &source.path)?;
     let mut count = format!("SELECT COUNT(*) FROM {tref}");
     if let Some(w) = &filter {
-        count.push_str(&format!(" WHERE {w}"));
+        count.push_str(&tr::where_clause(w));
+    }
+    // N3: o texto final passa pelo perfil (Bloquear recusa; filtro que grava, como
+    // `id = (select setval(...))`, só roda depois de o usuário confirmar)
+    if filter.is_some() {
+        state.policy_confirm(source.conn_id, &count, source.confirmed, true).await?;
     }
     let total = {
         let s = state.session(source.conn_id).await?;
@@ -227,7 +251,7 @@ pub async fn transfer_plan(state: tauri::State<'_, AppState>, source: Source, ta
             _ => Journal::Unknown,
         }
     };
-    Ok(Plan { columns, order, total, warnings, journal })
+    Ok(Plan { columns, order, total, warnings, journal, deletes: target.mode == Mode::Replace })
 }
 
 /// Tabela de destino (referência no SQL) e CREATE TABLE quando for criar.
@@ -358,8 +382,7 @@ async fn run(
     // família do tipo no destino decide como escrever cada valor
     let cats: Vec<Cat> = used.iter().map(|c| tr::classify(&c.dst_type)).collect();
     let src_cols: Vec<String> = used.iter().map(|c| c.src_name.clone()).collect();
-    let st = src_table(&source.path)?;
-    let src_ref = edit::table_ref(src_cfg.driver, &st, system_naming(&src_cfg));
+    let src_ref = src_ref(&src_cfg, &source.path)?;
     let dk = dst_cfg.driver;
     // leitura da origem (P4): uma consulta continuada por cursor; keyset pela chave
     // quando não há cursor. O filtro é conferido aqui também (B9)
@@ -369,6 +392,10 @@ async fn run(
         .map(|k| (k.clone(), columns.iter().find(|c| &c.src_name == k).map(|c| c.src_type.clone()).unwrap_or_default()))
         .collect();
     let mut reader = tr::Reader::new(src_cfg.driver, &src_ref, &src_cols, source.filter.as_deref(), &keys, PAGE, tr::read_mode(src_cfg.driver, !keys.is_empty(), same))?;
+    // N3: a leitura com o filtro passa pelo perfil, como o COUNT do plano
+    if let Some(w) = tr::check_filter(src_cfg.driver, source.filter.as_deref())? {
+        state.policy_confirm(source.conn_id, &format!("SELECT * FROM {src_ref}{}", tr::where_clause(&w)), source.confirmed, true).await?;
+    }
 
     // política do perfil (bloqueio) vale para tudo que vai ao destino
     for sql in create.iter().chain(std::iter::once(&format!("INSERT INTO {tref} VALUES (0)"))) {

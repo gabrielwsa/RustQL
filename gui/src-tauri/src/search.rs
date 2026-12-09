@@ -108,7 +108,7 @@ fn catalog_sql(driver: DriverKind, q: &str, limit: usize, filter: &SchemaFilter)
             )
         }
         DriverKind::MsSql => format!(
-            "SELECT TOP {limit} s.name, o.name, CASE WHEN o.type = 'V' THEN 'V' ELSE 'T' END \
+            "SELECT TOP {limit} s.name, o.name, CASE WHEN o.type = 'V' THEN 'V' ELSE 'T' END, DB_NAME() \
              FROM sys.objects o JOIN sys.schemas s ON s.schema_id = o.schema_id \
              WHERE o.type IN ('U', 'V') AND o.is_ms_shipped = 0 AND o.name LIKE {} \
              ORDER BY LEN(o.name), o.name",
@@ -116,6 +116,16 @@ fn catalog_sql(driver: DriverKind, q: &str, limit: usize, filter: &SchemaFilter)
         ),
         _ => return None,
     })
+}
+
+/// Caminho do navegador do resultado. SQL Server: com o banco da conexão na frente
+/// (`[banco, schema, pasta, objeto]`, o nó do banco na árvore, N6).
+fn hit_path(driver: DriverKind, schema: &Option<String>, folder: &str, obj: &str, db: Option<String>) -> Vec<String> {
+    match (schema, driver, db) {
+        (_, DriverKind::Sqlite, _) | (None, ..) => vec![folder.to_string(), obj.to_string()],
+        (Some(s), DriverKind::MsSql, Some(db)) => vec![db, s.clone(), folder.to_string(), obj.to_string()],
+        (Some(s), ..) => vec![s.clone(), folder.to_string(), obj.to_string()],
+    }
 }
 
 fn text(v: Option<&Value>) -> Option<String> {
@@ -174,10 +184,7 @@ pub async fn search_objects(state: tauri::State<'_, AppState>, query: String, li
                     let Some(obj) = text(row.get(1)) else { continue };
                     let view = text(row.get(2)).as_deref() == Some("V");
                     let folder = if view { "views" } else { "tables" };
-                    let path = match (&schema, driver) {
-                        (_, DriverKind::Sqlite) | (None, _) => vec![folder.to_string(), obj.clone()],
-                        (Some(s), _) => vec![s.clone(), folder.to_string(), obj.clone()],
-                    };
+                    let path = hit_path(driver, &schema, folder, &obj, text(row.get(3)));
                     out.hits.push(Hit { conn_id: id, conn_name: name.clone(), path, kind: if view { "view" } else { "table" }, schema, name: obj });
                 }
             }
@@ -231,10 +238,7 @@ pub async fn find_table(state: tauri::State<'_, AppState>, id: Uuid, schema: Opt
             }
         let view = text(row.get(2)).as_deref() == Some("V");
         let folder = if view { "views" } else { "tables" };
-        let path = match (&sch, driver) {
-            (_, DriverKind::Sqlite) | (None, _) => vec![folder.to_string(), obj.clone()],
-            (Some(s), _) => vec![s.clone(), folder.to_string(), obj.clone()],
-        };
+        let path = hit_path(driver, &sch, folder, &obj, text(row.get(3)));
         hits.push(Hit { conn_id: id, conn_name: conn_name.clone(), path, kind: if view { "view" } else { "table" }, schema: sch, name: obj });
     }
     Ok(hits)

@@ -122,6 +122,10 @@ pub fn import(json: &str, existing: &[ConnectionConfig], profiles: &[Profile]) -
         if kind.is_file_based() && x.database.is_empty() {
             x.database = s(&cfg, "url").trim_start_matches("jdbc:sqlite:").to_string();
         }
+        // N10: conexão sem nome no DBeaver: arquivo, host/banco ou o id dela
+        if x.name.trim().is_empty() {
+            x.name = default_name(&x);
+        }
         let folder = s(c, "folder");
         x.folder = Some(if folder.is_empty() { "DBeaver".into() } else { folder });
         let mut ty = match s(&cfg, "type").as_str() {
@@ -142,7 +146,12 @@ pub fn import(json: &str, existing: &[ConnectionConfig], profiles: &[Profile]) -
         // a senha não vem; o app pede na primeira conexão e oferece salvar
         x.save_password = false;
 
+        // arquivo (SQLite): o mesmo arquivo é a mesma conexão, com qualquer nome e com o
+        // caminho em host ou em database (N10)
         let same = |o: &ConnectionConfig| {
+            if x.driver.is_file_based() {
+                return o.driver == x.driver && same_file(&file_of(o), &file_of(&x));
+            }
             o.driver == x.driver && o.host == x.host && o.port == x.port && o.database == x.database && o.name == x.name
         };
         if existing.iter().chain(out.iter()).any(same) {
@@ -154,6 +163,36 @@ pub fn import(json: &str, existing: &[ConnectionConfig], profiles: &[Profile]) -
     }
     rep.added.sort();
     Ok((out, rep))
+}
+
+/// Nome para a conexão que veio sem nome: o arquivo (SQLite), `host/banco` ou o host.
+fn default_name(x: &ConnectionConfig) -> String {
+    if x.driver.is_file_based() {
+        let f = file_of(x);
+        return Path::new(&f).file_name().map(|n| n.to_string_lossy().into_owned()).filter(|n| !n.is_empty()).unwrap_or(f);
+    }
+    let n = match (x.host.trim(), x.database.trim()) {
+        ("", "") => String::new(),
+        (h, "") => h.to_string(),
+        ("", d) => d.to_string(),
+        (h, d) => format!("{h}/{d}"),
+    };
+    if n.is_empty() { format!("{:?} sem nome", x.driver) } else { n }
+}
+
+/// Caminho do arquivo da conexão (database; a tela antiga gravava em host).
+fn file_of(x: &ConnectionConfig) -> String {
+    let d = x.database.trim();
+    let p = if d.is_empty() { x.host.trim() } else { d };
+    p.trim_start_matches("jdbc:sqlite:").trim_start_matches("file:").to_string()
+}
+
+fn same_file(a: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return a == b;
+    }
+    let canon = |p: &str| std::fs::canonicalize(p).map(|c| c.to_string_lossy().into_owned()).unwrap_or_else(|_| p.to_string());
+    a == b || canon(a) == canon(b)
 }
 
 pub fn import_file(path: &Path, existing: &[ConnectionConfig], profiles: &[Profile]) -> Result<(Vec<ConnectionConfig>, ImportReport)> {
@@ -215,6 +254,30 @@ mod tests {
         let (v2, rep2) = import(SAMPLE, &v, &[]).unwrap();
         assert!(v2.is_empty());
         assert_eq!(rep2.skipped.len(), 5);
+    }
+
+    #[test]
+    fn nameless_and_same_sqlite_file() {
+        // N10: sem nome vira host/banco (ou o arquivo); o mesmo arquivo SQLite não duplica
+        let j = r#"{"connections": {
+            "a": {"provider": "postgresql", "driver": "postgres-jdbc", "name": "",
+              "configuration": {"host": "db", "database": "vendas", "url": "jdbc:postgresql://db/vendas"}},
+            "b": {"provider": "sqlite", "driver": "sqlite_jdbc",
+              "configuration": {"database": "/dados/app.db", "url": "jdbc:sqlite:/dados/app.db"}},
+            "c": {"provider": "sqlite", "driver": "sqlite_jdbc", "name": "outra",
+              "configuration": {"url": "jdbc:sqlite:/dados/x.db"}}
+        }}"#;
+        let (v, rep) = import(j, &[], &[]).unwrap();
+        let names: Vec<&str> = v.iter().map(|c| c.name.as_str()).collect();
+        // sem nome: o da URL JDBC (banco@host) ou o arquivo; nunca vazio
+        assert!(names.contains(&"vendas@db") && names.contains(&"app.db"), "{names:?} {rep:?}");
+        assert!(v.iter().all(|c| !c.name.trim().is_empty()), "{names:?}");
+        // já cadastrada com o caminho no host (tela antiga) e outro nome
+        let mut old = ConnectionConfig::new("minha", DriverKind::Sqlite);
+        old.host = "/dados/x.db".into();
+        let (v, rep) = import(j, &[old], &[]).unwrap();
+        assert!(!v.iter().any(|c| c.name == "outra"), "{rep:?}");
+        assert!(rep.skipped.iter().any(|(n, m)| n == "outra" && m == "já existe"), "{rep:?}");
     }
 
     /// Lê o DBeaver real da máquina, sem gravar nada: `cargo test -p dbviwear-core -- --ignored --nocapture`

@@ -160,3 +160,20 @@ async fn ms_em_transacao() {
     run(&mut s, "rollback").await;
     assert_eq!(s.in_transaction().await.unwrap(), Some(false));
 }
+
+/// N7: PRINT e RAISERROR nível <= 10 chegam em `notices` (com e sem limite de linhas)
+#[tokio::test]
+async fn ms_print_vira_aviso() {
+    let Some(mut s) = open(false).await else { return eprintln!("DBVIWEAR_TEST_MS ausente, pulando") };
+    for fetch in [None, Some(200)] {
+        let r = s.execute("PRINT 'oi do print'", fetch).await.unwrap();
+        println!("{fetch:?} print: {:?}", r.notices);
+        assert!(r.notices.iter().any(|n| n.contains("oi do print")), "{fetch:?} {:?}", r.notices);
+        let r = s.execute("RAISERROR('aviso dez', 10, 1)", fetch).await.unwrap();
+        assert!(r.notices.iter().any(|n| n.contains("aviso dez")), "{fetch:?} {:?}", r.notices);
+        let r = s.execute("PRINT 'antes'; SELECT 1 AS a; PRINT 'depois'", fetch).await.unwrap();
+        assert!(r.notices.iter().any(|n| n.contains("antes")) && r.notices.iter().any(|n| n.contains("depois")), "{fetch:?} {:?}", r.notices);
+        let r = s.execute("SELECT name FROM sys.objects; PRINT 'fim'", fetch).await.unwrap();
+        assert!(r.notices.iter().any(|n| n.contains("fim")), "{fetch:?} {:?}", r.notices);
+    }
+}

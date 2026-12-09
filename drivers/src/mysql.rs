@@ -11,7 +11,7 @@ use mysql_async::consts::ColumnType as CT;
 use mysql_async::prelude::*;
 use mysql_async::{Conn, Opts, OptsBuilder};
 
-use crate::common::{PageDialect, Pagers, base64, folder, folders, obj, page_size, page_sql, pageable_sql, wants_more};
+use crate::common::{KeyType, Page, PageDialect, Pagers, base64, folder, folders, next_page, obj, page_size, page_text, pageable_sql, plan_page, simple_select, wants_more};
 
 /// MySQL e MariaDB falam o mesmo protocolo; só muda o rótulo.
 pub struct MyDriver(DriverKind);
@@ -28,7 +28,13 @@ impl MyDriver {
 /// Códigos do servidor que encerram a sessão: 1053 servidor desligando, 1152/1927/3169
 /// conexão abortada/morta (KILL), 2006/2013 servidor sumiu/conexão perdida, 4031
 /// desconectado por inatividade (wait_timeout, MySQL 8.0.24+).
+/// Vindos num pacote de erro do servidor, não bastam: ver `MySession::check_lost`.
 const LOST_CODES: &[u16] = &[1053, 1152, 1927, 2006, 2013, 3169, 4031];
+
+/// Mensagem de `my_err` com código de [`LOST_CODES`].
+fn lost_code(m: &str) -> bool {
+    m.strip_prefix("ERRO ").and_then(|r| r.split(' ').next()).and_then(|c| c.parse::<u16>().ok()).is_some_and(|c| LOST_CODES.contains(&c))
+}
 
 fn my_err(e: mysql_async::Error) -> Error {
     use mysql_async::{DriverError as D, Error as E};
@@ -36,7 +42,7 @@ fn my_err(e: mysql_async::Error) -> Error {
         E::Server(s) if s.code == 1317 => Error::Cancelled,
         E::Server(s) => {
             let m = format!("ERRO {} ({}): {}", s.code, s.state, s.message);
-            if LOST_CODES.contains(&s.code) { Error::ConnectionLost(m) } else { Error::Database(m) }
+            Error::Database(m)
         }
         // socket fechado/quebrado; pacote fora de ordem = protocolo dessincronizado
         // ("Packets out of sync" depois do wait_timeout): a sessão não serve mais
@@ -115,6 +121,41 @@ pub struct MySession {
 impl MySession {
     fn c(&mut self) -> Result<&mut Conn> {
         self.conn.as_mut().ok_or_else(|| Error::NotConnected("mysql".into()))
+    }
+
+    /// Dialeto dos literais da paginação (MySQL e MariaDB escrevem igual).
+    fn lit_kind(&self) -> DriverKind {
+        DriverKind::MySql
+    }
+
+    /// Paginação de `q` (já aceita por `pageable_sql`): SELECT simples de uma tabela com
+    /// chave primária vira keyset pela chave ou ganha a chave como desempate (M6/M7/M8).
+    /// Catálogo sem resposta: OFFSET como antes.
+    async fn page_plan(&mut self, q: &str) -> Result<Page> {
+        let plain = Page { sql: q.to_string(), offset: 0, key: None };
+        let Some(s) = simple_select(q, PageDialect::MySql) else { return Ok(plain) };
+        let rows: Vec<(Option<String>, Option<String>)> = match self
+            .c()?
+            .exec(PK_SQL, (s.schema.clone(), s.table.clone()))
+            .await
+            .map_err(my_err)
+        {
+            Ok(r) => r,
+            Err(e) if e.is_connection_lost() => return Err(e),
+            Err(_) => return Ok(plain),
+        };
+        let pk: Vec<(String, KeyType)> = rows
+            .into_iter()
+            .filter_map(|(n, t)| {
+                let kt = match t.unwrap_or_default().to_ascii_lowercase().as_str() {
+                    "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "bigint" => KeyType::Int,
+                    "char" | "varchar" => KeyType::Text,
+                    _ => KeyType::Other,
+                };
+                Some((n?, kt))
+            })
+            .collect();
+        Ok(plan_page(&s, &pk, quote).unwrap_or(plain))
     }
 
     /// Linhas como texto (NULL = None), para o catálogo.
@@ -222,6 +263,11 @@ fn quote(s: &str) -> String {
     format!("`{}`", s.replace('`', "``"))
 }
 
+/// Chave primária (nome, tipo) da tabela; sem schema, a do banco atual.
+const PK_SQL: &str = "SELECT CAST(k.column_name AS CHAR), CAST(c.data_type AS CHAR) FROM information_schema.key_column_usage k \
+     JOIN information_schema.columns c ON c.table_schema = k.table_schema AND c.table_name = k.table_name AND c.column_name = k.column_name \
+     WHERE k.table_schema = COALESCE(?, DATABASE()) AND k.table_name = ? AND k.constraint_name = 'PRIMARY' ORDER BY k.ordinal_position";
+
 const TABLES_SQL: &str = "SELECT CAST(table_name AS CHAR), CAST(table_rows AS CHAR) FROM information_schema.tables \
      WHERE table_schema = ? AND table_type = ? ORDER BY 1";
 const ROUTINES_SQL: &str = "SELECT CAST(routine_name AS CHAR), CAST(dtd_identifier AS CHAR) FROM information_schema.routines \
@@ -231,6 +277,91 @@ const COLS_SQL: &str = "SELECT CAST(column_name AS CHAR), CAST(CONCAT(column_typ
 const IDX_SQL: &str = "SELECT CAST(index_name AS CHAR), CAST(CONCAT(IF(MAX(non_unique) = 0, 'unique ', ''), '(', \
      GROUP_CONCAT(column_name ORDER BY seq_in_index), ')') AS CHAR) FROM information_schema.statistics \
      WHERE table_schema = ? AND table_name = ? GROUP BY index_name ORDER BY 1";
+
+impl MySession {
+    /// Erro com código de queda (1053, 1927, 4031...) que veio do servidor: pode ser um
+    /// `SIGNAL ... SET MYSQL_ERRNO = 2013` de procedure/trigger, com a sessão viva. Só é
+    /// queda se a conexão não responde mais (o servidor fecha o socket depois do erro
+    /// real); o socket fechado/quebrado já vem como queda direto de `my_err`.
+    async fn check_lost<T>(&mut self, r: Result<T>) -> Result<T> {
+        match r {
+            Err(Error::Database(m)) if lost_code(&m) => {
+                let alive = match self.conn.as_mut() {
+                    Some(c) => matches!(tokio::time::timeout(Duration::from_secs(5), c.ping()).await, Ok(Ok(()))),
+                    None => false,
+                };
+                Err(if alive { Error::Database(m) } else { Error::ConnectionLost(m) })
+            }
+            r => r,
+        }
+    }
+
+    async fn execute_inner(&mut self, sql: &str, fetch_size: Option<usize>) -> Result<QueryResult> {
+        if self.read_only
+            && let Err(w) = read_only_check(sql)
+        {
+            return Err(Error::Database(format!("conexão somente leitura: {w} não é permitido")));
+        }
+        self.cancel.requested.store(false, Ordering::SeqCst);
+        let cancel = self.cancel.clone();
+        // limite 0 = 1 linha (como "buscar mais"): página vazia com cursor faria a tela
+        // pedir de novo sem sair do lugar
+        let fetch_size = fetch_size.map(page_size);
+        // SELECT simples com limite: LIMIT fetch+1 no servidor. Sem isso o resto do
+        // resultado viria pela rede (ou custaria um KILL QUERY) a cada página
+        let mut page = match fetch_size.and_then(|f| pageable_sql(sql, PageDialect::MySql).map(|q| (q, f))) {
+            Some((q, f)) => {
+                let p = self.page_plan(q).await?;
+                let rewritten = p.key.is_some() || p.sql != q;
+                Some((p, f, rewritten))
+            }
+            None => None,
+        };
+        let first = match &page {
+            Some((p, f, _)) => self.run(&page_text(p, *f), fetch_size, &cancel).await,
+            None => self.run(sql, fetch_size, &cancel).await,
+        };
+        let mut out = match first {
+            // o teste de paginação errou (erro de sintaxe só com o LIMIT): roda o original
+            // ou a ordem pela chave não serve (agregado sem GROUP BY com ONLY_FULL_GROUP_BY)
+            Err(Error::Database(m)) if page.as_ref().is_some_and(|(_, _, rw)| *rw || m.starts_with("ERRO 1064 ")) => {
+                page = None;
+                self.run(sql, fetch_size, &cancel).await?
+            }
+            r => r?,
+        };
+        if let Some((p, _, _)) = page
+            && out.has_more
+        {
+            out.cursor = Some(self.pagers.add(next_page(self.lit_kind(), p, &out)));
+        }
+        if self.read_only && touches_session(sql) {
+            // CALL/SET podem ter mexido no modo da sessão por caminhos que o texto não mostra
+            let ro: Option<i64> = self.c()?.query_first("SELECT @@session.transaction_read_only").await.map_err(my_err)?;
+            if ro != Some(1) {
+                self.c()?.query_drop("SET SESSION TRANSACTION READ ONLY").await.map_err(my_err)?;
+                out.notices.push("a sessão voltou a somente leitura".into());
+            }
+        }
+        Ok(out)
+    }
+
+    /// Próxima página: keyset pela chave primária (`chave > última`) ou a mesma consulta
+    /// com `LIMIT n+1 OFFSET k` (sem estado no servidor; outras instruções no meio não
+    /// atrapalham).
+    async fn fetch_more_inner(&mut self, cursor: u64, n: usize) -> Result<Option<QueryResult>> {
+        let Some(page) = self.pagers.take(cursor) else { return Ok(None) };
+        let n = page_size(n);
+        self.cancel.requested.store(false, Ordering::SeqCst);
+        let cancel = self.cancel.clone();
+        let mut out = self.run(&page_text(&page, n), Some(n), &cancel).await?;
+        if out.has_more {
+            out.cursor = Some(self.pagers.add(next_page(self.lit_kind(), page, &out)));
+        }
+        Ok(Some(out))
+    }
+
+}
 
 #[async_trait]
 impl Session for MySession {
@@ -244,59 +375,13 @@ impl Session for MySession {
     }
 
     async fn execute(&mut self, sql: &str, fetch_size: Option<usize>) -> Result<QueryResult> {
-        if self.read_only
-            && let Err(w) = read_only_check(sql)
-        {
-            return Err(Error::Database(format!("conexão somente leitura: {w} não é permitido")));
-        }
-        self.cancel.requested.store(false, Ordering::SeqCst);
-        let cancel = self.cancel.clone();
-        // limite 0 = 1 linha (como "buscar mais"): página vazia com cursor faria a tela
-        // pedir de novo sem sair do lugar
-        let fetch_size = fetch_size.map(page_size);
-        // SELECT simples com limite: LIMIT fetch+1 no servidor. Sem isso o resto do
-        // resultado viria pela rede (ou custaria um KILL QUERY) a cada página
-        let mut page = fetch_size.and_then(|f| pageable_sql(sql, PageDialect::MySql).map(|q| (q.to_string(), f)));
-        let first = match &page {
-            Some((q, f)) => self.run(&page_sql(q, *f, 0), fetch_size, &cancel).await,
-            None => self.run(sql, fetch_size, &cancel).await,
-        };
-        let mut out = match first {
-            // o teste de paginação errou (erro de sintaxe só com o LIMIT): roda o original
-            Err(Error::Database(m)) if page.is_some() && m.starts_with("ERRO 1064 ") => {
-                page = None;
-                self.run(sql, fetch_size, &cancel).await?
-            }
-            r => r?,
-        };
-        if let Some((q, f)) = page
-            && out.has_more
-        {
-            out.cursor = Some(self.pagers.add(&q, f));
-        }
-        if self.read_only && touches_session(sql) {
-            // CALL/SET podem ter mexido no modo da sessão por caminhos que o texto não mostra
-            let ro: Option<i64> = self.c()?.query_first("SELECT @@session.transaction_read_only").await.map_err(my_err)?;
-            if ro != Some(1) {
-                self.c()?.query_drop("SET SESSION TRANSACTION READ ONLY").await.map_err(my_err)?;
-                out.notices.push("a sessão voltou a somente leitura".into());
-            }
-        }
-        Ok(out)
+        let r = self.execute_inner(sql, fetch_size).await;
+        self.check_lost(r).await
     }
 
-    /// Próxima página: a mesma consulta com `LIMIT n+1 OFFSET k` (sem estado no
-    /// servidor; outras instruções no meio não atrapalham).
     async fn fetch_more(&mut self, cursor: u64, n: usize) -> Result<Option<QueryResult>> {
-        let Some((sql, offset)) = self.pagers.take(cursor) else { return Ok(None) };
-        let n = page_size(n);
-        self.cancel.requested.store(false, Ordering::SeqCst);
-        let cancel = self.cancel.clone();
-        let mut out = self.run(&page_sql(&sql, n, offset), Some(n), &cancel).await?;
-        if out.has_more {
-            out.cursor = Some(self.pagers.add(&sql, offset + n));
-        }
-        Ok(Some(out))
+        let r = self.fetch_more_inner(cursor, n).await;
+        self.check_lost(r).await
     }
 
     async fn close_cursor(&mut self, cursor: u64) -> Result<()> {
@@ -618,10 +703,18 @@ fn read_only_check(sql: &str) -> std::result::Result<(), String> {
     let w = words(sql);
     let set = w.iter().any(|x| x == "SET");
     for (i, x) in w.iter().enumerate() {
+        let next = w.get(i + 1).map_or("", String::as_str);
         match x.as_str() {
             // ler a variável é permitido; atribuir não
             "TRANSACTION_READ_ONLY" | "TX_READ_ONLY" if set => return Err(x.clone()),
             "PREPARE" => return Err(x.clone()),
+            // variável global/persistente (o READ ONLY é só da sessão)
+            "GLOBAL" | "PERSIST" | "PERSIST_ONLY" if set => return Err(format!("SET {x}")),
+            // administração que o READ ONLY da transação não barra
+            "FLUSH" | "OPTIMIZE" | "REPAIR" | "KILL" | "PURGE" | "INSTALL" | "UNINSTALL" | "SHUTDOWN" | "RESTART" | "BINLOG"
+            | "GET_LOCK" | "RELEASE_LOCK" | "RELEASE_ALL_LOCKS" => return Err(x.clone()),
+            "ANALYZE" if matches!(next, "TABLE" | "NO_WRITE_TO_BINLOG" | "LOCAL") => return Err("ANALYZE TABLE".into()),
+            "RESET" if i == 0 || matches!(next, "MASTER" | "REPLICA" | "SLAVE" | "PERSIST" | "QUERY" | "BINARY") => return Err(x.clone()),
             "READ" if w.get(i + 1).is_some_and(|n| n == "WRITE") => return Err("READ WRITE".into()),
             _ => {}
         }
@@ -692,5 +785,15 @@ mod tests {
         assert_eq!(read_only_check("SET tx_read_only=OFF"), Err("TX_READ_ONLY".into()));
         assert_eq!(read_only_check("/*!80000 SET SESSION TRANSACTION READ WRITE */"), Err("READ WRITE".into()));
         assert_eq!(read_only_check("prepare s from @q"), Err("PREPARE".into()));
+        assert_eq!(read_only_check("SET GLOBAL max_connections = 10"), Err("SET GLOBAL".into()));
+        assert_eq!(read_only_check("set @@global.max_connections = 10"), Err("SET GLOBAL".into()));
+        assert_eq!(read_only_check("set persist max_connections = 10"), Err("SET PERSIST".into()));
+        assert_eq!(read_only_check("FLUSH TABLES"), Err("FLUSH".into()));
+        assert_eq!(read_only_check("analyze table t"), Err("ANALYZE TABLE".into()));
+        assert_eq!(read_only_check("DO GET_LOCK('x', 1)"), Err("GET_LOCK".into()));
+        assert_eq!(read_only_check("select get_lock('x', 1)"), Err("GET_LOCK".into()));
+        assert!(read_only_check("select @@global.max_connections").is_ok());
+        assert!(read_only_check("explain analyze select 1").is_ok());
+        assert!(read_only_check("select 'flush tables'").is_ok());
     }
 }

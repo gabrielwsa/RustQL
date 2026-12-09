@@ -61,12 +61,18 @@ export function legacySettings(): { test_color: string; prod_color: string; prod
   return { test_color: str(o.colorTest, "#4a86c8"), prod_color: str(o.colorProd, "#d05050"), prod_policy: pol };
 }
 
+/** Linhas por busca: 10–10.000 (N5: 1.000.000 por página estourava a memória do webview) */
+export const PAGE_MIN = 10, PAGE_MAX = 10_000;
+export const clampPageSize = (n: number) => Math.min(PAGE_MAX, Math.max(PAGE_MIN, Math.round(n) || DEFAULTS.pageSize));
+
 export function load(): Settings {
   try {
     const o = { ...DEFAULTS, ...JSON.parse(localStorage.getItem(KEY) ?? "{}") };
     if (typeof o.keys !== "object" || !o.keys) o.keys = {};
     // antes era Fraca/Média/Forte (6/10/16, usado em dobro): vira a porcentagem
     if (typeof o.tintPct !== "number") o.tintPct = typeof o.tintStrength === "number" ? o.tintStrength * 2 : 20;
+    // valor gravado antes do limite (99999999 virava 1.000.000)
+    o.pageSize = typeof o.pageSize === "number" && o.pageSize > 0 ? clampPageSize(o.pageSize) : DEFAULTS.pageSize;
     return o;
   } catch {
     return { ...DEFAULTS };

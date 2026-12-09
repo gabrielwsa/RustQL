@@ -79,11 +79,20 @@ function KeysPane({ keys, onChange }: { keys: Record<string, string>; onChange(k
     if (!s) return true;
     return a.label().toLowerCase().replace(/\s+/g, "").includes(s) || binding(a.id, keys).toLowerCase().replace(/\s+/g, "").includes(s);
   };
+  // N11: tecla de outro comando (gravar ou restaurar o padrão): pergunta e tira de lá;
+  // dois comandos com a mesma tecla faziam o primeiro ganhar e o outro sumir
   const setKey = (id: string, combo: string | null) => {
     const n = { ...keys };
     const def = normalize(ACTIONS.find((a) => a.id === id)?.def ?? "");
     if (combo == null || combo === def) delete n[id]; else n[id] = combo;
-    onChange(n);
+    const cf = conflicts(id, n);
+    if (!cf.length) { onChange(n); return; }
+    const names = cf.map((x) => `"${x.label()}"`).join(", ");
+    void ask(t.kTakeFrom.replace("{0}", binding(id, n)).replace(/\{1\}/g, names)).then((ok) => {
+      if (!ok) return;
+      for (const x of cf) n[x.id] = "";
+      onChange(n);
+    });
   };
   const onKey = (id: string, e: React.KeyboardEvent) => {
     e.preventDefault();
@@ -93,8 +102,8 @@ function KeysPane({ keys, onChange }: { keys: Record<string, string>; onChange(k
     if (plain && e.key === "Backspace") { setKey(id, ""); setRec(null); return; }
     const c = comboOf(e);
     if (!c) return;
-    setKey(id, c);
     setRec(null);
+    setKey(id, c);
   };
   return (
     <div className="keys-pane">

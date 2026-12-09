@@ -1,7 +1,7 @@
 import { isSingleFragment } from "../grid/fragment";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { friendlyError } from "../errors";
-import { api, ConnectionConfig, QueryResult, qualifiedName } from "../api";
+import { api, ConnectionConfig, inflightMark, isConfirmWrite, QueryResult, qualifiedName } from "../api";
 import { t } from "../i18n";
 import { settings } from "../settings";
 import ResultGrid from "./ResultGrid";
@@ -17,6 +17,8 @@ const ORDER_KW = ["ASC", "DESC", "NULLS FIRST", "NULLS LAST"];
 import { tint, useProfiles } from "../profiles";
 import { ProfileBadge } from "./ProfileEditor";
 import { binding, match } from "../keymap";
+import { policyOf, profileOf } from "../profiles";
+import { confirmWriteFilter } from "./Confirm";
 
 interface Props {
   conn: ConnectionConfig;
@@ -55,6 +57,15 @@ export default function DataTab({ conn, path, isConnected, where, orderBy, onFil
   // conexão fechada: mostra o aviso com o botão de conectar (os dados carregam ao conectar)
   const [closed, setClosed] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  // N14: filtro salvo que altera dados não roda sozinho (sessão restaurada, reconexão)
+  const [held, setHeld] = useState(false);
+  // filtro que grava já confirmado nesta aba (WHERE\0ORDER BY)
+  const okFilter = useRef<string | null>(null);
+  // perfil atual (o run abaixo é memorizado só pela conexão)
+  // P9: consultas desta conexão pedidas antes desta (a sessão é uma só: esta espera)
+  const [mark, setMark] = useState(0);
+  const connRef = useRef(conn);
+  connRef.current = conn;
   const fetchRef = useRef<number | null>(null);
   const whereInput = useRef<SqlFieldHandle>(null);
   // colunas para o autocompletar (ficam mesmo se a próxima consulta der erro)
@@ -90,18 +101,45 @@ export default function DataTab({ conn, path, isConnected, where, orderBy, onFil
     return q;
   };
 
-  const run = useCallback(async (wh: string, ob: string, fetch: number | null = settings().pageSize) => {
+  /** `auto`: carga sem clique do usuário (abrir a aba, restaurar a sessão, reconectar) */
+  const run = useCallback(async (wh: string, ob: string, fetch: number | null = settings().pageSize, auto = false) => {
     if (!isConnected) { setErr(null); setClosed(true); return; }
     setClosed(false);
     // WHERE / ORDER BY são um pedaço da consulta: `;` fora de string seria outra instrução
     if (!isSingleFragment(wh, conn.driver) || !isSingleFragment(ob, conn.driver)) { setErr(t.dfOneStmt); return; }
     setBusy(true);
     setErr(null);
+    setMark(inflightMark());
     fetchRef.current = fetch;
     try {
       pkKnown.current = await pkCols();
       const q = build(wh, ob);
-      const res = await api.execute(conn.id, q, fetch, [wh, ob]);
+      // N2: filtro com função que grava (setval...) passa pelo mesmo classificador e
+      // pela mesma confirmação do perfil que o editor; erro no classificador = escrita
+      // o mesmo filtro já confirmado (Buscar mais, Recarregar) não pergunta de novo
+      const fk = `${wh}\u0000${ob}`;
+      const writes = (clean(wh) || clean(ob)) ? !(await api.sqlReadOnly([q], conn.driver).catch(() => false)) : false;
+      /** `false`: não executar (segurou, bloqueou ou o usuário cancelou) */
+      const confirmWrite = async () => {
+        const c = connRef.current;
+        if (auto) { setHeld(true); setErr(t.dfHeldWrite); return false; }
+        if (policyOf(c) === "block") { setErr(`${t.policyBlocked} (${profileOf(c)?.name ?? ""})`); return false; }
+        if (okFilter.current !== fk && !(await confirmWriteFilter(c))) return false;
+        okFilter.current = fk;
+        return true;
+      };
+      if (writes && !(await confirmWrite())) return;
+      setHeld(false);
+      let res: QueryResult;
+      try {
+        res = await api.execute(conn.id, q, fetch, [wh, ob], writes || undefined);
+      } catch (e) {
+        // o backend classificou como escrita e a tela não: pergunta e repete confirmado
+        if (writes || !isConfirmWrite(e)) throw e;
+        if (!(await confirmWrite())) return;
+        setHeld(false);
+        res = await api.execute(conn.id, q, fetch, [wh, ob], true);
+      }
       setR(res);
       setSql(q);
       onFilter(wh, ob);
@@ -121,6 +159,7 @@ export default function DataTab({ conn, path, isConnected, where, orderBy, onFil
     if (r && cur != null) {
       setBusy(true);
       setErr(null);
+      setMark(inflightMark());
       try {
         const m = await api.fetchMore(conn.id, cur, n);
         if (m) {
@@ -141,7 +180,7 @@ export default function DataTab({ conn, path, isConnected, where, orderBy, onFil
   // desconectou (pelo usuário ou porque caiu): descarrega os dados da tela
   useEffect(() => { if (!isConnected) { setR(null); setSql(""); setErr(null); setClosed(true); } }, [isConnected]);
   // abre já carregado
-  useEffect(() => { run(where, orderBy); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [conn.id, name, isConnected]);
+  useEffect(() => { run(where, orderBy, settings().pageSize, true); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [conn.id, name, isConnected]);
 
   const apply = () => run(w, o);
   // Ctrl+L: vai para o WHERE (só a aba de dados visível)
@@ -163,7 +202,7 @@ export default function DataTab({ conn, path, isConnected, where, orderBy, onFil
     if (e.key === "Enter") { e.preventDefault(); apply(); }
     else if (e.key === "Escape" && (w || o)) { e.preventDefault(); clear(); }
   };
-  const dirty = w !== where || o !== orderBy;
+  const dirty = w !== where || o !== orderBy || held;
 
   // menu do grid: ordenação e filtro rodam no servidor
   const serverSort = (col: string, dir: SortDir | null) => {
@@ -220,7 +259,7 @@ export default function DataTab({ conn, path, isConnected, where, orderBy, onFil
         </div>
       )}
       <div className="data-grid">
-        {busy && <RunOverlay solid={!r} onCancel={() => api.cancel(conn.id)} />}
+        {busy && <RunOverlay solid={!r} connId={conn.id} mark={mark} onCancel={() => api.cancel(conn.id)} />}
         {r ? (
           <ResultGrid
             r={r}

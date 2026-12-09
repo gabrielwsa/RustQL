@@ -6,6 +6,38 @@ Uma seção por versão, a mais nova em cima: "## X.Y.Z - AAAA-MM-DD", depois "#
 Ver novidades) e o release do GitHub usa a seção da versão como notas.
 -->
 
+## 0.1.23 - 2026-12-09
+
+### pt
+#### Segurança de Produção e somente leitura, paginação pela chave e ajustes de tela
+- Produção/somente leitura barram escrita escondida atrás de espaço Unicode, comentário com CR, U&"..." e funções como dblink
+- PostgreSQL somente leitura não pode ser desligado com SET; MySQL somente leitura recusa SET GLOBAL, FLUSH e afins
+- WHERE da aba de dados e do Exportar que grava pede a confirmação de Produção e não roda sozinho ao reabrir o app
+- "Buscar mais" no MySQL e no SQLite continua pela chave primária (sem repetir nem pular linhas)
+- PostgreSQL fecha o cursor parado em 3 s; erro do usuário com código de queda não derruba a sessão
+- editor de colunas mantém as alterações que não rodaram e mostra o erro
+- Linhas por busca limitado a 10-10.000; "+N linhas" grande pede confirmação
+- diálogo de conexão com SSH rola e mostra o resultado do Testar
+- pastas com / ficam aninhadas; atalho já usado pergunta se deve trocar
+- SQL Server: banco da conexão como nó na árvore; PRINT e RAISERROR nas mensagens
+- importação do DBeaver pula arquivo ruim e não duplica conexões
+- Novidades mostra só as 5 últimas versões
+
+### es
+#### Seguridad de Producción y solo lectura, paginación por la clave y ajustes de pantalla
+- Producción/solo lectura bloquean escritura escondida detrás de espacio Unicode, comentario con CR, U&"..." y funciones como dblink
+- PostgreSQL solo lectura no se puede desactivar con SET; MySQL solo lectura rechaza SET GLOBAL, FLUSH y similares
+- WHERE de la pestaña de datos y de Exportar que escribe pide la confirmación de Producción y no se ejecuta solo al reabrir la app
+- "Buscar más" en MySQL y SQLite continúa por la clave primaria (sin repetir ni saltar filas)
+- PostgreSQL cierra el cursor inactivo en 3 s; error del usuario con código de caída no tumba la sesión
+- el editor de columnas mantiene los cambios que no se ejecutaron y muestra el error
+- Filas por búsqueda limitado a 10-10.000; "+N filas" grande pide confirmación
+- el diálogo de conexión con SSH se desplaza y muestra el resultado de Probar
+- carpetas con / quedan anidadas; atajo ya usado pregunta si cambiarlo
+- SQL Server: base de la conexión como nodo en el árbol; PRINT y RAISERROR en los mensajes
+- la importación de DBeaver salta el archivo malo y no duplica conexiones
+- Novedades muestra solo las 5 últimas versiones
+
 ## 0.1.22 - 2026-12-04
 
 ### pt

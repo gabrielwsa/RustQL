@@ -165,6 +165,9 @@ impl client::Handler for Client {
                 if self.trust.as_deref() == Some(fp.as_str()) {
                     learn_known_hosts_path(&self.host, self.port, key, &self.known_hosts)
                         .map_err(|e| HsErr::Other(format!("known_hosts: {e}")))?;
+                    // N15: o russh começa a linha nova com \n, e no arquivo novo ela fica
+                    // depois de uma linha em branco
+                    trim_leading_blank(&self.known_hosts);
                     Ok(true)
                 } else {
                     Err(HsErr::Unknown(fp))
@@ -172,6 +175,16 @@ impl client::Handler for Client {
             }
             Err(russh::keys::Error::KeyChanged { line }) => Err(HsErr::Changed(line)),
             Err(e) => Err(HsErr::Other(format!("known_hosts: {e}"))),
+        }
+    }
+}
+
+/// Tira as linhas em branco do começo do known_hosts (o resto fica como está).
+fn trim_leading_blank(path: &std::path::Path) {
+    if let Ok(s) = std::fs::read_to_string(path) {
+        let t = s.trim_start_matches(['\n', '\r']);
+        if t.len() != s.len() {
+            let _ = std::fs::write(path, t);
         }
     }
 }
@@ -405,6 +418,21 @@ mod tests {
 
     fn tun(host: &str, port: u16, user: &str) -> SshTunnel {
         SshTunnel { host: host.into(), port, user: user.into(), auth: SshAuth::Password, key_path: None }
+    }
+
+    #[test]
+    fn known_hosts_sem_linha_em_branco() {
+        let dir = std::env::temp_dir().join(format!("rq_kh_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("known_hosts");
+        // o mesmo que o russh faz num arquivo novo
+        let key = russh::keys::PublicKey::from_openssh("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl").unwrap();
+        russh::keys::known_hosts::learn_known_hosts_path("h", 2222, &key, &f).unwrap();
+        super::trim_leading_blank(&f);
+        let s = std::fs::read_to_string(&f).unwrap();
+        assert!(s.starts_with("[h]:2222 "), "{s:?}");
+        assert!(russh::keys::known_hosts::check_known_hosts_path("h", 2222, &key, &f).unwrap());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

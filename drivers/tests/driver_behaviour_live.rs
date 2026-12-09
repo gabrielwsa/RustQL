@@ -74,6 +74,10 @@ async fn pg_queda_so_pelo_codigo() {
         "do $$ begin raise exception 'connection closed by peer; server closed the connection unexpectedly'; end $$",
         "select * from \"lost connection\"",
         "select * from \"broken pipe\"",
+        // código de queda levantado pelo usuário (severidade ERROR): a sessão segue viva
+        "do $$ begin raise exception 'x' using errcode = '57P01'; end $$",
+        "do $$ begin raise exception admin_shutdown; end $$",
+        "do $$ begin raise exception 'y' using errcode = '57P05'; end $$",
     ] {
         let e = s.execute(sql, None).await.unwrap_err();
         assert!(!e.is_connection_lost(), "{sql}: {e}");
@@ -241,6 +245,10 @@ async fn my_queda_so_pelo_codigo_e_wait_timeout() {
         "signal sqlstate '45000' set message_text = 'Lost connection to MySQL server during query'",
         "select * from `has gone away`",
         "select * from `broken pipe`",
+        // código de queda vindo de SIGNAL: a sessão segue viva (confere com ping)
+        "signal sqlstate '45000' set mysql_errno = 2013, message_text = 'x'",
+        "signal sqlstate '45000' set mysql_errno = 1927, message_text = 'x'",
+        "signal sqlstate '45000' set mysql_errno = 4031, message_text = 'x'",
     ] {
         let e = s.execute(sql, None).await.unwrap_err();
         assert!(!e.is_connection_lost(), "{sql}: {e}");
@@ -330,9 +338,14 @@ async fn ms_arvore_mostra_outros_bancos() {
     let before = one(&mut s, "select db_name()").await;
     let names = |v: &[DbObject], k: ObjectKind| v.iter().filter(|o| o.kind == k).map(|o| o.name.clone()).collect::<Vec<_>>();
     let root = s.children(&vec![]).await.unwrap();
-    assert!(names(&root, ObjectKind::Schema).contains(&"dbo".to_string()), "schemas do banco atual continuam na raiz");
-    assert!(names(&root, ObjectKind::Database).contains(&db.to_string()), "{root:?}");
-    assert!(!names(&root, ObjectKind::Database).contains(&before), "o banco atual não se repete");
+    // N6: só bancos na raiz; o da conexão primeiro (uma vez), com os schemas embaixo
+    assert!(names(&root, ObjectKind::Schema).is_empty(), "{root:?}");
+    let dbs = names(&root, ObjectKind::Database);
+    assert!(dbs.contains(&db.to_string()), "{root:?}");
+    assert_eq!(dbs[0], before, "{dbs:?}");
+    assert_eq!(dbs.iter().filter(|d| **d == before).count(), 1, "o banco atual não se repete");
+    let own = s.children(&vec![before.clone()]).await.unwrap();
+    assert!(names(&own, ObjectKind::Schema).contains(&"dbo".to_string()), "{own:?}");
     let p = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     let schemas = s.children(&p(&[db])).await.unwrap();
     assert!(names(&schemas, ObjectKind::Schema).contains(&"dbo".to_string()));

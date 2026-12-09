@@ -17,9 +17,11 @@ async fn run(s: &mut Box<dyn Session>, sql: &str) -> QueryResult {
 
 /// Bytes que o servidor mandou nesta sessão até agora.
 async fn bytes_sent(s: &mut Box<dyn Session>) -> i64 {
-    let r = run(s, "SELECT CAST(variable_value AS SIGNED) FROM performance_schema.session_status WHERE variable_name = 'Bytes_sent'").await;
-    match &r.rows[0][0] {
+    // SHOW STATUS: igual no MySQL e no MariaDB (performance_schema vem desligado no MariaDB)
+    let r = run(s, "SHOW SESSION STATUS LIKE 'Bytes_sent'").await;
+    match &r.rows[0][1] {
         Value::Int(n) => *n,
+        Value::Text(t) => t.parse().unwrap(),
         v => panic!("{v:?}"),
     }
 }
@@ -60,12 +62,12 @@ async fn my_buscar_mais_pagina() {
          dt DATETIME, b VARBINARY(8), bt BIT(1), j JSON)"
     ))
     .await;
-    run(&mut s, "SET SESSION cte_max_recursion_depth = 10000").await;
+    // sem cte_max_recursion_depth (não existe no MariaDB): 1000 cabe no padrão dos dois;
+    // INSERT ... SELECT de tabela derivada (o MariaDB não aceita WITH logo depois do INSERT)
     run(&mut s, &format!(
-        "INSERT INTO {db}.t WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 1000) \
-         SELECT n, IF(n % 7 = 0, NULL, n * 3), n / 4, IF(n % 5 = 0, NULL, n / 3), CONCAT('linha ''', n, '\\\\'), \
+        "INSERT INTO {db}.t SELECT n, IF(n % 7 = 0, NULL, n * 3), n / 4, IF(n % 5 = 0, NULL, n / 3), CONCAT('linha ''', n, '\\\\'), \
          IF(n % 3 = 0, NULL, REPEAT('x', n % 50)), TIMESTAMP('2024-01-01') + INTERVAL n MINUTE, \
-         IF(n % 2 = 0, UNHEX(LPAD(HEX(n), 4, '0')), NULL), n % 2, IF(n % 11 = 0, NULL, JSON_OBJECT('n', n)) FROM c"
+         IF(n % 2 = 0, UNHEX(LPAD(HEX(n), 4, '0')), NULL), n % 2, IF(n % 11 = 0, NULL, JSON_OBJECT('n', n)) FROM (WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 1000) SELECT n FROM c) c"
     ))
     .await;
 
@@ -137,4 +139,46 @@ async fn my_buscar_mais_pagina() {
     // depois do DROP o cursor dá erro (a tela mostra), a sessão continua viva
     assert_eq!(run(&mut s, "SELECT 5").await.rows, vec![vec![Value::Int(5)]]);
     s.close().await.unwrap();
+}
+
+/// M6/M7/M8: SELECT simples de uma tabela com chave primária pagina pela chave (keyset)
+/// ou com a chave como desempate: sem repetir nem pular linhas, mesmo com linhas apagadas
+/// entre as páginas, e sem custo crescente.
+#[tokio::test]
+async fn my_buscar_mais_pela_chave() {
+    let Some(mut s) = open().await else { return eprintln!("DBVIWEAR_TEST_MY ausente, pulando") };
+    let db = format!("rq_key_{}", uuid::Uuid::new_v4().simple());
+    run(&mut s, &format!("CREATE DATABASE {db}")).await;
+    run(&mut s, &format!("CREATE TABLE {db}.t (id INT PRIMARY KEY, g INT, v VARCHAR(10), KEY (g))")).await;
+    run(&mut s, &format!(
+        "INSERT INTO {db}.t SELECT n, n % 3, CONCAT('v', n % 5) FROM \
+         (WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 900) SELECT n FROM c) c"
+    ))
+    .await;
+    // M7: apaga as primeiras linhas entre as páginas: a seguinte continua da última lida
+    let first = s.execute(&format!("SELECT * FROM {db}.t"), Some(100)).await.unwrap();
+    assert_eq!(first.rows.last().unwrap()[0], Value::Int(100));
+    run(&mut s, &format!("DELETE FROM {db}.t WHERE id <= 50")).await;
+    let p = s.fetch_more(first.cursor.unwrap(), 100).await.unwrap().unwrap();
+    assert_eq!(p.rows[0][0], Value::Int(101), "M7: começou em {:?}", p.rows[0][0]);
+    // ORDER BY pela chave DESC e com filtro
+    let q = format!("SELECT id, v FROM {db}.t WHERE g <> 1 ORDER BY id DESC");
+    let all = s.execute(&q, None).await.unwrap();
+    let first = s.execute(&q, Some(70)).await.unwrap();
+    assert_eq!(drain(&mut s, &first, 70, "DO 0").await, all.rows);
+    // M6: ORDER BY coluna repetida: desempate pela chave, nada repetido nem faltando
+    for q in [format!("SELECT * FROM {db}.t ORDER BY g"), format!("SELECT * FROM {db}.t x ORDER BY v DESC")] {
+        let first = s.execute(&q, Some(64)).await.unwrap();
+        let rows = drain(&mut s, &first, 64, "DO 0").await;
+        let mut ids: Vec<i64> = rows.iter().map(|r| match r[0] { Value::Int(i) => i, _ => panic!() }).collect();
+        assert_eq!(ids.len(), 850, "{q}");
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), 850, "{q}: linhas repetidas");
+    }
+    // agregado e junção: continuam por OFFSET, como antes
+    let q = format!("SELECT g, COUNT(*) FROM {db}.t GROUP BY g ORDER BY g");
+    let first = s.execute(&q, Some(1)).await.unwrap();
+    assert_eq!(drain(&mut s, &first, 1, "DO 0").await.len(), 3);
+    run(&mut s, &format!("DROP DATABASE {db}")).await;
 }

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import Spinner from "./Spinner";
 import { t } from "../i18n";
+import { busyBefore, onInflight } from "../api";
 
 // Animação de "consulta executando". Tudo por requestAnimationFrame: o WebKitGTK
 // desliga animações CSS quando o desktop está com animações desativadas.
@@ -38,13 +39,23 @@ function Elapsed() {
   return <span className="run-time">{useElapsed()}</span>;
 }
 
+/** Outra consulta desta conexão foi pedida antes desta (`mark`, de inflightMark) e ainda
+ *  não acabou: a sessão é uma só, então esta espera (P9). */
+function useWaiting(connId?: string, mark?: number): boolean {
+  const still = () => !!connId && mark != null && busyBefore(connId, mark);
+  const [waiting, setWaiting] = useState(still);
+  useEffect(() => { setWaiting(still()); return onInflight(() => setWaiting(still())); }, [connId, mark]); // eslint-disable-line react-hooks/exhaustive-deps
+  return waiting;
+}
+
 /** Cobre a área do resultado: barra correndo, anel, tempo e botão de cancelar. */
-export function RunOverlay({ onCancel, solid }: { onCancel?: () => void; solid?: boolean }) {
+export function RunOverlay({ onCancel, solid, connId, mark }: { onCancel?: () => void; solid?: boolean; connId?: string; mark?: number }) {
+  const waiting = useWaiting(connId, mark);
   return (
     <div className={"run-overlay" + (solid ? " solid" : "")}>
       <div className="run-card">
         <Spinner size={22} />
-        <span className="run-label">{t.running}</span>
+        <span className="run-label">{waiting ? t.runWaiting : t.running}</span>
         <Elapsed />
         {onCancel && <button className="danger" onClick={onCancel}>{"\uf04d"} {t.stop}</button>}
       </div>
