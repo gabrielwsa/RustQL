@@ -47,6 +47,7 @@ export const ACTIONS: KeyAction[] = [
   { id: "grid.setNull", area: "grid", label: () => t.geSetNull, def: "Shift+Delete" },
   { id: "grid.deleteRow", area: "grid", label: () => t.gmDelRows, def: "Delete" },
   { id: "grid.addRow", area: "grid", label: () => t.geAddRow, def: "Insert" },
+  { id: "grid.dupRow", area: "grid", label: () => t.geDupRow, def: "Ctrl+D" },
   { id: "grid.copy", area: "grid", label: () => t.gridCopy, def: "Ctrl+C" },
   { id: "grid.cut", area: "grid", label: () => t.gmCut, def: "Ctrl+X" },
   { id: "grid.copyHeader", area: "grid", label: () => t.gridCopyHeader, def: "Ctrl+Shift+C" },

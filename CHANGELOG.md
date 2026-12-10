@@ -6,6 +6,24 @@ Uma seção por versão, a mais nova em cima: "## X.Y.Z - AAAA-MM-DD", depois "#
 Ver novidades) e o release do GitHub usa a seção da versão como notas.
 -->
 
+## 0.1.24 - 2026-12-10
+
+### pt
+#### Duplicar linha e barra do grid mais enxuta
+- duplicar linha (Ctrl+D): nova linha com os mesmos dados da selecionada
+- "Adicionar linha" com seta: duplicar e excluir linha no mesmo botão
+- Visão registro e Painel de valor como dois ícones
+- Contar linhas foi para o rodapé, junto do total
+- botões da barra do grid maiores
+
+### es
+#### Duplicar fila y barra del grid más compacta
+- duplicar fila (Ctrl+D): nueva fila con los mismos datos de la seleccionada
+- "Agregar fila" con flecha: duplicar y eliminar fila en el mismo botón
+- Vista registro y Panel de valor como dos íconos
+- Contar filas pasó al pie, junto al total
+- botones de la barra del grid más grandes
+
 ## 0.1.23 - 2026-12-09
 
 ### pt

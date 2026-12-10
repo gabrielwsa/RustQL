@@ -284,3 +284,22 @@ button.vk-btn { flex: 0 1 auto; min-width: 0; max-width: 340px; overflow: hidden
 .grid-tools .gt-measure { position: absolute; visibility: hidden; pointer-events: none; display: flex; gap: 8px; left: 0; top: 0; white-space: nowrap; }
 .grid-tools .gt-measure button { flex: none; }
 .grid-tools .grid-sql, .grid-tools .chip, .grid-tools .ro-hint { flex-shrink: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* botão dividido (Adicionar linha + seta com as ações de linha) */
+.grid-tools .gt-split { display: inline-flex; flex: none; }
+.grid-tools .gt-split > button:first-child { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+.grid-tools .gt-split > .gt-caret { padding: 0 6px; margin-left: -1px; border-top-left-radius: 0; border-bottom-left-radius: 0; font-size: 0.85em; }
+/* Visão registro / Painel de valor: dois ícones colados */
+.grid-tools .gt-ic { padding: 0 9px; }
+.grid-tools .gt-seg-first { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+.grid-tools .gt-seg-last { margin-left: -9px; border-top-left-radius: 0; border-bottom-left-radius: 0; }
+.grid-tools .gt-seg-first.on, .grid-tools .gt-seg-last.on { position: relative; z-index: 1; }
+/* Contar linhas no rodapé */
+.grid-foot .gf-count { display: inline-flex; align-items: center; gap: 6px; }
+/* ações da barra do grid maiores (altura do campo de filtro) */
+.grid-tools button.gt-act, .grid-tools .gt-split > button { height: 26px; padding: 0 12px; font-size: var(--ui-font, 14px); }
+.grid-tools .gt-split > .gt-caret { padding: 0 8px; }
+.grid-tools button.gt-ic { padding: 0 12px; font-size: calc(var(--ui-font, 14px) + 2px); }
+.grid-tools .gt-seg-last { margin-left: -9px; }
+.grid-tools .gt-measure button { height: 26px; padding: 0 12px; font-size: var(--ui-font, 14px); }
+.grid-tools .gt-measure .gt-caret { padding: 0 8px; }
+.grid-tools .gt-measure .gt-ic { font-size: calc(var(--ui-font, 14px) + 2px); }

@@ -207,6 +207,7 @@ export default function ResultGrid(props: Props) {
   const measureRef = useRef<HTMLSpanElement>(null);
   const [fit, setFit] = useState(99);
   const [moreMenu, setMoreMenu] = useState<{ x: number; y: number } | null>(null);
+  const [rowMenuAt, setRowMenuAt] = useState<{ x: number; y: number } | null>(null);
   const [exporting, setExporting] = useState(false);
   const [note, setNote] = useState<{ text: string; err: boolean } | null>(null);
   const dragging = useRef(false);
@@ -1258,6 +1259,7 @@ export default function ResultGrid(props: Props) {
       if (id === "grid.setNull") return run(setNullSelected);
       if (id === "grid.deleteRow") return run(deleteRows);
       if (id === "grid.addRow") return run(addRow);
+      if (id === "grid.dupRow") return run(duplicateRows);
       // tecla imprimível começa a editar trocando o conteúdo
       if (active && !id && !ctrl && !e.altKey && e.key.length === 1 && !e.nativeEvent.isComposing) return run(() => startEdit(active, e.key));
     }
@@ -1318,12 +1320,23 @@ export default function ResultGrid(props: Props) {
   // consulta muda ou é refeita. "Buscar mais" mantém as colunas: o total continua valendo
   useEffect(() => { setCount(null); }, [sql, base.columns]);
 
-  // ---- ações da barra (Adicionar linha, Visão registro, ...): as que não cabem vão para "..." ----
-  const actions: { key: string; label: string; icon: string; title: string; on?: boolean; disabled?: boolean; onClick(): void }[] = [
-    ...(meta ? [{ key: "add", label: t.geAddRow, icon: "\uf067", title: withKey(t.geAddRow, "grid.addRow"), onClick: () => addRow() }] : []),
-    { key: "rec", label: t.gridRecord, icon: record ? "\uf0ce" : "\uf03a", title: t.gridRecord, on: record, onClick: () => setRecord((x) => !x) },
-    { key: "val", label: t.gridValuePanel, icon: "\uf0db", title: t.gridValuePanel, on: showValue, onClick: () => setShowValue((x) => !x) },
-    { key: "cnt", label: t.gridCount, icon: "\uf1ec", title: queryOk ? t.gridCount : t.gridCountOnlyQuery, disabled: !queryOk || busy || !!count?.busy, onClick: () => void doCount() },
+  // ---- ações da barra: as que não cabem vão para "..." ----
+  // linha: um botão dividido (clique adiciona; a seta abre as outras ações de linha)
+  // registro / painel de valor: dois ícones colados (liga/desliga)
+  // Contar linhas fica no rodapé, junto do total
+  const rowMenu = (): MenuEntry[] => {
+    const n = selRows().length;
+    return [
+      { label: t.geAddRow, icon: "\uf067", keys: keyHint("grid.addRow"), onClick: () => addRow() },
+      { label: t.geDupRow, icon: "\uf0c5", keys: keyHint("grid.dupRow"), disabled: n === 0, onClick: duplicateRows },
+      "sep",
+      { label: t.gmDelRows, icon: "\uf1f8", keys: keyHint("grid.deleteRow"), danger: true, disabled: n === 0, onClick: deleteRows },
+    ];
+  };
+  const actions: { key: string; label: string; icon: string; title: string; on?: boolean; disabled?: boolean; split?: boolean; seg?: "first" | "last"; onClick(): void }[] = [
+    ...(meta ? [{ key: "add", label: t.geAddRow, icon: "\uf067", title: withKey(t.geAddRow, "grid.addRow"), split: true, onClick: () => addRow() }] : []),
+    { key: "rec", label: t.gridRecord, icon: record ? "\uf0ce" : "\uf03a", title: withKey(t.gridRecord, "grid.record"), on: record, seg: "first" as const, onClick: () => setRecord((x) => !x) },
+    { key: "val", label: t.gridValuePanel, icon: "\uf0db", title: t.gridValuePanel, on: showValue, seg: "last" as const, onClick: () => setShowValue((x) => !x) },
     { key: "exp", label: t.gridExport, icon: "\uf019", title: t.gridExport, onClick: () => setExporting(true) },
   ];
   const actionKeys = actions.map((a) => a.key + a.label).join("|");
@@ -1440,7 +1453,7 @@ export default function ResultGrid(props: Props) {
       meta && { label: t.gmRow, icon: "\uf0ce", sub: [
         { label: t.geAddRow, icon: "\uf067", keys: keyHint("grid.addRow"), onClick: () => addRow() },
         { label: t.gmAddBefore, icon: "\uf067", onClick: () => addRow(true) },
-        { label: t.geDupRow, icon: "\uf0c5", disabled: rowSel.length === 0, onClick: duplicateRows },
+        { label: t.geDupRow, icon: "\uf0c5", keys: keyHint("grid.dupRow"), disabled: rowSel.length === 0, onClick: duplicateRows },
         rowsDirty && { label: t.geUndoRow, icon: "\uf0e2", onClick: undoRows },
       ] },
       "sep",
@@ -1596,9 +1609,19 @@ export default function ResultGrid(props: Props) {
         <span className="spacer" />
         {/* ações: as que não cabem vão para o menu "..." (a barra nunca quebra linha) */}
         {actions.slice(0, fit).map((a) => (
-          <button key={a.key} className={"gt-act" + (a.on ? " on" : "")} disabled={a.disabled} title={a.title} onClick={a.onClick}>
-            {a.icon}<span className="lbl"> {a.label}</span>
-          </button>
+          a.split ? (
+            <span key={a.key} className="gt-act gt-split">
+              <button disabled={a.disabled} title={a.title} onClick={a.onClick}>{a.icon}<span className="lbl"> {a.label}</span></button>
+              <button className="gt-caret" title={t.gmRow}
+                onClick={(e) => { const b = e.currentTarget.getBoundingClientRect(); setRowMenuAt({ x: b.right - 220, y: b.bottom + 2 }); }}>{"\uf0d7"}</button>
+            </span>
+          ) : a.seg ? (
+            <button key={a.key} className={"gt-act gt-ic gt-seg-" + a.seg + (a.on ? " on" : "")} disabled={a.disabled} title={a.title} onClick={a.onClick}>{a.icon}</button>
+          ) : (
+            <button key={a.key} className={"gt-act" + (a.on ? " on" : "")} disabled={a.disabled} title={a.title} onClick={a.onClick}>
+              {a.icon}<span className="lbl"> {a.label}</span>
+            </button>
+          )
         ))}
         {fit < actions.length && (
           <button className="gt-act gt-more" title={t.gridMore}
@@ -1608,7 +1631,10 @@ export default function ResultGrid(props: Props) {
         )}
         {/* medida das ações (invisível): quanto cada botão ocupa com o texto */}
         <span className="gt-measure" ref={measureRef} aria-hidden>
-          {actions.map((a) => <button key={a.key} tabIndex={-1}>{a.icon}<span className="lbl"> {a.label}</span></button>)}
+          {actions.map((a) => a.split
+            ? <span key={a.key} className="gt-split"><button tabIndex={-1}>{a.icon}<span className="lbl"> {a.label}</span></button><button tabIndex={-1} className="gt-caret">{"\uf0d7"}</button></span>
+            : a.seg ? <button key={a.key} tabIndex={-1} className={"gt-ic gt-seg-" + a.seg}>{a.icon}</button>
+            : <button key={a.key} tabIndex={-1}>{a.icon}<span className="lbl"> {a.label}</span></button>)}
           <button tabIndex={-1}>{"\uf141"}</button>
         </span>
       </div>
@@ -1716,15 +1742,23 @@ export default function ResultGrid(props: Props) {
             <button disabled={busy || pending > 0} onClick={() => void fetchAll()}>{t.fetchAll}</button>
           </>
         )}
-        {/* total: tudo carregado = linhas na tela; senão só depois de Contar linhas */}
+        {/* total: tudo carregado = linhas na tela; senão só depois de clicar em Contar linhas */}
         {!r.has_more && !count && <span className="count">{t.gridTotal}: {r.rows.length.toLocaleString()} {pl(r.rows.length, t.rows, t.rows1)}</span>}
+        {r.has_more && !count && (
+          <button className="gf-count" disabled={!queryOk || busy} title={queryOk ? t.gridCount : t.gridCountOnlyQuery} onClick={() => void doCount()}>
+            {"\uf1ec"} {t.gridCount}
+          </button>
+        )}
         {count && !count.err && <span className="count">{count.text}</span>}
         {note && !note.err && <span>{note.text}</span>}
         <PageSize onApply={onRefresh ? refresh : undefined} />
       </div>
+      {rowMenuAt && <CtxMenu x={rowMenuAt.x} y={rowMenuAt.y} onClose={() => setRowMenuAt(null)} items={rowMenu()} />}
       {moreMenu && (
         <CtxMenu x={moreMenu.x} y={moreMenu.y} onClose={() => setMoreMenu(null)}
-          items={actions.slice(fit).map((a) => ({ label: a.label, icon: a.on ? "\uf00c" : a.icon, disabled: a.disabled, onClick: a.onClick }))} />
+          items={actions.slice(fit).map((a) => a.split
+            ? { label: t.gmRow, icon: a.icon, sub: rowMenu() }
+            : { label: a.label, icon: a.on ? "\uf00c" : a.icon, disabled: a.disabled, onClick: a.onClick })} />
       )}
       {menu && (
         <CtxMenu x={menu.x} y={menu.y} onClose={() => setMenu(null)}
