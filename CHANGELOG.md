@@ -6,6 +6,16 @@ Uma seção por versão, a mais nova em cima: "## X.Y.Z - AAAA-MM-DD", depois "#
 Ver novidades) e o release do GitHub usa a seção da versão como notas.
 -->
 
+## 0.1.25 - 2026-12-10
+
+### pt
+#### Menu de linha sem repetição
+- a seta de "Adicionar linha" mostra só Duplicar e Excluir linha
+
+### es
+#### Menú de fila sin repetición
+- la flecha de "Agregar fila" muestra solo Duplicar y Eliminar fila
+
 ## 0.1.24 - 2026-12-10
 
 ### pt

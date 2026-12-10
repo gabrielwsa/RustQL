@@ -1324,10 +1324,11 @@ export default function ResultGrid(props: Props) {
   // linha: um botão dividido (clique adiciona; a seta abre as outras ações de linha)
   // registro / painel de valor: dois ícones colados (liga/desliga)
   // Contar linhas fica no rodapé, junto do total
-  const rowMenu = (): MenuEntry[] => {
+  // `withAdd`: só no "..." (na seta o botão ao lado já adiciona)
+  const rowMenu = (withAdd = false): MenuEntry[] => {
     const n = selRows().length;
     return [
-      { label: t.geAddRow, icon: "\uf067", keys: keyHint("grid.addRow"), onClick: () => addRow() },
+      withAdd && { label: t.geAddRow, icon: "\uf067", keys: keyHint("grid.addRow"), onClick: () => addRow() },
       { label: t.geDupRow, icon: "\uf0c5", keys: keyHint("grid.dupRow"), disabled: n === 0, onClick: duplicateRows },
       "sep",
       { label: t.gmDelRows, icon: "\uf1f8", keys: keyHint("grid.deleteRow"), danger: true, disabled: n === 0, onClick: deleteRows },
@@ -1757,7 +1758,7 @@ export default function ResultGrid(props: Props) {
       {moreMenu && (
         <CtxMenu x={moreMenu.x} y={moreMenu.y} onClose={() => setMoreMenu(null)}
           items={actions.slice(fit).map((a) => a.split
-            ? { label: t.gmRow, icon: a.icon, sub: rowMenu() }
+            ? { label: t.gmRow, icon: a.icon, sub: rowMenu(true) }
             : { label: a.label, icon: a.on ? "\uf00c" : a.icon, disabled: a.disabled, onClick: a.onClick })} />
       )}
       {menu && (
