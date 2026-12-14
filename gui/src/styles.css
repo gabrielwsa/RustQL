@@ -750,7 +750,7 @@ body.tab-drag, body.tab-drag * { cursor: grabbing !important; user-select: none 
   height: 26px; border: 1px solid var(--line); background: var(--panel); color: var(--fg);
   display: inline-flex; align-items: center; gap: 6px; white-space: nowrap;
 }
-.ed-toolbar .et-seg > button { padding: 0 9px; color: var(--muted); font-size: calc(var(--ui-font, 14px) + 1px); }
+.ed-toolbar .et-seg > button { width: 32px; padding: 0; justify-content: center; color: var(--muted); font-size: calc(var(--ui-font, 14px) + 1px); line-height: 1; box-sizing: border-box; }
 .ed-toolbar .et-seg > button + button, .ed-toolbar .et-split > button + button { margin-left: -1px; }
 .ed-toolbar .et-seg > button:first-child, .ed-toolbar .et-split > button:first-child { border-radius: var(--radius-sm) 0 0 var(--radius-sm); }
 .ed-toolbar .et-seg > button:last-child, .ed-toolbar .et-split > button:last-child { border-radius: 0 var(--radius-sm) var(--radius-sm) 0; }
@@ -766,10 +766,11 @@ body.tab-drag, body.tab-drag * { cursor: grabbing !important; user-select: none 
 }
 .ed-toolbar .et-main:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 26%, transparent) !important; }
 .ed-toolbar .et-main:disabled, .ed-toolbar .et-caret:disabled { opacity: 0.5; }
-.ed-toolbar .et-caret { padding: 0 7px; font-size: 0.85em; border-color: color-mix(in srgb, var(--accent) 60%, transparent) !important; }
+.ed-toolbar .et-caret { width: 24px; padding: 0; justify-content: center; font-size: 0.85em; border-color: color-mix(in srgb, var(--accent) 60%, transparent) !important; }
 .ed-toolbar .et-caret:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 20%, transparent) !important; }
 .ed-toolbar .et-stop { color: var(--err) !important; border-color: color-mix(in srgb, var(--err) 60%, transparent) !important; background: color-mix(in srgb, var(--err) 14%, transparent) !important; }
-.ed-toolbar button.toggle { height: 26px; border-radius: var(--radius-sm); }
+.ed-toolbar button.toggle { height: 26px; border-radius: var(--radius-sm); box-sizing: border-box; display: inline-flex; align-items: center; }
+.ed-toolbar .et-split > button { box-sizing: border-box; line-height: 1; }
 /* dica do verificador de SQL: mesmo destaque dos menus (fundo neutro, borda clara, sombra) */
 .cm-tooltip.cm-tooltip-hover, .cm-tooltip.cm-tooltip-lint {
   background: #2b2f36 !important; border: 1px solid color-mix(in srgb, var(--fg) 28%, transparent) !important;

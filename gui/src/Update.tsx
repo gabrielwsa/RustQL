@@ -30,7 +30,7 @@ export const updateApi = {
   changelog: () => invoke<ChangelogEntry[]>("update_changelog"),
 };
 
-export type ChangelogEntry = { version: string; date: string; pt: string; es: string };
+export type ChangelogEntry = { version: string; date: string; pt: string; es: string; en: string };
 
 /** compara versões x.y.z (pré-lançamento ignorado) */
 const newer = (a: string, b: string) => {
@@ -133,7 +133,8 @@ export function Changelog({ current }: { current: string }) {
               <span className="cl-date">{e.date.split("-").reverse().join("/")}</span>
             </button>
             {on && (() => {
-              const notes = (langCode() === "es" ? e.es : e.pt) || e.pt || e.es;
+              const lc = langCode();
+              const notes = (lc === "es" ? e.es : lc === "en" ? e.en : e.pt) || (lc === "en" ? e.es : "") || e.pt || e.es;
               return <div className="cl-body">{notes ? <Notes text={notes} /> : <span className="muted">{t.clEmpty}</span>}</div>;
             })()}
           </div>

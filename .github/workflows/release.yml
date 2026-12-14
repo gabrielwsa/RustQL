@@ -129,7 +129,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 10
     steps:
-      # CHANGELOG.md: as novidades da versão (pt e es) vão para as notas do release
+      # CHANGELOG.md: as novidades da versão (pt, es e en) vão para as notas do release
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
         with:
@@ -154,6 +154,12 @@ jobs:
             echo "## Novedades"
             block es
             echo
+            # inglês é opcional (versões antigas não têm)
+            if [ -n "$(block en)" ]; then
+              echo "## What's new"
+              block en
+              echo
+            fi
             echo "## Downloads"
             echo
             echo "| Sistema | Arquivo | Instalar |"

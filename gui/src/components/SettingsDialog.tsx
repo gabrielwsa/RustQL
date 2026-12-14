@@ -225,6 +225,7 @@ export default function SettingsDialog({ onClose, conns = [], onConnsChanged }: 
               <option value="auto">{t.setLangAuto}</option>
               <option value="pt">Português</option>
               <option value="es">Español</option>
+              <option value="en">English</option>
             </Select>
             {s.lang !== original.lang && <span className="muted small">{t.setLangReload}</span>}
           </F>

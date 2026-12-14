@@ -2,9 +2,26 @@
 
 <!--
 Uma seção por versão, a mais nova em cima: "## X.Y.Z - AAAA-MM-DD", depois "### pt" e
-"### es". Dentro: "#### título" e "- item". O app lê este arquivo (Configurações > Sobre >
+"### es" e (opcional) "### en". Dentro: "#### título" e "- item". O app lê este arquivo (Configurações > Sobre >
 Ver novidades) e o release do GitHub usa a seção da versão como notas.
 -->
+
+## 0.1.32 - 2026-12-14
+
+### pt
+#### Inglês e barra do editor alinhada
+- interface em inglês (Configurações > Geral > Idioma)
+- ícones da barra do editor com o mesmo tamanho e centralizados
+
+### es
+#### Inglés y barra del editor alineada
+- interfaz en inglés (Configuración > General > Idioma)
+- íconos de la barra del editor con el mismo tamaño y centrados
+
+### en
+#### English and aligned editor toolbar
+- English interface (Settings > General > Language)
+- editor toolbar icons with the same size and centered
 
 ## 0.1.31 - 2026-12-14
 

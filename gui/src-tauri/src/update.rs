@@ -744,9 +744,11 @@ pub struct ChangelogEntry {
     /// markdown simples: "#### título" e "- item"
     pt: String,
     es: String,
+    /// inglês: opcional (versões antigas só têm pt/es)
+    en: String,
 }
 
-/// "## X.Y.Z - data", depois "### pt" e "### es".
+/// "## X.Y.Z - data", depois "### pt", "### es" e (opcional) "### en".
 fn parse_changelog(src: &str) -> Vec<ChangelogEntry> {
     let mut out: Vec<ChangelogEntry> = Vec::new();
     let mut lang: Option<&str> = None;
@@ -763,7 +765,7 @@ fn parse_changelog(src: &str) -> Vec<ChangelogEntry> {
         }
         if let Some(h) = l.strip_prefix("## ") {
             let (v, d) = h.split_once(" - ").unwrap_or((h, ""));
-            out.push(ChangelogEntry { version: v.trim().to_owned(), date: d.trim().to_owned(), pt: String::new(), es: String::new() });
+            out.push(ChangelogEntry { version: v.trim().to_owned(), date: d.trim().to_owned(), pt: String::new(), es: String::new(), en: String::new() });
             lang = None;
             continue;
         }
@@ -771,12 +773,17 @@ fn parse_changelog(src: &str) -> Vec<ChangelogEntry> {
             lang = match h.trim() {
                 "pt" => Some("pt"),
                 "es" => Some("es"),
+                "en" => Some("en"),
                 _ => None,
             };
             continue;
         }
         let (Some(e), Some(lg)) = (out.last_mut(), lang) else { continue };
-        let buf = if lg == "pt" { &mut e.pt } else { &mut e.es };
+        let buf = match lg {
+            "pt" => &mut e.pt,
+            "es" => &mut e.es,
+            _ => &mut e.en,
+        };
         if l.trim().is_empty() && buf.is_empty() {
             continue;
         }
@@ -786,6 +793,7 @@ fn parse_changelog(src: &str) -> Vec<ChangelogEntry> {
     for e in &mut out {
         e.pt = e.pt.trim().to_owned();
         e.es = e.es.trim().to_owned();
+        e.en = e.en.trim().to_owned();
     }
     out
 }
@@ -823,12 +831,13 @@ mod changelog_tests {
 
     #[test]
     fn le_versoes_e_idiomas() {
-        let src = "# t\n<!--\n## nao\n-->\n## 1.2.0 - 2026-01-02\n\n### pt\n#### A\n- x\n\n### es\n#### B\n- y\n\n## 1.1.0 - 2026-01-01\n### pt\n- z\n";
+        let src = "# t\n<!--\n## nao\n-->\n## 1.2.0 - 2026-01-02\n\n### pt\n#### A\n- x\n\n### es\n#### B\n- y\n\n### en\n#### C\n- w\n\n## 1.1.0 - 2026-01-01\n### pt\n- z\n";
         let l = parse_changelog(src);
         assert_eq!(l.len(), 2);
-        assert_eq!(l[0], ChangelogEntry { version: "1.2.0".into(), date: "2026-01-02".into(), pt: "#### A\n- x".into(), es: "#### B\n- y".into() });
+        assert_eq!(l[0], ChangelogEntry { version: "1.2.0".into(), date: "2026-01-02".into(), pt: "#### A\n- x".into(), es: "#### B\n- y".into(), en: "#### C\n- w".into() });
         assert_eq!(l[1].pt, "- z");
         assert_eq!(l[1].es, "");
+        assert_eq!(l[1].en, "");
     }
 
     #[test]

@@ -105,6 +105,15 @@ function setTabPath(tabId: number, path: string) {
 
 type Mode = "replace" | "new" | "script" | { tab: number };
 
+/**
+ * Ícone Nerd Font centralizado de verdade: os glifos desenham além da largura do caractere
+ * (o </> chega ao dobro), então o centro do botão fica à esquerda do desenho. `dx` (em em)
+ * desloca para compensar.
+ */
+function G({ c, dx }: { c: string; dx: number }) {
+  return <span style={{ display: "inline-block", transform: `translateX(${dx}em)` }}>{c}</span>;
+}
+
 export default function SqlEditor(p: Props) {
   const handle = useRef<EditorHandle>({ view: null }).current;
   const localKey = useRef("local-" + Math.random()).current;
@@ -525,16 +534,16 @@ export default function SqlEditor(p: Props) {
         <button className={"toggle" + (analyze ? " on" : "")} title={t.edAnalyzeHint} onClick={() => setAnalyze(!analyze)}>{t.edAnalyze}</button>
         <span className="sep" />
         <span className="et-seg">
-          <button title={withKey(t.edFormat, "editor.format")} onClick={format}>{"\uf036"}</button>
-          <button title={t.tplTitle} onClick={() => setTplOpen(true)}>{"\uf121"}</button>
+          <button title={withKey(t.edFormat, "editor.format")} onClick={format}><G c={"\uf036"} dx={-0.13} /></button>
+          <button title={t.tplTitle} onClick={() => setTplOpen(true)}><G c={"\uf121"} dx={-0.3} /></button>
         </span>
         <span className="et-seg">
-          <button title={withKey(t.edOpen, "editor.open")} onClick={open}>{"\uf07c"}</button>
-          <button title={withKey(t.edSave, "editor.save")} onClick={() => save(false)}>{"\uf0c7"}</button>
-          <button className={panel === "history" ? "on" : ""} title={withKey(t.edHistory, "editor.history")} onClick={toggleHistory}>{"\uf1da"}</button>
+          <button title={withKey(t.edOpen, "editor.open")} onClick={open}><G c={"\uf07c"} dx={-0.2} /></button>
+          <button title={withKey(t.edSave, "editor.save")} onClick={() => save(false)}><G c={"\uf0c7"} dx={-0.13} /></button>
+          <button className={panel === "history" ? "on" : ""} title={withKey(t.edHistory, "editor.history")} onClick={toggleHistory}><G c={"\uf1da"} dx={-0.13} /></button>
         </span>
         <span className="et-seg">
-          <button disabled={!p.conn || !p.isConnected} title={t.edRefreshMeta} onClick={refreshCompletion}>{"\uf021"}</button>
+          <button disabled={!p.conn || !p.isConnected} title={t.edRefreshMeta} onClick={refreshCompletion}><G c={"\uf021"} dx={-0.13} /></button>
         </span>
         <span className="sep" />
         <Select value={p.conn?.id ?? ""} onChange={(e) => p.onConn(e.target.value || null)}>

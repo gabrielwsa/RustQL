@@ -1,7 +1,7 @@
 // Preferências do usuário (localStorage). Mudanças visuais valem na hora;
 // o idioma recarrega a janela.
 
-export type Lang = "auto" | "pt" | "es";
+export type Lang = "auto" | "pt" | "es" | "en";
 export type TableClick = "data" | "entity";
 export type CursorStyle = "block" | "line" | "underline";
 
@@ -138,8 +138,9 @@ export function apply(s: Settings = current) {
 }
 
 /** idioma efetivo (lido antes do i18n montar o dicionário) */
-export function langCode(): "pt" | "es" {
+export function langCode(): "pt" | "es" | "en" {
   const l = current.lang;
   if (l !== "auto") return l;
-  return navigator.language.toLowerCase().startsWith("es") ? "es" : "pt";
+  const n = navigator.language.toLowerCase();
+  return n.startsWith("es") ? "es" : n.startsWith("pt") ? "pt" : n.startsWith("en") ? "en" : "pt";
 }
