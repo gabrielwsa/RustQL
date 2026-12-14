@@ -1134,44 +1134,53 @@ export default function ResultGrid(props: Props) {
     else if (e.button === 2 && !colSelected(c)) pickCol(c, PLAIN);
   };
 
-  // arrastar o cabeçalho muda a ordem das colunas (guardada por tabela)
+  // arrastar o cabeçalho muda a ordem das colunas (guardada por tabela). Como nas abas, a
+  // coluna troca de lugar ao vivo ao passar da metade da vizinha; grava ao soltar.
   const startColDrag = (e: React.MouseEvent, c: number) => {
     if (e.shiftKey || e.ctrlKey || e.metaKey) return;
     const x0 = e.clientX;
-    let on = false, target = -1;
-    const line = document.createElement("div");
-    line.className = "col-drop";
-    const ths = () => [...(wrap.current?.querySelectorAll<HTMLElement>("thead th[data-c]") ?? [])];
+    let on = false, moved: string[] | null = null;
+    // coluna arrastada fica apagada com contorno tracejado (como a aba ao arrastar)
+    const grid = wrap.current;
+    const mark = document.createElement("style");
+    mark.textContent = `.col-drag-src th[data-c="${c}"], .col-drag-src td[data-c="${c}"] { opacity: 0.45; }
+      .col-drag-src th[data-c="${c}"] { outline: 1px dashed var(--accent); outline-offset: -1px; }`;
+    const ths = () => [...(grid?.querySelectorAll<HTMLElement>("thead th[data-c]") ?? [])];
     const move = (ev: MouseEvent) => {
       if (!on && Math.abs(ev.clientX - x0) < 6) return;
-      if (!on) { on = true; document.body.classList.add("col-dragging"); document.body.appendChild(line); }
-      const list = ths();
-      // posição de inserção: antes da coluna cujo meio está à direita do ponteiro
-      target = list.findIndex((th) => { const b = th.getBoundingClientRect(); return ev.clientX < b.left + b.width / 2; });
-      if (target < 0) target = list.length;
-      const ref = list[Math.min(target, list.length - 1)]?.getBoundingClientRect();
-      const head = wrap.current?.getBoundingClientRect();
-      if (ref && head) {
-        line.style.left = `${Math.round(target >= list.length ? ref.right : ref.left) - 1}px`;
-        line.style.top = `${Math.round(head.top)}px`;
-        line.style.height = `${Math.round(head.height)}px`;
+      if (!on) {
+        on = true;
+        document.body.classList.add("col-dragging");
+        document.head.appendChild(mark);
+        grid?.classList.add("col-drag-src");
       }
+      // perto das bordas: rola o grid para continuar arrastando
+      if (grid) {
+        const g = grid.getBoundingClientRect();
+        if (ev.clientX < g.left + 30) grid.scrollLeft -= 16;
+        else if (ev.clientX > g.right - 30) grid.scrollLeft += 16;
+      }
+      const list = ths();
+      const cur = list.map((th) => Number(th.dataset.c));
+      const from = cur.indexOf(c);
+      const over = list.findIndex((th) => { const b = th.getBoundingClientRect(); return ev.clientX >= b.left && ev.clientX < b.right; });
+      if (from < 0 || over < 0 || over === from) return;
+      // só troca depois de passar da metade da coluna alvo (evita ficar pulando)
+      const b = list[over].getBoundingClientRect(), mid = b.left + b.width / 2;
+      if ((over > from && ev.clientX < mid) || (over < from && ev.clientX > mid)) return;
+      cur.splice(from, 1);
+      cur.splice(over, 0, c);
+      // ocultas ficam no fim, na ordem original
+      moved = [...cur, ...r.columns.map((_, i) => i).filter((i) => !cur.includes(i))].map((i) => r.columns[i].name);
+      setOrder(moved);
     };
     const up = () => {
       window.removeEventListener("mousemove", move);
       window.removeEventListener("mouseup", up);
-      line.remove();
+      mark.remove();
+      grid?.classList.remove("col-drag-src");
       document.body.classList.remove("col-dragging");
-      if (!on || target < 0) return;
-      const cur = visCols.slice();
-      const from = cur.indexOf(c);
-      if (from < 0 || target === from || target === from + 1) return;
-      cur.splice(from, 1);
-      cur.splice(target > from ? target - 1 : target, 0, c);
-      // ocultas ficam no fim, na ordem original
-      const names = [...cur, ...r.columns.map((_, i) => i).filter((i) => !cur.includes(i))].map((i) => r.columns[i].name);
-      setOrder(names);
-      saveLayout(layoutKey, { order: names });
+      if (moved) saveLayout(layoutKey, { order: moved });
     };
     window.addEventListener("mousemove", move);
     window.addEventListener("mouseup", up);

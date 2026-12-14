@@ -6,6 +6,20 @@ Uma seção por versão, a mais nova em cima: "## X.Y.Z - AAAA-MM-DD", depois "#
 Ver novidades) e o release do GitHub usa a seção da versão como notas.
 -->
 
+## 0.1.33 - 2026-12-14
+
+### pt
+#### Arrastar colunas ao vivo
+- ao arrastar o cabeçalho, a coluna troca de lugar na hora e fica destacada, como as abas
+
+### es
+#### Arrastrar columnas en vivo
+- al arrastrar el encabezado, la columna cambia de lugar al instante y queda resaltada, como las pestañas
+
+### en
+#### Live column dragging
+- dragging a header moves the column in place right away and highlights it, like tabs
+
 ## 0.1.32 - 2026-12-14
 
 ### pt
