@@ -168,6 +168,36 @@ function opt(env: CompletionEnv, n: MetaName, boost = 0): Completion {
   };
 }
 
+/**
+ * Filtra e ordena as sugestões aqui (filter: false): o CodeMirror ordena por "nota" e põe
+ * nomes curtos antes, o que embaralha as colunas. Aqui: começa com o digitado, depois contém;
+ * em cada grupo, maior `boost` antes e, no empate, a ordem recebida (= ordem das colunas na tabela).
+ */
+export function inOrder(from: number, typed: string, options: Completion[]): CompletionResult | null {
+  const q = typed.replace(/^["`[]/, "").toLowerCase();
+  const plain = (o: Completion) => o.label.replace(/^["`[]/, "").toLowerCase();
+  const hits = options
+    .map((o, i) => {
+      const at = q ? plain(o).indexOf(q) : 0;
+      return { o, i, g: at === 0 ? 0 : at > 0 ? 1 : -1 };
+    })
+    .filter((h) => h.g >= 0)
+    .sort((a, b) => a.g - b.g || (b.o.boost ?? 0) - (a.o.boost ?? 0) || a.i - b.i);
+  if (!hits.length) return null;
+  return {
+    from,
+    options: hits.map((h) => h.o),
+    filter: false,
+    // destaque do trecho digitado
+    getMatch: (o) => {
+      if (!q) return [];
+      const off = /^["`[]/.test(o.label) ? 1 : 0;
+      const at = o.label.toLowerCase().indexOf(q, off);
+      return at < 0 ? [] : [at, at + q.length];
+    },
+  };
+}
+
 export function metaCompletion(getEnv: () => CompletionEnv): CompletionSource {
   return async (cx: CompletionContext): Promise<CompletionResult | null> => {
     const env = getEnv();
@@ -222,6 +252,6 @@ export function metaCompletion(getEnv: () => CompletionEnv): CompletionSource {
     // sem duplicados (mesmo nome em mais de uma origem)
     const seen = new Set<string>();
     const uniq = options.filter((o) => { const k = o.label + "\u0000" + o.type; if (seen.has(k)) return false; seen.add(k); return true; });
-    return { from: c.from, options: uniq, validFor: /^["`]?[\w#@$\u00C0-\uFFFF]*$/ };
+    return inOrder(c.from, doc.slice(c.from, cx.pos), uniq);
   };
 }

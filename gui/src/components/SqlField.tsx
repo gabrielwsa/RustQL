@@ -7,6 +7,7 @@ import { autocompletion, closeBrackets, completionStatus, type Completion, type 
 import { sql } from "@codemirror/lang-sql";
 import type { DriverKind } from "../api";
 import { cmDialect } from "../editor/dialects";
+import { inOrder } from "../editor/completion";
 import { colors, selectBracketInside } from "./CodeEditor";
 
 // WHERE / ORDER BY da aba de dados: uma linha de SQL com o mesmo editor do editor SQL
@@ -70,7 +71,8 @@ const SqlField = forwardRef<SqlFieldHandle, Props>(function SqlField(p, ref) {
         ...cb.current.columns.map((c) => ({ label: c.name, type: "property", detail: c.type_name.toLowerCase(), boost: 2 })),
         ...cb.current.keywords.map((k) => ({ label: k, type: "keyword", apply: k + " " })),
       ];
-      return { from: w.from, options: opts, validFor: /^[\w$#@]*$/ };
+      // colunas na ordem da tabela (o CodeMirror poria as de nome curto antes)
+      return inOrder(w.from, w.text, opts);
     };
     const send = (key: string) => (v: EditorView) => {
       if (completionStatus(v.state)) return false; // a lista de sugestões usa a tecla

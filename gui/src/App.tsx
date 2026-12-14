@@ -155,6 +155,52 @@ export default function App() {
     return () => { window.removeEventListener("beforeunload", h); window.removeEventListener("blur", h); clearInterval(iv); };
   }, []);
 
+  // ---- reordenar abas arrastando (mouse, sem drag-and-drop do HTML: o webview do Tauri o intercepta) ----
+  const [dragTab, setDragTab] = useState<number | null>(null);
+  const startTabDrag = (e: React.MouseEvent, id: number) => {
+    if (e.button !== 0 || (e.target as HTMLElement).closest("button")) return;
+    const x0 = e.clientX;
+    let on = false;
+    const strip = (e.currentTarget as HTMLElement).parentElement;
+    const move = (ev: MouseEvent) => {
+      if (!on) {
+        if (Math.abs(ev.clientX - x0) < 6) return;
+        on = true;
+        setDragTab(id);
+        document.body.classList.add("tab-drag");
+      }
+      // perto das bordas da faixa: rola para continuar arrastando
+      if (strip) {
+        const r = strip.getBoundingClientRect();
+        if (ev.clientX < r.left + 24) strip.scrollLeft -= 12;
+        else if (ev.clientX > r.right - 24) strip.scrollLeft += 12;
+      }
+      const over = (document.elementFromPoint(ev.clientX, ev.clientY) as HTMLElement | null)?.closest<HTMLElement>(".tab[data-tid]");
+      const to = over ? Number(over.dataset.tid) : NaN;
+      if (!over || to === id) return;
+      // só troca depois de passar da metade da aba alvo (evita ficar pulando)
+      const r = over.getBoundingClientRect();
+      setTabs((ts) => {
+        const from = ts.findIndex((k) => k.id === id), at = ts.findIndex((k) => k.id === to);
+        if (from < 0 || at < 0) return ts;
+        const mid = r.left + r.width / 2;
+        if ((at > from && ev.clientX < mid) || (at < from && ev.clientX > mid)) return ts;
+        const next = ts.slice();
+        const [m] = next.splice(from, 1);
+        next.splice(at, 0, m);
+        return next;
+      });
+    };
+    const up = () => {
+      window.removeEventListener("mousemove", move);
+      window.removeEventListener("mouseup", up);
+      document.body.classList.remove("tab-drag");
+      setDragTab(null);
+    };
+    window.addEventListener("mousemove", move);
+    window.addEventListener("mouseup", up);
+  };
+
   // aviso na barra de status vindo de outros componentes (ex.: arquivo aberto como cópia)
   useEffect(() => {
     const h = (e: Event) => setStatus((e as CustomEvent<string>).detail);
@@ -682,7 +728,8 @@ export default function App() {
           onReopen={reopenTab} onForget={(id) => setClosed((c) => (id == null ? [] : c.filter((k) => k.id !== id)))}
           after={<button className="icon" title={withKey(t.newScript, "app.newScript")} onClick={() => openTab(newTab(selected ?? tab?.connId ?? null))}>{"\uf067"}</button>}>
           {tabs.map((x) => (
-            <div key={x.id} className={"tab" + (x.id === active ? " active" : "")} onClick={() => setActive(x.id)}
+            <div key={x.id} data-tid={x.id} className={"tab" + (x.id === active ? " active" : "") + (dragTab === x.id ? " dragging" : "")} onClick={() => setActive(x.id)}
+              onMouseDown={(e) => startTabDrag(e, x.id)}
               onDoubleClick={() => x.connId && window.dispatchEvent(new CustomEvent("rustql:reveal", { detail: { connId: x.connId, path: x.data?.path ?? x.entity ?? x.erd?.focus ?? (x.erd?.base.length ? x.erd.base : null) } }))}
               title={x.connId ? t.tabRevealHint : undefined}
               onAuxClick={(e) => e.button === 1 && closeTab(x.id)}

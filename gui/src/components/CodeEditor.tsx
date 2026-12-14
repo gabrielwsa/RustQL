@@ -15,6 +15,7 @@ import type { DriverKind } from "../api";
 import { cmDialect } from "../editor/dialects";
 import { CompletionEnv, metaCompletion } from "../editor/completion";
 import { templateSource } from "../editor/templates";
+import { appSearch, searchTheme } from "../editor/searchPanel";
 
 const theme = EditorView.theme(
   {
@@ -215,6 +216,8 @@ export default function CodeEditor(p: Props) {
         })(),
         extensions: [
           basicSetup,
+          appSearch,
+          searchTheme,
           autocompletion({ icons: false, override: [source, keywords, templateSource(() => cb.current.dialect)] }),
           keymap.of([indentWithTab]),
           keysCmp.current.of(cmKeymap(keys)),

@@ -723,3 +723,6 @@ input, textarea, [contenteditable], .cm-content, .cm-content *, pre, code, .log,
 .cm-editor { font-family: var(--editor-family, inherit); }
 .font-row { display: inline-flex; align-items: center; gap: 8px; }
 .font-row .font-pick { width: 240px; }
+/* arrastando uma aba para reordenar */
+.tab.dragging { opacity: 0.6; outline: 1px dashed var(--accent); outline-offset: -1px; }
+body.tab-drag, body.tab-drag * { cursor: grabbing !important; user-select: none !important; }

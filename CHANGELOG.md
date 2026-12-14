@@ -6,6 +6,20 @@ Uma seção por versão, a mais nova em cima: "## X.Y.Z - AAAA-MM-DD", depois "#
 Ver novidades) e o release do GitHub usa a seção da versão como notas.
 -->
 
+## 0.1.28 - 2026-12-14
+
+### pt
+#### Busca nova no editor, abas reordenáveis e colunas na ordem da tabela
+- Ctrl+F do editor SQL abre um popup no canto, com contador, opções em ícones e substituir recolhível
+- abas podem ser reordenadas arrastando
+- autocompletar mostra as colunas na ordem da tabela
+
+### es
+#### Búsqueda nueva en el editor, pestañas reordenables y columnas en el orden de la tabla
+- Ctrl+F del editor SQL abre un popup en la esquina, con contador, opciones en íconos y reemplazar plegable
+- las pestañas se pueden reordenar arrastrando
+- el autocompletado muestra las columnas en el orden de la tabla
+
 ## 0.1.27 - 2026-12-14
 
 ### pt
