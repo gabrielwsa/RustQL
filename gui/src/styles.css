@@ -727,18 +727,18 @@ input, textarea, [contenteditable], .cm-content, .cm-content *, pre, code, .log,
 .tab.dragging { opacity: 0.6; outline: 1px dashed var(--accent); outline-offset: -1px; }
 body.tab-drag, body.tab-drag * { cursor: grabbing !important; user-select: none !important; }
 /* cursor dos editores (Configurações > Aparência) */
-.cm-editor .cm-cursor-layer .cm-cursor { border-color: color-mix(in srgb, var(--accent) 85%, white); }
-[data-cursor="block"] .cm-editor .cm-cursor-layer .cm-cursor {
+.cm-editor .cm-cursorLayer .cm-cursor { border-color: color-mix(in srgb, var(--accent) 85%, white); }
+[data-cursor="block"] .cm-editor .cm-cursorLayer .cm-cursor {
   border-left: none; margin-left: 0; width: 1ch;
   background: color-mix(in srgb, var(--accent) 65%, transparent); mix-blend-mode: screen;
 }
-[data-cursor="block"] .cm-editor:not(.cm-focused) .cm-cursor-layer .cm-cursor {
+[data-cursor="block"] .cm-editor:not(.cm-focused) .cm-cursorLayer .cm-cursor {
   background: none; outline: 1px solid color-mix(in srgb, var(--accent) 70%, transparent);
 }
-[data-cursor="line"] .cm-editor .cm-cursor-layer .cm-cursor { border-left-width: 2px; border-left-style: solid; margin-left: -1px; }
-[data-cursor="underline"] .cm-editor .cm-cursor-layer .cm-cursor {
+[data-cursor="line"] .cm-editor .cm-cursorLayer .cm-cursor { border-left-width: 2px; border-left-style: solid; margin-left: -1px; }
+[data-cursor="underline"] .cm-editor .cm-cursorLayer .cm-cursor {
   border-left: none; margin-left: 0; width: 1ch; border-bottom: 2px solid color-mix(in srgb, var(--accent) 85%, white);
 }
-.cm-editor:not(.cm-focused) .cm-cursor-layer .cm-cursor { opacity: 0.6; }
+.cm-editor:not(.cm-focused) .cm-cursorLayer .cm-cursor { opacity: 0.6; }
 /* atalho visível no botão Recarregar */
 .gf-refresh .gf-key { font-weight: 400; color: var(--muted); }

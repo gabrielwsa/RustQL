@@ -6,6 +6,16 @@ Uma seção por versão, a mais nova em cima: "## X.Y.Z - AAAA-MM-DD", depois "#
 Ver novidades) e o release do GitHub usa a seção da versão como notas.
 -->
 
+## 0.1.30 - 2026-12-14
+
+### pt
+#### Correção do formato do cursor
+- trocar o cursor (bloco, linha ou sublinhado) agora tem efeito no editor e nos campos WHERE/ORDER BY
+
+### es
+#### Corrección del formato del cursor
+- cambiar el cursor (bloque, línea o subrayado) ahora tiene efecto en el editor y en los campos WHERE/ORDER BY
+
 ## 0.1.29 - 2026-12-14
 
 ### pt
