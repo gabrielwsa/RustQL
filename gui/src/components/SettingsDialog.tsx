@@ -1,7 +1,8 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import Select from "./Select";
 import { t } from "../i18n";
-import { ACCENTS, DEFAULTS, save, settings, type Settings } from "../settings";
+import { ACCENTS, DEFAULTS, fontStack, save, settings, SUGGESTED_FONTS, type Settings } from "../settings";
 import type { ConnectionConfig, Profile } from "../api";
 import { deleteProfile, useProfiles } from "../profiles";
 import { policyLabel, ProfileForm } from "./ProfileEditor";
@@ -16,6 +17,29 @@ function F({ label, children }: { label?: string; children: React.ReactNode }) {
       <span className="f-label">{label}</span>
       <div className="f-field">{children}</div>
     </>
+  );
+}
+
+/** Fontes instaladas (fontconfig), lidas uma vez por sessão */
+let fontCache: Promise<string[]> | null = null;
+const systemFonts = () => (fontCache ??= invoke<string[]>("system_fonts").catch(() => []));
+
+/** Escolha de fonte: a embutida, as sugeridas instaladas e todas as instaladas (cada uma no próprio desenho) */
+function FontPick({ value, onChange }: { value: string; onChange(v: string): void }) {
+  const [all, setAll] = useState<string[]>([]);
+  useEffect(() => { void systemFonts().then(setAll); }, []);
+  const have = new Set(all.map((f) => f.toLowerCase()));
+  const sug = SUGGESTED_FONTS.filter((f) => have.has(f.toLowerCase()));
+  const sugSet = new Set(sug.map((f) => f.toLowerCase()));
+  const rest = all.filter((f) => !sugSet.has(f.toLowerCase()));
+  const opt = (f: string) => <option key={f} value={f}><span style={{ fontFamily: fontStack(f) }}>{f}</span></option>;
+  return (
+    <Select className="font-pick" value={value} onChange={(e) => onChange(e.target.value)}>
+      <option value="">{t.setFontDefault}</option>
+      {value && !have.has(value.toLowerCase()) && <option value={value}>{value}</option>}
+      {sug.length > 0 && <optgroup label={t.setFontSuggested}>{sug.map(opt)}</optgroup>}
+      {rest.length > 0 && <optgroup label={t.setFontInstalled}>{rest.map(opt)}</optgroup>}
+    </Select>
   );
 }
 
@@ -204,8 +228,18 @@ export default function SettingsDialog({ onClose, conns = [], onConnsChanged }: 
             </Select>
             {s.lang !== original.lang && <span className="muted small">{t.setLangReload}</span>}
           </F>
-          <F label={t.setUiFont}><Num value={s.uiFont} min={11} max={18} onChange={(v) => set({ uiFont: v })} /></F>
-          <F label={t.setEditorFont}><Num value={s.editorFont} min={10} max={24} onChange={(v) => set({ editorFont: v })} /></F>
+          <F label={t.setUiFont}>
+            <span className="font-row">
+              <FontPick value={s.uiFamily} onChange={(v) => set({ uiFamily: v })} />
+              <Num value={s.uiFont} min={11} max={18} onChange={(v) => set({ uiFont: v })} />
+            </span>
+          </F>
+          <F label={t.setEditorFont}>
+            <span className="font-row">
+              <FontPick value={s.editorFamily} onChange={(v) => set({ editorFamily: v })} />
+              <Num value={s.editorFont} min={10} max={24} onChange={(v) => set({ editorFont: v })} />
+            </span>
+          </F>
           <F label={t.setGridFont}><Num value={s.gridFont} min={10} max={18} onChange={(v) => set({ gridFont: v })} /></F>
           <F label={t.setRadius}>
             <Select className="type" value={s.radius} onChange={(e) => set({ radius: Number(e.target.value) })}>

@@ -390,6 +390,10 @@ export default function SqlEditor(p: Props) {
     try {
       const f = await editorApi.scriptOpen();
       if (!f) return;
+      if (f.copied_from) {
+        scriptsChanged();
+        window.dispatchEvent(new CustomEvent("rustql:status", { detail: t.edCopiedFrom.replace("{0}", f.copied_from) }));
+      }
       const current = handle.view?.state.doc.toString() ?? p.text;
       if (current.trim() && p.onOpenScript) {
         const id = p.onOpenScript(f.name, f.text);

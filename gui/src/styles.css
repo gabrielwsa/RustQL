@@ -27,7 +27,7 @@
   --dev: #6a9955;
   --test: #c8a040;
   --prod: #d05050;
-  font-family: "rustql mono", "JetBrainsMono Nerd Font", "JetBrains Mono", monospace;
+  font-family: var(--ui-family, "rustql mono", "JetBrainsMono Nerd Font", "JetBrains Mono", monospace);
   font-size: var(--ui-font, 14px);
   color: var(--fg);
   background: var(--bg);
@@ -718,3 +718,8 @@ input, textarea, [contenteditable], .cm-content, .cm-content *, pre, code, .log,
 .history-list td { user-select: none; -webkit-user-select: none; }
 /* ícone do editor de entidade na aba: antes do schema */
 .tab .tab-ic { display: inline-block; width: 1.4em; }
+
+/* fonte do editor SQL (e dos campos WHERE/ORDER BY), separada da interface */
+.cm-editor { font-family: var(--editor-family, inherit); }
+.font-row { display: inline-flex; align-items: center; gap: 8px; }
+.font-row .font-pick { width: 240px; }

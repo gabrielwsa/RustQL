@@ -9,6 +9,8 @@ export interface Settings {
   uiFont: number;      // px da interface
   editorFont: number;  // px do editor SQL
   gridFont: number;    // px do grid de resultados
+  uiFamily: string;    // fonte da interface (grid, menus...); "" = RustQL Mono embutida
+  editorFamily: string; // fonte do editor SQL e dos campos WHERE/ORDER BY; "" = RustQL Mono
   accent: string;      // cor de destaque
   pageSize: number;    // linhas por busca
   keywordUpper: boolean; // formatar: palavras-chave em maiúsculas
@@ -29,6 +31,8 @@ export const DEFAULTS: Settings = {
   uiFont: 14,
   editorFont: 15,
   gridFont: 14,
+  uiFamily: "",
+  editorFamily: "",
   accent: "#8fb4d8",
   pageSize: 200,
   keywordUpper: true,
@@ -98,12 +102,29 @@ export function subscribe(f: (s: Settings) => void) {
   return () => { subs.delete(f); };
 }
 
+/** Pilha de fontes: a escolhida e, atrás, a embutida (os ícones Nerd Font vêm dela). */
+export function fontStack(name: string): string {
+  const base = '"rustql mono", "JetBrainsMono Nerd Font", "JetBrains Mono", monospace';
+  const n = name.trim().replace(/["\\]/g, "");
+  return n ? `"${n}", ${base}` : base;
+}
+
+/** Fontes sugeridas em Configurações (aparecem se estiverem instaladas). */
+export const SUGGESTED_FONTS = [
+  "Ubuntu", "Ubuntu Mono", "Ubuntu Sans", "Ubuntu Sans Mono", "Noto Sans", "Noto Sans Mono", "DejaVu Sans", "DejaVu Sans Mono",
+  "Liberation Sans", "Liberation Mono", "Fira Code", "Fira Sans", "Fira Mono", "Source Code Pro", "Source Sans 3", "Hack",
+  "Cascadia Code", "Cascadia Mono", "Inter", "Roboto", "Roboto Mono", "Cantarell", "IBM Plex Sans", "IBM Plex Mono",
+  "Iosevka", "Victor Mono", "Monaspace Neon", "Inconsolata", "Menlo", "Consolas", "Segoe UI",
+];
+
 /** variáveis CSS usadas por styles.css */
 export function apply(s: Settings = current) {
   const r = document.documentElement.style;
   r.setProperty("--ui-font", `${s.uiFont}px`);
   r.setProperty("--editor-font", `${s.editorFont}px`);
   r.setProperty("--grid-font", `${s.gridFont}px`);
+  r.setProperty("--ui-family", fontStack(s.uiFamily));
+  r.setProperty("--editor-family", fontStack(s.editorFamily));
   r.setProperty("--accent", s.accent);
   r.setProperty("--radius", `${s.radius}px`);
   r.setProperty("--radius-sm", `${Math.round(s.radius * 0.67)}px`);

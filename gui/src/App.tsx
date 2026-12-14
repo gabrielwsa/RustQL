@@ -155,6 +155,13 @@ export default function App() {
     return () => { window.removeEventListener("beforeunload", h); window.removeEventListener("blur", h); clearInterval(iv); };
   }, []);
 
+  // aviso na barra de status vindo de outros componentes (ex.: arquivo aberto como cópia)
+  useEffect(() => {
+    const h = (e: Event) => setStatus((e as CustomEvent<string>).detail);
+    window.addEventListener("rustql:status", h);
+    return () => window.removeEventListener("rustql:status", h);
+  }, []);
+
   const fail = (e: unknown) => {
     const msg = String(e);
     if (msg.startsWith(UNREACHABLE)) return showUnreachable(msg, null);

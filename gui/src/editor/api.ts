@@ -17,7 +17,11 @@ export interface HistoryEntry {
   error: string | null;
 }
 
-export interface ScriptFile { path: string; name: string; text: string }
+export interface ScriptFile {
+  path: string; name: string; text: string;
+  /** aberto de fora da pasta de scripts: original (a edição é numa cópia em Scripts) */
+  copied_from?: string;
+}
 
 /** valor de `:param`: null, literal (como digitado) ou texto (entre aspas) */
 export type ParamMode = "null" | "literal" | "text";

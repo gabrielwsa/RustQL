@@ -6,6 +6,18 @@ Uma seção por versão, a mais nova em cima: "## X.Y.Z - AAAA-MM-DD", depois "#
 Ver novidades) e o release do GitHub usa a seção da versão como notas.
 -->
 
+## 0.1.27 - 2026-12-14
+
+### pt
+#### Fontes à escolha e arquivo de fora aberto como cópia
+- escolha da fonte da interface e da fonte do editor SQL, separadas (Ubuntu, Fira Code, Inter e as instaladas no sistema)
+- arquivo .sql aberto de fora da pasta de scripts vira uma cópia em Scripts; o original não muda ao salvar
+
+### es
+#### Fuentes a elección y archivo externo abierto como copia
+- elección de la fuente de la interfaz y de la fuente del editor SQL, separadas (Ubuntu, Fira Code, Inter y las instaladas en el sistema)
+- un archivo .sql abierto fuera de la carpeta de scripts se vuelve una copia en Scripts; el original no cambia al guardar
+
 ## 0.1.26 - 2026-12-14
 
 ### pt

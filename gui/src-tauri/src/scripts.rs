@@ -37,6 +37,9 @@ pub struct OpenedScript {
     path: String,
     name: String,
     text: String,
+    /// aberto de fora da pasta de scripts: caminho do original (a edição é numa cópia)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    copied_from: Option<String>,
 }
 
 fn file_name(p: &std::path::Path) -> String {
@@ -69,8 +72,31 @@ pub async fn script_open(app: AppHandle, scripts: tauri::State<'_, Scripts>) -> 
         return Err(Error::Database(format!("arquivo maior que {} MB", MAX_SIZE / 1024 / 1024)));
     }
     let text = decode(std::fs::read(&path)?);
+    // arquivo de fora da pasta de scripts: edita uma cópia dentro dela (o original
+    // não é alterado ao salvar)
+    let dir = scripts_dir()?;
+    let inside = path.canonicalize().ok().zip(dir.canonicalize().ok()).is_some_and(|(p, d)| p.parent() == Some(d.as_path()));
+    if !inside {
+        let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "script".into());
+        let mut copy = in_dir(&stem)?;
+        let mut i = 2;
+        while copy.exists() {
+            copy = in_dir(&format!("{stem} ({i})"))?;
+            i += 1;
+        }
+        let tmp = copy.with_extension("sql.dbviwear-tmp");
+        std::fs::write(&tmp, text.as_bytes())?;
+        std::fs::rename(&tmp, &copy)?;
+        scripts.allow(&copy);
+        return Ok(Some(OpenedScript {
+            name: file_name(&copy),
+            path: copy.to_string_lossy().into_owned(),
+            text,
+            copied_from: Some(path.to_string_lossy().into_owned()),
+        }));
+    }
     scripts.allow(&path);
-    Ok(Some(OpenedScript { name: file_name(&path), path: path.to_string_lossy().into_owned(), text }))
+    Ok(Some(OpenedScript { name: file_name(&path), path: path.to_string_lossy().into_owned(), text, copied_from: None }))
 }
 
 // ---- pasta de scripts do app (~/.local/share/RustQL/scripts) ----
@@ -174,7 +200,7 @@ pub fn scripts_read(scripts: tauri::State<'_, Scripts>, name: String) -> Result<
     }
     let text = decode(std::fs::read(&p)?);
     scripts.allow(&p);
-    Ok(OpenedScript { name: file_name(&p), path: p.to_string_lossy().into_owned(), text })
+    Ok(OpenedScript { name: file_name(&p), path: p.to_string_lossy().into_owned(), text, copied_from: None })
 }
 
 /// Grava na pasta de scripts. `create`: não sobrescreve, acrescenta " (2)", " (3)"...
@@ -193,7 +219,7 @@ pub fn scripts_write(scripts: tauri::State<'_, Scripts>, name: String, text: Str
     std::fs::write(&tmp, text.as_bytes())?;
     std::fs::rename(&tmp, &p)?;
     scripts.allow(&p);
-    Ok(OpenedScript { name: file_name(&p), path: p.to_string_lossy().into_owned(), text: String::new() })
+    Ok(OpenedScript { name: file_name(&p), path: p.to_string_lossy().into_owned(), text: String::new(), copied_from: None })
 }
 
 #[tauri::command]
@@ -205,7 +231,7 @@ pub fn scripts_rename(scripts: tauri::State<'_, Scripts>, name: String, new_name
     }
     std::fs::rename(&from, &to)?;
     scripts.allow(&to);
-    Ok(OpenedScript { name: file_name(&to), path: to.to_string_lossy().into_owned(), text: String::new() })
+    Ok(OpenedScript { name: file_name(&to), path: to.to_string_lossy().into_owned(), text: String::new(), copied_from: None })
 }
 
 #[tauri::command]
@@ -255,7 +281,7 @@ pub async fn script_save(
     std::fs::write(&tmp, text.as_bytes())?;
     std::fs::rename(&tmp, &path)?;
     scripts.allow(&path);
-    Ok(Some(OpenedScript { name: file_name(&path), path: path.to_string_lossy().into_owned(), text: String::new() }))
+    Ok(Some(OpenedScript { name: file_name(&path), path: path.to_string_lossy().into_owned(), text: String::new(), copied_from: None }))
 }
 
 #[tauri::command]

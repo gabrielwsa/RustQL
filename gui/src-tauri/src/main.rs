@@ -136,6 +136,23 @@ fn list_drivers(state: tauri::State<'_, AppState>) -> Vec<DriverInfo> {
     state.registry.catalog()
 }
 
+/// Famílias de fonte instaladas no sistema (fontconfig), para Configurações > Aparência.
+/// Sem fc-list (Windows/macOS), lista vazia: a tela mostra só as sugeridas.
+#[tauri::command]
+async fn system_fonts() -> Vec<String> {
+    let out = tauri::async_runtime::spawn_blocking(|| std::process::Command::new("fc-list").args([":", "family"]).output()).await;
+    let Ok(Ok(out)) = out else { return Vec::new() };
+    let mut v: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        // "Família,Nome localizado": fica o primeiro nome
+        .filter_map(|l| l.split(',').next().map(|s| s.trim().replace('\\', "")))
+        .filter(|s| !s.is_empty() && !s.starts_with('.'))
+        .collect();
+    v.sort_by_key(|s| s.to_lowercase());
+    v.dedup();
+    v
+}
+
 #[tauri::command]
 async fn list_connections(state: tauri::State<'_, AppState>) -> Result<Vec<ConnectionConfig>> {
     Ok(state.store.lock().await.list().to_vec())
@@ -570,6 +587,7 @@ fn main() {
             scripts::scripts_rename, scripts::scripts_delete, scripts::scripts_open_dir, scripts::sql_variables, scripts::sql_substitute,
             scripts::sql_params, scripts::sql_bind_params, scripts::templates_load, scripts::templates_save, explain::explain_plan,
             list_drivers,
+            system_fonts,
             list_connections,
             parse_url,
             save_connection,
