@@ -276,6 +276,34 @@ export default function App() {
     try { await api.txFinish(connId, choice === "commit"); return true; } catch (e) { fail(e); return false; }
   };
 
+  // Linux: o botão do meio cola a seleção primária. Fora de um campo de texto (fechar
+  // aba, rolar...) ele não pode colar nada no editor que ganhar o foco em seguida
+  useEffect(() => {
+    let stray = 0;
+    const editable = (t: EventTarget | null) => {
+      const el = t as HTMLElement | null;
+      return !!el && (el.isContentEditable || !!el.closest?.("input, textarea, [contenteditable], .cm-editor"));
+    };
+    const down = (e: MouseEvent) => {
+      if (e.button !== 1 || editable(e.target)) return;
+      e.preventDefault();
+      stray = Date.now();
+    };
+    const up = (e: MouseEvent) => { if (e.button === 1 && !editable(e.target)) e.preventDefault(); };
+    // a colagem chega logo depois do clique, já no editor que ficou com o foco
+    const paste = (e: ClipboardEvent) => {
+      if (Date.now() - stray < 600) { e.preventDefault(); e.stopPropagation(); }
+    };
+    window.addEventListener("mousedown", down, true);
+    window.addEventListener("mouseup", up, true);
+    window.addEventListener("paste", paste, true);
+    return () => {
+      window.removeEventListener("mousedown", down, true);
+      window.removeEventListener("mouseup", up, true);
+      window.removeEventListener("paste", paste, true);
+    };
+  }, []);
+
   // Ctrl+A fora de campo de texto (e não tratado pelo grid/editor) não seleciona a tela inteira
   useEffect(() => {
     const k = (e: KeyboardEvent) => {

@@ -6,6 +6,16 @@ Uma seção por versão, a mais nova em cima: "## X.Y.Z - AAAA-MM-DD", depois "#
 Ver novidades) e o release do GitHub usa a seção da versão como notas.
 -->
 
+## 0.1.26 - 2026-12-14
+
+### pt
+#### Botão do meio não cola mais no editor
+- fechar abas com o botão do meio não cola texto no editor SQL
+
+### es
+#### El botón del medio ya no pega en el editor
+- cerrar pestañas con el botón del medio no pega texto en el editor SQL
+
 ## 0.1.25 - 2026-12-10
 
 ### pt
