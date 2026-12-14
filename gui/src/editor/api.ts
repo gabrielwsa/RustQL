@@ -36,10 +36,12 @@ export interface PlanResult { format: PlanFormat; raw: string; sql: string; elap
 export interface ScriptEntry { name: string; path: string; size: number; modified: number }
 
 export const editorApi = {
-  completionNames: (id: string, schemas: string[], refresh = false) =>
-    invoke<MetaNames>("completion_names", { id, schemas, refresh }),
-  completionColumns: (id: string, schema: string, table: string) =>
-    invoke<MetaName[]>("completion_columns", { id, schema, table }),
+  /** `fresh`: schemas cuja lista de tabelas deve vir do banco (não do cache em disco) */
+  completionNames: (id: string, schemas: string[], refresh = false, fresh: string[] = []) =>
+    invoke<MetaNames>("completion_names", { id, schemas, refresh, fresh }),
+  /** `fresh`: busca no banco se o cache veio do disco */
+  completionColumns: (id: string, schema: string, table: string, fresh = false) =>
+    invoke<MetaName[]>("completion_columns", { id, schema, table, fresh }),
   historyList: (filter: string, limit = 500) => invoke<HistoryEntry[]>("history_list", { filter, limit }),
   historyClear: () => invoke<void>("history_clear"),
   scriptOpen: () => invoke<ScriptFile | null>("script_open"),

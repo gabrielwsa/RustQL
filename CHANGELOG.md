@@ -6,6 +6,26 @@ Uma seção por versão, a mais nova em cima: "## X.Y.Z - AAAA-MM-DD", depois "#
 Ver novidades) e o release do GitHub usa a seção da versão como notas.
 -->
 
+## 0.1.31 - 2026-12-14
+
+### pt
+#### Verificação do SQL, barra do editor nova e salvar direto
+- editor SQL sublinha erros enquanto digita: tabela ou coluna que não existe, aspa sem fechar, parêntese sem par, vírgula sobrando
+- nomes de tabelas e colunas ficam em cache no disco; antes de acusar, confere no banco
+- barra do editor: botão Executar com setinha (nova aba, script, seleção, plano) e ícones agrupados
+- guardar script da pasta Scripts grava direto, sem perguntar onde
+- cursor com mais destaque; menus e dicas de erro se destacam do fundo
+- setinhas de menu fecham ao clicar de novo
+
+### es
+#### Verificación del SQL, barra del editor nueva y guardar directo
+- el editor SQL subraya errores mientras escribe: tabla o columna que no existe, comilla sin cerrar, paréntesis sin par, coma de más
+- los nombres de tablas y columnas quedan en caché en disco; antes de marcar, confirma en la base
+- barra del editor: botón Ejecutar con flecha (nueva pestaña, script, selección, plan) e íconos agrupados
+- guardar un script de la carpeta Scripts graba directo, sin preguntar dónde
+- cursor más destacado; menús y avisos de error se destacan del fondo
+- las flechas de menú cierran al hacer clic de nuevo
+
 ## 0.1.30 - 2026-12-14
 
 ### pt

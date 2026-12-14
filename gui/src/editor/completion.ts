@@ -16,13 +16,15 @@ export interface CompletionEnv {
   systemNaming: boolean;
 }
 
-interface Meta {
+export interface Meta {
   schemas: string[];
   defaults: string[];
   tables: Map<string, MetaName[]>;
   columns: Map<string, MetaName[]>;
   /** pedido de schemas em andamento */
   loading: Promise<void> | null;
+  /** já confirmados no banco nesta execução (o cache pode ter vindo do disco) */
+  verified: Set<string>;
 }
 
 const metas = new Map<string, Meta>();
@@ -36,12 +38,12 @@ export async function refreshMeta(connId: string): Promise<void> {
 }
 
 function newMeta(): Meta {
-  return { schemas: [], defaults: [], tables: new Map(), columns: new Map(), loading: null };
+  return { schemas: [], defaults: [], tables: new Map(), columns: new Map(), loading: null, verified: new Set() };
 }
 
-async function load(connId: string, m: Meta, schemas: string[], refresh = false): Promise<void> {
+export async function load(connId: string, m: Meta, schemas: string[], refresh = false, fresh: string[] = []): Promise<void> {
   while (m.loading) await m.loading;
-  const p = editorApi.completionNames(connId, schemas, refresh).then((r) => {
+  const p = editorApi.completionNames(connId, schemas, refresh, fresh).then((r) => {
     m.schemas = r.schemas;
     m.defaults = r.defaults;
     for (const [s, t] of Object.entries(r.tables)) m.tables.set(s, t);
@@ -51,18 +53,18 @@ async function load(connId: string, m: Meta, schemas: string[], refresh = false)
 }
 
 /** Nome como o banco guarda: sem aspas segue a caixa do banco. */
-function norm(d: DriverKind | null, p: NamePart): string {
+export function norm(d: DriverKind | null, p: NamePart): string {
   if (p.quoted) return p.name;
   const f = foldCase(d);
   return f === "upper" ? p.name.toUpperCase() : f === "lower" ? p.name.toLowerCase() : p.name;
 }
 
 /** Procura na lista: exato, senão sem caixa. */
-function find(list: string[], name: string): string | undefined {
+export function find(list: string[], name: string): string | undefined {
   return list.find((x) => x === name) ?? list.find((x) => x.toLowerCase() === name.toLowerCase());
 }
 
-async function ensureMeta(env: CompletionEnv, doc: string): Promise<Meta> {
+export async function ensureMeta(env: CompletionEnv, doc: string): Promise<Meta> {
   const id = env.connId!;
   let m = metas.get(id);
   if (!m) {
@@ -100,11 +102,11 @@ async function resolveTable(env: CompletionEnv, m: Meta, parts: NamePart[]): Pro
   return null;
 }
 
-async function columns(env: CompletionEnv, m: Meta, schema: string, table: string): Promise<MetaName[]> {
+export async function columns(env: CompletionEnv, m: Meta, schema: string, table: string, fresh = false): Promise<MetaName[]> {
   const key = schema + "\u0000" + table;
-  let c = m.columns.get(key);
+  let c = fresh ? undefined : m.columns.get(key);
   if (!c) {
-    c = await editorApi.completionColumns(env.connId!, schema, table);
+    c = await editorApi.completionColumns(env.connId!, schema, table, fresh);
     m.columns.set(key, c);
   }
   return c;

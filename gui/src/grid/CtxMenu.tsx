@@ -36,6 +36,13 @@ interface Props {
   flipX?: number;
 }
 
+// último fechamento por clique fora: o botão que abriu o menu usa para alternar (abrir/fechar)
+let lastClose: { el: Node; at: number } | null = null;
+/** true se o menu acabou de fechar por um clique neste botão (o clique não deve reabrir) */
+export function justClosedBy(btn: Element): boolean {
+  return !!lastClose && Date.now() - lastClose.at < 500 && btn.contains(lastClose.el);
+}
+
 export default function CtxMenu({ x, y, items, onClose, flipX }: Props) {
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState({ left: 0, top: 0, ready: false }); // mede em 0,0: perto da borda o fixed encolhe e a largura sai errada
@@ -65,7 +72,11 @@ export default function CtxMenu({ x, y, items, onClose, flipX }: Props) {
   // clique fora (em qualquer lugar: grid, abas, árvore) ou janela perde o foco: fecha
   useEffect(() => {
     if (flipX != null) return;
-    const down = (e: MouseEvent) => { if (!(e.target as HTMLElement)?.closest?.(".gm-menu")) onClose(); };
+    const down = (e: MouseEvent) => {
+      if ((e.target as HTMLElement)?.closest?.(".gm-menu")) return;
+      lastClose = { el: e.target as Node, at: Date.now() };
+      onClose();
+    };
     const blur = () => onClose();
     window.addEventListener("mousedown", down, true);
     window.addEventListener("blur", blur);

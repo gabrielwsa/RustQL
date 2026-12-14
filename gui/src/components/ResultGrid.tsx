@@ -16,7 +16,7 @@ import {
   scriptText, shown, temporalExpr,
 } from "../grid/edit";
 import { condition, filterLabel, likeable } from "../grid/sqlfilter";
-import CtxMenu, { MenuEntry } from "../grid/CtxMenu";
+import CtxMenu, { justClosedBy, MenuEntry } from "../grid/CtxMenu";
 import { ask, confirmWriteFilter, policyCheck } from "./Confirm";
 import { policyOf } from "../profiles";
 import { keyHint, match, matchArea, useKeymap, withKey } from "../keymap";
@@ -1614,7 +1614,7 @@ export default function ResultGrid(props: Props) {
             <span key={a.key} className="gt-act gt-split">
               <button disabled={a.disabled} title={a.title} onClick={a.onClick}>{a.icon}<span className="lbl"> {a.label}</span></button>
               <button className="gt-caret" title={t.gmRow}
-                onClick={(e) => { const b = e.currentTarget.getBoundingClientRect(); setRowMenuAt({ x: b.right - 220, y: b.bottom + 2 }); }}>{"\uf0d7"}</button>
+                onClick={(e) => { if (justClosedBy(e.currentTarget)) return; const b = e.currentTarget.getBoundingClientRect(); setRowMenuAt({ x: b.right - 220, y: b.bottom + 2 }); }}>{"\uf0d7"}</button>
             </span>
           ) : a.seg ? (
             <button key={a.key} className={"gt-act gt-ic gt-seg-" + a.seg + (a.on ? " on" : "")} disabled={a.disabled} title={a.title} onClick={a.onClick}>{a.icon}</button>
@@ -1626,7 +1626,7 @@ export default function ResultGrid(props: Props) {
         ))}
         {fit < actions.length && (
           <button className="gt-act gt-more" title={t.gridMore}
-            onClick={(e) => { const b = e.currentTarget.getBoundingClientRect(); setMoreMenu({ x: b.right - 220, y: b.bottom + 2 }); }}>
+            onClick={(e) => { if (justClosedBy(e.currentTarget)) return; const b = e.currentTarget.getBoundingClientRect(); setMoreMenu({ x: b.right - 220, y: b.bottom + 2 }); }}>
             {"\uf141"}
           </button>
         )}

@@ -726,19 +726,55 @@ input, textarea, [contenteditable], .cm-content, .cm-content *, pre, code, .log,
 /* arrastando uma aba para reordenar */
 .tab.dragging { opacity: 0.6; outline: 1px dashed var(--accent); outline-offset: -1px; }
 body.tab-drag, body.tab-drag * { cursor: grabbing !important; user-select: none !important; }
-/* cursor dos editores (Configurações > Aparência) */
-.cm-editor .cm-cursorLayer .cm-cursor { border-color: color-mix(in srgb, var(--accent) 85%, white); }
+/* cursor dos editores (Configurações > Aparência): cor clara do destaque + brilho, para não sumir no fundo */
+.cm-editor { --cur: color-mix(in srgb, var(--accent) 60%, white); }
+.cm-editor .cm-cursorLayer .cm-cursor { border-color: var(--cur); box-shadow: 0 0 6px color-mix(in srgb, var(--accent) 70%, transparent); }
 [data-cursor="block"] .cm-editor .cm-cursorLayer .cm-cursor {
   border-left: none; margin-left: 0; width: 1ch;
-  background: color-mix(in srgb, var(--accent) 65%, transparent); mix-blend-mode: screen;
+  background: color-mix(in srgb, var(--cur) 85%, transparent); mix-blend-mode: screen;
 }
 [data-cursor="block"] .cm-editor:not(.cm-focused) .cm-cursorLayer .cm-cursor {
-  background: none; outline: 1px solid color-mix(in srgb, var(--accent) 70%, transparent);
+  background: none; outline: 1px solid var(--cur); box-shadow: none;
 }
 [data-cursor="line"] .cm-editor .cm-cursorLayer .cm-cursor { border-left-width: 2px; border-left-style: solid; margin-left: -1px; }
 [data-cursor="underline"] .cm-editor .cm-cursorLayer .cm-cursor {
-  border-left: none; margin-left: 0; width: 1ch; border-bottom: 2px solid color-mix(in srgb, var(--accent) 85%, white);
+  border-left: none; margin-left: 0; width: 1ch; border-bottom: 3px solid var(--cur);
 }
-.cm-editor:not(.cm-focused) .cm-cursorLayer .cm-cursor { opacity: 0.6; }
+.cm-editor:not(.cm-focused) .cm-cursorLayer .cm-cursor { opacity: 0.5; box-shadow: none; }
 /* atalho visível no botão Recarregar */
 .gf-refresh .gf-key { font-weight: 400; color: var(--muted); }
+/* barra do editor: Executar com setinha (variantes) e ícones agrupados em blocos colados */
+.ed-toolbar { flex-wrap: nowrap; min-width: 0; gap: 8px; }
+.ed-toolbar .et-split, .ed-toolbar .et-seg { display: inline-flex; flex: none; }
+.ed-toolbar .et-split > button, .ed-toolbar .et-seg > button {
+  height: 26px; border: 1px solid var(--line); background: var(--panel); color: var(--fg);
+  display: inline-flex; align-items: center; gap: 6px; white-space: nowrap;
+}
+.ed-toolbar .et-seg > button { padding: 0 9px; color: var(--muted); font-size: calc(var(--ui-font, 14px) + 1px); }
+.ed-toolbar .et-seg > button + button, .ed-toolbar .et-split > button + button { margin-left: -1px; }
+.ed-toolbar .et-seg > button:first-child, .ed-toolbar .et-split > button:first-child { border-radius: var(--radius-sm) 0 0 var(--radius-sm); }
+.ed-toolbar .et-seg > button:last-child, .ed-toolbar .et-split > button:last-child { border-radius: 0 var(--radius-sm) var(--radius-sm) 0; }
+.ed-toolbar .et-seg > button:only-child { border-radius: var(--radius-sm); }
+.ed-toolbar .et-seg > button:hover:not(:disabled) { color: var(--fg); background: #ffffff10; position: relative; z-index: 1; }
+.ed-toolbar .et-seg > button.on { color: var(--accent); }
+.ed-toolbar .et-seg > button:disabled { opacity: 0.45; }
+/* Executar: destaque com a cor do tema */
+.ed-toolbar .et-main {
+  padding: 0 12px; font-weight: 600;
+  border-color: color-mix(in srgb, var(--accent) 60%, transparent) !important;
+  background: color-mix(in srgb, var(--accent) 16%, transparent) !important;
+}
+.ed-toolbar .et-main:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 26%, transparent) !important; }
+.ed-toolbar .et-main:disabled, .ed-toolbar .et-caret:disabled { opacity: 0.5; }
+.ed-toolbar .et-caret { padding: 0 7px; font-size: 0.85em; border-color: color-mix(in srgb, var(--accent) 60%, transparent) !important; }
+.ed-toolbar .et-caret:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 20%, transparent) !important; }
+.ed-toolbar .et-stop { color: var(--err) !important; border-color: color-mix(in srgb, var(--err) 60%, transparent) !important; background: color-mix(in srgb, var(--err) 14%, transparent) !important; }
+.ed-toolbar button.toggle { height: 26px; border-radius: var(--radius-sm); }
+/* dica do verificador de SQL: mesmo destaque dos menus (fundo neutro, borda clara, sombra) */
+.cm-tooltip.cm-tooltip-hover, .cm-tooltip.cm-tooltip-lint {
+  background: #2b2f36 !important; border: 1px solid color-mix(in srgb, var(--fg) 28%, transparent) !important;
+  box-shadow: 0 6px 20px #000000a0; border-radius: var(--radius-sm);
+}
+.cm-tooltip-lint .cm-diagnostic { padding: 4px 10px 4px 8px; color: var(--fg); }
+.cm-tooltip-lint .cm-diagnostic-error { border-left: 3px solid var(--err); }
+.cm-tooltip-lint .cm-diagnostic-warning { border-left: 3px solid #e5c07b; }

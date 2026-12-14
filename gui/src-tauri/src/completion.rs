@@ -1,14 +1,21 @@
-//! Metadados para o autocompletar do editor: schemas, tabelas/views e colunas.
+//! Metadados para o autocompletar e o verificador do editor: schemas, tabelas/views e colunas.
 //! Usa o mesmo `Session::children` do navegador e guarda em cache por conexão.
 //! No Db2 for i só carrega as tabelas das bibliotecas pedidas (lista da
 //! conexão + as citadas no texto): carregar todas as bibliotecas é lento demais.
+//!
+//! O cache também vai para o disco (~/.cache/RustQL/meta/<conexão>.json): ao abrir o app,
+//! o editor já tem os nomes sem consultar o banco. O que veio do disco pode estar velho;
+//! quem precisa de certeza pede `fresh` e a entrada é buscada de novo (uma vez por execução).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use dbviwear_core::model::{ConnectionConfig, DbObject, DriverKind};
 use dbviwear_core::{Error, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Manager};
 use uuid::Uuid;
 
 use crate::AppState;
@@ -16,30 +23,87 @@ use crate::AppState;
 /// máximo de schemas carregados por chamada (evita pedidos enormes)
 const MAX_PER_CALL: usize = 16;
 
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Name {
     pub name: String,
     /// "table", "view" ou "column"
-    pub kind: &'static str,
+    pub kind: String,
     pub detail: Option<String>,
 }
 
-#[derive(Default, Clone)]
-struct ConnCache {
+/// Parte gravada em disco.
+#[derive(Default, Clone, Serialize, Deserialize)]
+struct Stored {
     schemas: Option<Vec<String>>,
     tables: HashMap<String, Vec<Name>>,
-    columns: HashMap<(String, String), Vec<Name>>,
+    /// chave "schema\u{0}tabela" (JSON não aceita tupla como chave)
+    columns: HashMap<String, Vec<Name>>,
+}
+
+#[derive(Default)]
+struct ConnCache {
+    data: Stored,
+    /// já tentou ler do disco
+    loaded: bool,
+    /// buscados do banco nesta execução (o resto veio do disco)
+    fresh_schemas: bool,
+    fresh_tables: HashSet<String>,
+    fresh_cols: HashSet<String>,
 }
 
 #[derive(Default)]
 pub struct CompletionCache {
     conns: Mutex<HashMap<Uuid, ConnCache>>,
+    /// conexões com mudança ainda não gravada
+    dirty: Mutex<HashSet<Uuid>>,
+}
+
+fn col_key(schema: &str, table: &str) -> String {
+    format!("{schema}\u{0}{table}")
+}
+
+fn file(id: Uuid) -> PathBuf {
+    dbviwear_core::paths::cache_dir().join("meta").join(format!("{id}.json"))
 }
 
 impl CompletionCache {
     fn with<T>(&self, id: Uuid, f: impl FnOnce(&mut ConnCache) -> T) -> T {
         let mut m = self.conns.lock().unwrap_or_else(|e| e.into_inner());
-        f(m.entry(id).or_default())
+        let c = m.entry(id).or_default();
+        if !c.loaded {
+            c.loaded = true;
+            if let Some(d) = std::fs::read(file(id)).ok().and_then(|b| serde_json::from_slice::<Stored>(&b).ok()) {
+                c.data = d;
+            }
+        }
+        f(c)
+    }
+
+    /// Marca para gravar; a gravação sai alguns segundos depois (junta várias buscas seguidas).
+    fn touch(&self, app: &AppHandle, id: Uuid) {
+        let first = self.dirty.lock().unwrap_or_else(|e| e.into_inner()).insert(id);
+        if !first {
+            return;
+        }
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let me = app.state::<CompletionCache>();
+            me.dirty.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+            let json = me.with(id, |c| serde_json::to_vec(&c.data));
+            let Ok(json) = json else { return };
+            // grava fora do lock, em temporário + rename
+            let _ = tauri::async_runtime::spawn_blocking(move || -> std::io::Result<()> {
+                let f = file(id);
+                if let Some(d) = f.parent() {
+                    std::fs::create_dir_all(d)?;
+                }
+                let tmp = f.with_extension("json.tmp");
+                std::fs::write(&tmp, json)?;
+                std::fs::rename(tmp, f)
+            })
+            .await;
+        });
     }
 }
 
@@ -100,8 +164,8 @@ fn resolve(list: &[String], name: &str) -> Option<String> {
     }
 }
 
-fn names(objs: Vec<DbObject>, kind: &'static str) -> Vec<Name> {
-    objs.into_iter().map(|o| Name { name: o.name, kind, detail: o.detail }).collect()
+fn names(objs: Vec<DbObject>, kind: &str) -> Vec<Name> {
+    objs.into_iter().map(|o| Name { name: o.name, kind: kind.into(), detail: o.detail }).collect()
 }
 
 async fn config(state: &AppState, id: Uuid) -> Result<ConnectionConfig> {
@@ -116,27 +180,40 @@ async fn fetch_children(state: &AppState, id: Uuid, path: Vec<String>) -> Result
 }
 
 /// Schemas e tabelas. `schemas`: além dos padrões, quais carregar (citados no texto).
+/// `fresh`: schemas cuja lista de tabelas deve vir do banco se a do cache veio do disco
+/// (o verificador pede antes de dizer que uma tabela não existe).
 #[tauri::command]
 pub async fn completion_names(
+    app: AppHandle,
     state: tauri::State<'_, AppState>,
     cache: tauri::State<'_, CompletionCache>,
     id: Uuid,
     schemas: Option<Vec<String>>,
     refresh: Option<bool>,
+    fresh: Option<Vec<String>>,
 ) -> Result<Names> {
     let cfg = config(&state, id).await?;
     if refresh == Some(true) {
-        cache.with(id, |c| *c = ConnCache::default());
+        cache.with(id, |c| {
+            c.data = Stored::default();
+            c.fresh_tables.clear();
+            c.fresh_cols.clear();
+            c.fresh_schemas = false;
+        });
     }
-    let all = match cache.with(id, |c| c.schemas.clone()) {
+    let all = match cache.with(id, |c| c.data.schemas.clone()) {
         Some(s) => s,
         None if has_schemas(cfg.driver) => {
             let s: Vec<String> = fetch_children(&state, id, vec![]).await?.into_iter().map(|o| o.name).collect();
-            cache.with(id, |c| c.schemas = Some(s.clone()));
+            cache.with(id, |c| {
+                c.data.schemas = Some(s.clone());
+                c.fresh_schemas = true;
+            });
+            cache.touch(&app, id);
             s
         }
         None => {
-            cache.with(id, |c| c.schemas = Some(Vec::new()));
+            cache.with(id, |c| c.data.schemas = Some(Vec::new()));
             Vec::new()
         }
     };
@@ -149,10 +226,12 @@ pub async fn completion_names(
             }
     }
     want.truncate(MAX_PER_CALL);
+    let fresh: Vec<String> = fresh.unwrap_or_default().iter().filter_map(|s| resolve(&all, s)).collect();
 
     let mut tables = BTreeMap::new();
     for s in want {
-        if let Some(t) = cache.with(id, |c| c.tables.get(&s).cloned()) {
+        let must = fresh.contains(&s) && !cache.with(id, |c| c.fresh_tables.contains(&s));
+        if !must && let Some(t) = cache.with(id, |c| c.data.tables.get(&s).cloned()) {
             tables.insert(s, t);
             continue;
         }
@@ -163,23 +242,33 @@ pub async fn completion_names(
             p.push(folder.into());
             list.extend(names(fetch_children(&state, id, p).await?, kind));
         }
-        cache.with(id, |c| c.tables.insert(s.clone(), list.clone()));
+        cache.with(id, |c| {
+            c.data.tables.insert(s.clone(), list.clone());
+            c.fresh_tables.insert(s.clone());
+        });
+        cache.touch(&app, id);
         tables.insert(s, list);
     }
     Ok(Names { schemas: all, defaults, tables })
 }
 
-/// Colunas de uma tabela/view (carregadas só quando o usuário digita `tabela.`).
+/// Colunas de uma tabela/view. `fresh`: se a do cache veio do disco, busca de novo no banco.
 #[tauri::command]
 pub async fn completion_columns(
+    app: AppHandle,
     state: tauri::State<'_, AppState>,
     cache: tauri::State<'_, CompletionCache>,
     id: Uuid,
     schema: String,
     table: String,
+    fresh: Option<bool>,
 ) -> Result<Vec<Name>> {
-    let key = (schema.clone(), table.clone());
-    if let Some(c) = cache.with(id, |c| c.columns.get(&key).cloned()) {
+    let key = col_key(&schema, &table);
+    let cached = cache.with(id, |c| {
+        let ok = fresh != Some(true) || c.fresh_cols.contains(&key);
+        c.data.columns.get(&key).filter(|_| ok).cloned()
+    });
+    if let Some(c) = cached {
         return Ok(c);
     }
     let cfg = config(&state, id).await?;
@@ -189,7 +278,11 @@ pub async fn completion_columns(
         vec!["tables".into(), table, "columns".into()]
     };
     let cols = names(fetch_children(&state, id, path).await?, "column");
-    cache.with(id, |c| c.columns.insert(key, cols.clone()));
+    cache.with(id, |c| {
+        c.data.columns.insert(key.clone(), cols.clone());
+        c.fresh_cols.insert(key);
+    });
+    cache.touch(&app, id);
     Ok(cols)
 }
 
@@ -219,6 +312,18 @@ mod tests {
 
         let s = ConnectionConfig::new("lite", DriverKind::Sqlite);
         assert_eq!(default_schemas(&s, &[]), [""]);
+    }
+
+    #[test]
+    fn stored_roundtrip() {
+        // o que vai para o disco volta igual (chave das colunas com \0)
+        let mut s = Stored { schemas: Some(list(&["APP"])), ..Default::default() };
+        s.tables.insert("APP".into(), vec![Name { name: "T".into(), kind: "table".into(), detail: None }]);
+        s.columns.insert(col_key("APP", "T"), vec![Name { name: "ID".into(), kind: "column".into(), detail: Some("INTEGER".into()) }]);
+        let back: Stored = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+        assert_eq!(back.schemas, s.schemas);
+        assert_eq!(back.tables["APP"], s.tables["APP"]);
+        assert_eq!(back.columns[&col_key("APP", "T")][0].name, "ID");
     }
 
     #[test]

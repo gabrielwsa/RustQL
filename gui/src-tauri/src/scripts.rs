@@ -32,6 +32,16 @@ impl Scripts {
     }
 }
 
+/// `.sql` direto na pasta de scripts do app: salvar grava sem perguntar (vale também para
+/// abas reabertas da sessão anterior, que não passaram pelo diálogo nesta execução)
+fn in_scripts_dir(p: &Path) -> bool {
+    let is_sql = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("sql"));
+    let Ok(dir) = scripts_dir().and_then(|d| Ok(d.canonicalize()?)) else { return false };
+    // o arquivo pode ter sido apagado: confere a pasta, não o arquivo
+    let parent = p.parent().and_then(|d| d.canonicalize().ok());
+    is_sql && parent.as_deref() == Some(dir.as_path())
+}
+
 #[derive(Serialize)]
 pub struct OpenedScript {
     path: String,
@@ -257,7 +267,7 @@ pub async fn script_save(
     path: Option<String>,
     suggested: Option<String>,
 ) -> Result<Option<OpenedScript>> {
-    let known = path.map(PathBuf::from).filter(|p| scripts.is_allowed(p));
+    let known = path.map(PathBuf::from).filter(|p| scripts.is_allowed(p) || in_scripts_dir(p));
     let path = match known {
         Some(p) => p,
         None => {

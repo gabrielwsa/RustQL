@@ -17,6 +17,7 @@ import { CompletionEnv, metaCompletion } from "../editor/completion";
 import { templateSource } from "../editor/templates";
 import { appSearch, searchTheme } from "../editor/searchPanel";
 import { lineDiff, setBaseline } from "../editor/lineDiff";
+import { recheck, sqlCheck } from "../editor/sqlcheck";
 
 const theme = EditorView.theme(
   {
@@ -217,6 +218,7 @@ export default function CodeEditor(p: Props) {
           appSearch,
           searchTheme,
           lineDiff(),
+          sqlCheck(() => cb.current.completion),
           autocompletion({ icons: false, override: [source, keywords, templateSource(() => cb.current.dialect)] }),
           keymap.of([indentWithTab]),
           keysCmp.current.of(cmKeymap(keys)),
@@ -282,6 +284,11 @@ export default function CodeEditor(p: Props) {
       v.dispatch({ changes: { from: 0, to: v.state.doc.length, insert: p.value } });
     }
   }, [p.value, p.handle]);
+
+  // conectou/desconectou ou trocou de conexão: verifica de novo com os metadados
+  useEffect(() => {
+    recheck(p.handle.view);
+  }, [p.completion.connId, p.completion.connected, p.handle]);
 
   // marcas de linha modificada: referência = último texto gravado
   useEffect(() => {

@@ -13,7 +13,8 @@ import ResultGrid, { fmtMs } from "./ResultGrid";
 import { writeClipboard } from "../grid/view";
 import { ask, policyCheck } from "./Confirm";
 import { t, pl } from "../i18n";
-import { matchArea, useKeymap, withKey } from "../keymap";
+import { keyHint, matchArea, useKeymap, withKey } from "../keymap";
+import CtxMenu, { justClosedBy, type MenuEntry } from "../grid/CtxMenu";
 import { tint, useProfiles } from "../profiles";
 import { ProfileBadge } from "./ProfileEditor";
 import { editorApi } from "../editor/api";
@@ -119,6 +120,7 @@ export default function SqlEditor(p: Props) {
   const [vars, setVars] = useState<{ names: string[]; params: string[]; resolve(v: VarsResult | null): void } | null>(null);
   const [analyze, setAnalyze] = useState(false);
   const [hasSel, setHasSel] = useState(false);
+  const [runMenu, setRunMenu] = useState<{ x: number; y: number } | null>(null);
   const [tplOpen, setTplOpen] = useState(false);
   const cur = useRef(p);
   cur.current = p;
@@ -499,25 +501,41 @@ export default function SqlEditor(p: Props) {
     window.addEventListener("mouseup", up);
   };
 
+  // menu da setinha do Executar
+  const runItems = (): MenuEntry[] => [
+    { label: t.execStatement, icon: "\uf04b", keys: keyHint("editor.run"), disabled: !canRun, onClick: () => runStatement("replace") },
+    { label: t.edRunNewTab, icon: "\uf0fe", keys: keyHint("editor.runNewTab"), disabled: !canRun, onClick: () => runStatement("new") },
+    { label: t.execScript, icon: "\uf04e", keys: keyHint("editor.runScript"), disabled: !canRun, onClick: runScript },
+    { label: t.edRunSelection, icon: "\uf246", keys: keyHint("editor.runSelection"), disabled: !canRun || !hasSel, onClick: () => runSelection("replace") },
+    "sep",
+    { label: t.edExplain, icon: "\uf0e8", keys: keyHint("editor.explain"), disabled: !canRun, onClick: explain },
+  ];
+
   return (
     <div className={"editor" + tn.cls} style={tn.style} ref={box} onKeyDownCapture={onKey}>
-      <div className="toolbar">
-        <button className="icon" disabled={!canRun} title={withKey(t.execStatement, "editor.run")} onClick={() => runStatement("replace")}>{"\uf04b"}</button>
-        <button className="icon" disabled={!canRun} title={withKey(t.edRunNewTab, "editor.runNewTab")} onClick={() => runStatement("new")}>{"\uf0fe"}</button>
-        <button className="icon" disabled={!canRun} title={withKey(t.execScript, "editor.runScript")} onClick={runScript}>{"\uf04e"}</button>
-        <button className="icon" disabled={!canRun || !hasSel} title={withKey(t.edRunSelection, "editor.runSelection")} onClick={() => runSelection("replace")}>{"\uf246"}</button>
-        <button className="icon stop" disabled={!s.busy} title={withKey(t.stop, "editor.cancel")} onClick={() => p.conn && api.cancel(p.conn.id)}>{"\uf04d"}</button>
-        <span className="sep" />
-        <button className="icon" disabled={!canRun} title={withKey(t.edExplain, "editor.explain")} onClick={explain}>{"\uf0e8"}</button>
+      <div className="toolbar ed-toolbar">
+        {/* executar: botão principal (vira Parar enquanto roda) + variantes na setinha */}
+        <span className="et-split">
+          {s.busy
+            ? <button className="et-main et-stop" title={withKey(t.stop, "editor.cancel")} onClick={() => p.conn && api.cancel(p.conn.id)}>{"\uf04d"} {t.tbStop}</button>
+            : <button className="et-main" disabled={!canRun} title={withKey(t.execStatement, "editor.run")} onClick={() => runStatement("replace")}>{"\uf04b"} {t.tbRun}</button>}
+          <button className="et-caret" disabled={s.busy} title={t.tbRunMore}
+            onClick={(e) => { if (justClosedBy(e.currentTarget)) return; const r = e.currentTarget.parentElement!.getBoundingClientRect(); setRunMenu({ x: r.left, y: r.bottom + 2 }); }}>{"\uf0d7"}</button>
+        </span>
         <button className={"toggle" + (analyze ? " on" : "")} title={t.edAnalyzeHint} onClick={() => setAnalyze(!analyze)}>{t.edAnalyze}</button>
         <span className="sep" />
-        <button className="icon" title={withKey(t.edFormat, "editor.format")} onClick={format}>{"\uf036"}</button>
-        <button className="icon" title={withKey(t.edOpen, "editor.open")} onClick={open}>{"\uf07c"}</button>
-        <button className="icon" title={withKey(t.edSave, "editor.save")} onClick={() => save(false)}>{"\uf0c7"}</button>
-        <button className={"icon" + (panel === "history" ? " on" : "")} title={withKey(t.edHistory, "editor.history")}
-          onClick={toggleHistory}>{"\uf1da"}</button>
-        <button className="icon" disabled={!p.conn || !p.isConnected} title={t.edRefreshMeta} onClick={refreshCompletion}>{"\uf021"}</button>
-        <button className="icon" title={t.tplTitle} onClick={() => setTplOpen(true)}>{"\uf121"}</button>
+        <span className="et-seg">
+          <button title={withKey(t.edFormat, "editor.format")} onClick={format}>{"\uf036"}</button>
+          <button title={t.tplTitle} onClick={() => setTplOpen(true)}>{"\uf121"}</button>
+        </span>
+        <span className="et-seg">
+          <button title={withKey(t.edOpen, "editor.open")} onClick={open}>{"\uf07c"}</button>
+          <button title={withKey(t.edSave, "editor.save")} onClick={() => save(false)}>{"\uf0c7"}</button>
+          <button className={panel === "history" ? "on" : ""} title={withKey(t.edHistory, "editor.history")} onClick={toggleHistory}>{"\uf1da"}</button>
+        </span>
+        <span className="et-seg">
+          <button disabled={!p.conn || !p.isConnected} title={t.edRefreshMeta} onClick={refreshCompletion}>{"\uf021"}</button>
+        </span>
         <span className="sep" />
         <Select value={p.conn?.id ?? ""} onChange={(e) => p.onConn(e.target.value || null)}>
           <option value="">[{t.noConnSelected}]</option>
@@ -527,6 +545,7 @@ export default function SqlEditor(p: Props) {
         {s.busy && <span className="busy-note"><RunInline /></span>}
         {s.path && <span className="muted small path" title={s.path}>{s.path}</span>}
       </div>
+      {runMenu && <CtxMenu x={runMenu.x} y={runMenu.y} onClose={() => setRunMenu(null)} items={runItems()} />}
       <CodeEditor
         value={p.text}
         dialect={p.conn?.driver ?? null}
