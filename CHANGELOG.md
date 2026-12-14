@@ -6,6 +6,22 @@ Uma seção por versão, a mais nova em cima: "## X.Y.Z - AAAA-MM-DD", depois "#
 Ver novidades) e o release do GitHub usa a seção da versão como notas.
 -->
 
+## 0.1.29 - 2026-12-14
+
+### pt
+#### Cursor configurável, edição múltipla e linhas modificadas
+- escolha do cursor do editor (bloco, linha ou sublinhado), também nos campos WHERE/ORDER BY
+- Ctrl+D seleciona a próxima ocorrência para editar várias de uma vez, como no VS Code
+- margem do editor SQL marca linhas novas, alteradas e apagadas em relação ao arquivo salvo
+- botão Recarregar mostra o atalho configurado
+
+### es
+#### Cursor configurable, edición múltiple y líneas modificadas
+- elección del cursor del editor (bloque, línea o subrayado), también en los campos WHERE/ORDER BY
+- Ctrl+D selecciona la siguiente coincidencia para editar varias a la vez, como en VS Code
+- el margen del editor SQL marca líneas nuevas, cambiadas y borradas respecto al archivo guardado
+- el botón Recargar muestra el atajo configurado
+
 ## 0.1.28 - 2026-12-14
 
 ### pt

@@ -1731,7 +1731,7 @@ export default function ResultGrid(props: Props) {
       )}
       <div className="grid-foot muted">
         {onRefresh && (
-          <button className="gf-refresh" disabled={busy} title={withKey(t.kRefresh, "grid.refresh")} onClick={refresh}>{"\uf021"} {t.gridReload}</button>
+          <button className="gf-refresh" disabled={busy} title={withKey(t.kRefresh, "grid.refresh")} onClick={refresh}>{"\uf021"} {t.gridReload}{keyHint("grid.refresh") && <span className="gf-key">({keyHint("grid.refresh")})</span>}</button>
         )}
         <span>
           {filtered ? `${view.length} ${t.gridOf} ${r.rows.length}${r.has_more ? "+" : ""}` : `${r.rows.length}${r.has_more ? "+" : ""}`} {pl(filtered ? view.length : r.has_more ? 2 : r.rows.length, t.rows, t.rows1)} - {fmtMs(r.elapsed_ms)}

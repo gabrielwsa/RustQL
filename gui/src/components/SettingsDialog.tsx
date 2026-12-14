@@ -240,6 +240,13 @@ export default function SettingsDialog({ onClose, conns = [], onConnsChanged }: 
               <Num value={s.editorFont} min={10} max={24} onChange={(v) => set({ editorFont: v })} />
             </span>
           </F>
+          <F label={t.setCursor}>
+            <Select value={s.cursorStyle} onChange={(e) => set({ cursorStyle: e.target.value as Settings["cursorStyle"] })}>
+              <option value="block">{t.setCursorBlock}</option>
+              <option value="line">{t.setCursorLine}</option>
+              <option value="underline">{t.setCursorUnderline}</option>
+            </Select>
+          </F>
           <F label={t.setGridFont}><Num value={s.gridFont} min={10} max={18} onChange={(v) => set({ gridFont: v })} /></F>
           <F label={t.setRadius}>
             <Select className="type" value={s.radius} onChange={(e) => set({ radius: Number(e.target.value) })}>

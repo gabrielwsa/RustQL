@@ -41,6 +41,7 @@ export const ACTIONS: KeyAction[] = [
   { id: "editor.complete", area: "editor", label: () => t.kComplete, def: "Ctrl+Space", cm: true },
   { id: "editor.find", area: "editor", label: () => t.kFind, def: "Ctrl+F", cm: true },
   { id: "editor.deleteLine", area: "editor", label: () => t.kDeleteLine, def: "Ctrl+Shift+K", cm: true },
+  { id: "editor.selectNext", area: "editor", label: () => t.kSelectNext, def: "Ctrl+D", cm: true },
   // grid de resultados
   { id: "grid.save", area: "grid", label: () => t.kGridSave, def: "Ctrl+S" },
   { id: "grid.edit", area: "grid", label: () => t.geEditCell, def: "F2" },

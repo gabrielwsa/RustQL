@@ -32,6 +32,8 @@ const EMPTY: QueryResult = { columns: [], rows: [], affected: null, has_more: fa
 
 interface Props {
   text: string;
+  /** texto gravado no arquivo (marcas de linha modificada); null = sem arquivo */
+  savedText?: string | null;
   onText(s: string): void;
   conn: ConnectionConfig | null;
   conns: ConnectionConfig[];
@@ -535,6 +537,7 @@ export default function SqlEditor(p: Props) {
           systemNaming: p.conn?.driver === "db2i" && p.conn.properties.naming === "system",
         }}
         onChange={p.onText}
+        baseline={p.savedText ?? null}
         handle={handle}
         onCtrlClick={openRef}
         cursorKey={String(p.tabId)}

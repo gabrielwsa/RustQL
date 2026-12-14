@@ -788,6 +788,7 @@ export default function App() {
         ) : <SqlEditor
           key={tab.id}
           text={tab.text}
+          savedText={tab.path ? tab.savedText : null}
           onText={(text) => patchTab(tab.id, { text })}
           conn={tabConn}
           conns={conns}

@@ -3,6 +3,7 @@
 
 export type Lang = "auto" | "pt" | "es";
 export type TableClick = "data" | "entity";
+export type CursorStyle = "block" | "line" | "underline";
 
 export interface Settings {
   lang: Lang;
@@ -24,6 +25,7 @@ export interface Settings {
   restoreSession: boolean; // reabrir abas, textos e conexões de onde parou
   infiniteScroll: boolean; // grid busca a próxima página ao chegar no fim
   typeColors: boolean; // dados do grid coloridos pelo tipo (número, booleano, data...)
+  cursorStyle: CursorStyle; // cursor do editor SQL e dos campos WHERE/ORDER BY
 }
 
 export const DEFAULTS: Settings = {
@@ -46,6 +48,7 @@ export const DEFAULTS: Settings = {
   restoreSession: true,
   infiniteScroll: true,
   typeColors: true,
+  cursorStyle: "block",
 };
 
 /** cores sugeridas para perfis */
@@ -126,6 +129,7 @@ export function apply(s: Settings = current) {
   r.setProperty("--ui-family", fontStack(s.uiFamily));
   r.setProperty("--editor-family", fontStack(s.editorFamily));
   r.setProperty("--accent", s.accent);
+  document.documentElement.dataset.cursor = s.cursorStyle;
   r.setProperty("--radius", `${s.radius}px`);
   r.setProperty("--radius-sm", `${Math.round(s.radius * 0.67)}px`);
   // quanto da cor do perfil entra no fundo (.tinted em styles.css)

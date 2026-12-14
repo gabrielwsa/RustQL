@@ -5,7 +5,7 @@ import { Decoration, EditorView, keymap, type DecorationSet } from "@codemirror/
 import { Compartment, EditorState, Prec, StateEffect, StateField } from "@codemirror/state";
 import { deleteLine, indentWithTab, toggleComment } from "@codemirror/commands";
 import { autocompletion, startCompletion, type CompletionSource } from "@codemirror/autocomplete";
-import { openSearchPanel } from "@codemirror/search";
+import { openSearchPanel, selectNextOccurrence } from "@codemirror/search";
 import type { Command, KeyBinding } from "@codemirror/view";
 import { ACTIONS, binding, normalize, toCodeMirror, useKeymap } from "../keymap";
 import { HighlightStyle, matchBrackets, syntaxHighlighting, syntaxTree } from "@codemirror/language";
@@ -16,6 +16,7 @@ import { cmDialect } from "../editor/dialects";
 import { CompletionEnv, metaCompletion } from "../editor/completion";
 import { templateSource } from "../editor/templates";
 import { appSearch, searchTheme } from "../editor/searchPanel";
+import { lineDiff, setBaseline } from "../editor/lineDiff";
 
 const theme = EditorView.theme(
   {
@@ -25,14 +26,7 @@ const theme = EditorView.theme(
     ".cm-gutters": { backgroundColor: "var(--panel)", color: "var(--muted)", border: "none", borderRight: "1px solid var(--line)" },
     ".cm-activeLine, .cm-activeLineGutter": { backgroundColor: "#ffffff08" },
     "&.cm-focused .cm-selectionBackground, .cm-selectionBackground, ::selection": { backgroundColor: "#3a4a5e !important" },
-    // cursor em bloco, como no terminal: ocupa a largura de um caractere e deixa a letra visível
-    ".cm-cursor, .cm-dropCursor": {
-      borderLeft: "none",
-      width: "1ch",
-      background: "color-mix(in srgb, var(--accent) 65%, transparent)",
-      mixBlendMode: "screen",
-    },
-    "&:not(.cm-focused) .cm-cursor": { background: "none", outline: "1px solid color-mix(in srgb, var(--accent) 70%, transparent)" },
+    // formato do cursor: Configurações > Aparência (styles.css, html[data-cursor])
     ".cm-tooltip": { backgroundColor: "var(--panel)", border: "1px solid var(--line)" },
     ".cm-tooltip-autocomplete ul li[aria-selected]": { backgroundColor: "var(--sel)", color: "var(--fg)" },
     ".cm-tooltip-autocomplete ul li": { fontFamily: "inherit" },
@@ -75,6 +69,8 @@ interface Props {
   onSelection?(has: boolean): void;
   /** chave para lembrar o cursor (aba): volta na mesma posição ao reabrir */
   cursorKey?: string;
+  /** texto gravado no arquivo: linhas diferentes ganham marca na margem (null = sem marcas) */
+  baseline?: string | null;
 }
 
 // ---- Ctrl+clique: nome sob o mouse vira link ----
@@ -167,6 +163,8 @@ const CM_CMDS: Record<string, Command> = {
   "editor.complete": startCompletion,
   "editor.find": openSearchPanel,
   "editor.deleteLine": deleteLine,
+  // como o Ctrl+D do VS Code: seleciona a próxima ocorrência e edita todas juntas
+  "editor.selectNext": selectNextOccurrence,
 };
 
 function cmKeymap(keys: Record<string, string>) {
@@ -218,6 +216,7 @@ export default function CodeEditor(p: Props) {
           basicSetup,
           appSearch,
           searchTheme,
+          lineDiff(),
           autocompletion({ icons: false, override: [source, keywords, templateSource(() => cb.current.dialect)] }),
           keymap.of([indentWithTab]),
           keysCmp.current.of(cmKeymap(keys)),
@@ -283,6 +282,11 @@ export default function CodeEditor(p: Props) {
       v.dispatch({ changes: { from: 0, to: v.state.doc.length, insert: p.value } });
     }
   }, [p.value, p.handle]);
+
+  // marcas de linha modificada: referência = último texto gravado
+  useEffect(() => {
+    p.handle.view?.dispatch({ effects: setBaseline.of(p.baseline ?? null) });
+  }, [p.baseline, p.handle]);
 
   return <div className="code" ref={host} />;
 }

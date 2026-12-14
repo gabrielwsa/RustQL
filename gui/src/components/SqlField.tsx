@@ -37,7 +37,7 @@ const theme = EditorView.theme({
   ".cm-line": { padding: "0 24px 0 8px" }, // folga à direita: o cursor no fim não cola na borda
   ".cm-placeholder": { color: "var(--muted)" },
   "&.cm-focused .cm-selectionBackground, .cm-selectionBackground, ::selection": { backgroundColor: "#3a4a5e !important" },
-  ".cm-cursor": { borderLeft: "none", width: "1ch", background: "color-mix(in srgb, var(--accent) 65%, transparent)", mixBlendMode: "screen" },
+  // formato do cursor: Configurações > Aparência (styles.css, html[data-cursor])
   "&:not(.cm-focused) .cm-cursor": { display: "none" },
   ".cm-matchingBracket": { backgroundColor: "#ffffff18", outline: "1px solid var(--line)" },
   ".cm-tooltip": { backgroundColor: "var(--panel)", border: "1px solid var(--accent)" },
