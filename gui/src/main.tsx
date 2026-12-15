@@ -32,6 +32,7 @@ class Boundary extends Component<{ children: ReactNode }, { err: string | null }
 const fonts = Promise.all([
   document.fonts.load('14px "rustql mono"'),
   document.fonts.load('bold 14px "rustql mono"'),
+  document.fonts.load('14px "rustql icons"', "\uf00d"),
 ]);
 Promise.allSettled([fonts]).finally(() => {
   createRoot(document.getElementById("root")!).render(

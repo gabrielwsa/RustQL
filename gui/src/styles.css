@@ -1,4 +1,16 @@
 /* fonte embutida no app: não depende da Nerd Font instalada */
+/* ícones Nerd Font com a largura certa: na JetBrains Mono Nerd Font o desenho do ícone
+   passa da largura do caractere (o centro calculado fica à esquerda do desenho). Esta fonte
+   só cobre a área de ícones (unicode-range), vem antes de todas e deixa cada ícone com a
+   largura do próprio desenho, centralizado — então centralizar a caixa centraliza o ícone. */
+@font-face {
+  font-family: "rustql icons";
+  src: url("./assets/fonts/SymbolsNerdFont-Regular.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: block;
+  unicode-range: U+E000-F8FF, U+F0000-FFFFD;
+}
 @font-face {
   font-family: "rustql mono";
   src: url("./assets/fonts/JetBrainsMonoNerdFont-Regular.woff2") format("woff2");
@@ -27,7 +39,7 @@
   --dev: #6a9955;
   --test: #c8a040;
   --prod: #d05050;
-  font-family: var(--ui-family, "rustql mono", "JetBrainsMono Nerd Font", "JetBrains Mono", monospace);
+  font-family: var(--ui-family, "rustql icons", "rustql mono", "JetBrainsMono Nerd Font", "JetBrains Mono", monospace);
   font-size: var(--ui-font, 14px);
   color: var(--fg);
   background: var(--bg);
@@ -471,8 +483,7 @@ body.resizing-v { cursor: row-resize; user-select: none; -webkit-user-select: no
 .panel-head > span:last-child, .panel-head .head-icons { display: inline-flex; gap: 2px; }
 .script-row .name { max-width: none; }
 .script-row .scr-when { margin-left: auto; }
-/* glifo Nerd Font sai ~1,5px para a direita do avanço: compensa para ficar no centro da caixa */
-.panel-head .icon, .panel-head .head-icons .icon { padding: 0 3px 0 0; line-height: 1; }
+.panel-head .icon, .panel-head .head-icons .icon { line-height: 1; }
 .panel-head { align-items: center; }
 /* F3: busca de scripts */
 .sp-item { align-items: flex-start; }
@@ -884,3 +895,21 @@ body.resizing-h, body.resizing-h * { cursor: col-resize !important; user-select:
   background: var(--pc); color: #15181c; font-weight: 700; font-size: calc(var(--ui-font, 14px) - 2px); white-space: nowrap; overflow: hidden;
 }
 .tint-frame .editor.tinted .prof-strip > span:last-child { font-weight: 400; overflow: hidden; text-overflow: ellipsis; }
+/* moldura + aba ativa juntas: a aba ganha as bordas laterais e de cima na cor do perfil, a linha
+   de baixo da faixa de abas some e o topo da moldura tem uma abertura embaixo da aba */
+/* sem a linha (nem o 1px dela): a borda da aba encosta direto na moldura, sem fresta no canto */
+.main.frame-join .tabs { border-bottom-width: 0; }
+.main.frame-join .tabs .tab.active { box-shadow: inset 2px 0 var(--fj-pc), inset -2px 0 var(--fj-pc), inset 0 2px var(--fj-pc); }
+.main.frame-join .tabs .tab.active .tab-bar { display: none; }
+.main.frame-join > .tab-pane.on { position: relative; }
+.main.frame-join > .tab-pane.on .tinted::after { border-top-width: 0; }
+.main.frame-join > .tab-pane.on::before {
+  content: ""; position: absolute; left: 0; right: 0; top: 0; height: 2px; z-index: 31; pointer-events: none;
+  background: linear-gradient(to right, var(--fj-pc) var(--fj-l), transparent var(--fj-l), transparent calc(var(--fj-l) + var(--fj-w)), var(--fj-pc) calc(var(--fj-l) + var(--fj-w)));
+}
+/* a abertura coincide com as bordas laterais da aba: elas descem até a moldura */
+.main.frame-join > .tab-pane.on::after {
+  content: ""; position: absolute; top: 0; height: 2px; z-index: 31; pointer-events: none;
+  left: var(--fj-l); width: var(--fj-w);
+  background: linear-gradient(to right, var(--fj-pc) 2px, transparent 2px, transparent calc(100% - 2px), var(--fj-pc) calc(100% - 2px));
+}

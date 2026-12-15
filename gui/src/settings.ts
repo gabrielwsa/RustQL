@@ -110,9 +110,10 @@ export function subscribe(f: (s: Settings) => void) {
 
 /** Pilha de fontes: a escolhida e, atrás, a embutida (os ícones Nerd Font vêm dela). */
 export function fontStack(name: string): string {
+  // ícones sempre da "rustql icons" (largura certa), antes até da fonte escolhida
   const base = '"rustql mono", "JetBrainsMono Nerd Font", "JetBrains Mono", monospace';
   const n = name.trim().replace(/["\\]/g, "");
-  return n ? `"${n}", ${base}` : base;
+  return n ? `"rustql icons", "${n}", ${base}` : `"rustql icons", ${base}`;
 }
 
 /** Fontes sugeridas em Configurações (aparecem se estiverem instaladas). */

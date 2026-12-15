@@ -6,6 +6,23 @@ Uma seção por versão, a mais nova em cima: "## X.Y.Z - AAAA-MM-DD", depois "#
 Ver novidades) e o release do GitHub usa a seção da versão como notas.
 -->
 
+## 0.1.35 - 2026-12-15
+
+### pt
+#### Ícones centralizados e moldura unida à aba
+- ícones sempre centralizados nos botões (fonte de ícones embutida com a largura certa)
+- com a moldura do perfil, a aba ativa se une à borda do editor
+
+### es
+#### Íconos centrados y marco unido a la pestaña
+- íconos siempre centrados en los botones (fuente de íconos incluida con el ancho correcto)
+- con el marco del perfil, la pestaña activa se une al borde del editor
+
+### en
+#### Centered icons and frame joined to the tab
+- icons always centered in buttons (bundled icon font with the right width)
+- with the profile frame, the active tab joins the editor border
+
 ## 0.1.34 - 2026-12-15
 
 ### pt

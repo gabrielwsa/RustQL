@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import ErdView from "./components/ErdView";
 import { moveScriptConn, scriptConn, setScriptConn } from "./scriptConn";
 import TabStrip from "./components/TabStrip";
@@ -9,7 +9,7 @@ import DataTab from "./components/DataTab";
 import ScriptsPanel from "./components/ScriptsPanel";
 import ScriptPicker from "./components/ScriptPicker";
 import { Logo } from "./components/Logo";
-import { settings } from "./settings";
+import { settings, subscribe as onSettings } from "./settings";
 import EntityEditor from "./components/EntityEditor";
 import ConnectionDialog from "./components/ConnectionDialog";
 import PasswordPrompt from "./components/PasswordPrompt";
@@ -435,6 +435,36 @@ export default function App() {
   const [quick, setQuick] = useState(false);
   const [picker, setPicker] = useState(false);
   const profs = useProfiles();
+  // moldura do perfil: a aba ativa "abre" a borda de cima do painel (aba e moldura viram uma peça só).
+  // Mede a aba e passa a posição para o CSS (--fj-l/--fj-w); sem perfil ou sem moldura, desliga.
+  const mainRef = useRef<HTMLElement>(null);
+  const [, bumpSet] = useState(0);
+  useEffect(() => onSettings(() => bumpSet((n) => n + 1)), []);
+  useLayoutEffect(() => {
+    const main = mainRef.current;
+    if (!main) return;
+    const place = () => {
+      const tab = main.querySelector<HTMLElement>(`.tabs [data-tid="${active}"]`);
+      const col = tab?.querySelector<HTMLElement>(".tab-bar")?.dataset.pc;
+      const on = !!tab && !!col && document.documentElement.classList.contains("tint-frame");
+      main.classList.toggle("frame-join", on);
+      if (!on) return;
+      const m = main.getBoundingClientRect(), r = tab!.getBoundingClientRect();
+      const box = tab!.parentElement!.getBoundingClientRect();
+      // aba rolada para fora da faixa: moldura fechada
+      const l = Math.max(r.left, box.left), rr = Math.min(r.right, box.right);
+      main.style.setProperty("--fj-pc", col!);
+      main.style.setProperty("--fj-l", `${Math.round(l - m.left)}px`);
+      main.style.setProperty("--fj-w", `${Math.max(0, Math.round(rr - l))}px`);
+    };
+    place();
+    const scroller = main.querySelector(".tabs-scroll");
+    scroller?.addEventListener("scroll", place);
+    window.addEventListener("resize", place);
+    const ro = new ResizeObserver(place);
+    ro.observe(main);
+    return () => { scroller?.removeEventListener("scroll", place); window.removeEventListener("resize", place); ro.disconnect(); };
+  });
   // abre um .sql da pasta de scripts (ou ativa a aba onde já está)
   const openScriptFile = (f: { name: string; path: string; text: string }) => {
     const same = tabs.find((x) => x.path === f.path);
@@ -724,7 +754,7 @@ export default function App() {
         />
       </aside>
       <div className="splitter" title={t.resizeHint} onMouseDown={startResize} onDoubleClick={() => saveSideW(SIDE_DEFAULT)} />
-      <main className="main">
+      <main className="main" ref={mainRef}>
         <TabStrip items={stripItems} active={active} onPick={setActive} onClose={closeTab} listReq={listReq}
           closed={closed.map((x) => { const c = conns.find((k) => k.id === x.connId); return { id: x.id, label: x.title, hint: c?.name, dirty: isDirty(x) }; })}
           onReopen={reopenTab} onForget={(id) => setClosed((c) => (id == null ? [] : c.filter((k) => k.id !== id)))}
@@ -739,7 +769,7 @@ export default function App() {
               {(() => {
                 // faixa no topo com a cor do perfil da conexão da aba (Produção, Teste...)
                 const col = profileOf(conns.find((c) => c.id === x.connId), profs)?.color;
-                return col ? <span className="tab-bar" style={{ background: col }} /> : null;
+                return col ? <span className="tab-bar" style={{ background: col }} data-pc={col} /> : null;
               })()}
               <span title={(() => {
                 const o = tabObj(x);
