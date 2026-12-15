@@ -354,7 +354,12 @@ async fn children(state: tauri::State<'_, AppState>, id: Uuid, path: ObjectPath)
 async fn ddl(state: tauri::State<'_, AppState>, id: Uuid, path: ObjectPath) -> Result<String> {
     let s = state.session(id).await?;
     let mut s = s.lock().await;
-    s.ddl(&path).await
+    let r = s.ddl(&path).await;
+    match &r {
+        Ok(d) => applog::line(&format!("ddl {path:?} ok {} caracteres", d.len())),
+        Err(e) => applog::line(&format!("ddl {path:?}: {e}")),
+    }
+    r
 }
 
 #[tauri::command]

@@ -4,6 +4,7 @@ import SettingsDialog from "./SettingsDialog";
 import { settings } from "../settings";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import Spinner from "./Spinner";
+import { ask } from "./Confirm";
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api, ConnectionConfig, DbObject, DriverInfo, qualifiedName } from "../api";
 import { t } from "../i18n";
@@ -16,6 +17,8 @@ import { ddlSupported, ObjAction, ObjTarget, splitPath } from "../objects/api";
 import { tint, useProfiles } from "../profiles";
 import { ProfileDot } from "./ProfileEditor";
 import { isFavorite, toggleFavorite, useFavorites } from "../favorites";
+import { dropFolder, putFolder, useFolders } from "../folders";
+import { FolderDialog, MoveDialog } from "./FolderDialog";
 
 // glifos Nerd Font
 const KIND_ICON: Record<string, string> = {
@@ -42,6 +45,8 @@ interface Props extends TreeActions {
   selected: string | null;
   /** tabelas/views abertas em alguma aba (chave conexão + caminho) e se é a aba ativa */
   openObjs?: Map<string, boolean>;
+  /** objetos cujo código (DDL) está sendo carregado (mesma chave) */
+  busyObjs?: Set<string>;
   onSelect(id: string): void;
   onNew(): void;
   onImport(): void;
@@ -66,7 +71,11 @@ const CAT_FOLDERS = new Set(["tables", "views", "functions", "procedures", "sequ
 
 interface Tree {
   kindF: KindF;
+  /** com filtro: nós (e conexões) que o usuário recolheu; sem filtro não vale */
+  fShut: Set<string>;
+  toggleF(key: string): void;
   openObjs: Map<string, boolean>;
+  busyObjs: Set<string>;
   /** nó que pisca (revelado pela aba) */
   flash: string | null;
   cache: Map<string, Loaded>;
@@ -102,6 +111,50 @@ export default function Navigator(p: Props) {
   const [open, setOpen] = useState<Set<string>>(new Set());
   const [filterRaw, setFilter] = useState("");
   const [kindF, setKindF] = useState<KindF>("all");
+  // recolher durante a busca: o filtro abre tudo que tem resultado; aqui fica o que o usuário fechou
+  const [fShut, setFShut] = useState<Set<string>>(new Set());
+  useEffect(() => setFShut(new Set()), [filterRaw]);
+  const toggleF = useCallback((k: string) => setFShut((s) => {
+    const n = new Set(s);
+    if (n.has(k)) n.delete(k); else n.add(k);
+    return n;
+  }), []);
+  const fstore = useFolders();
+  // menu da pasta, diálogo de criar/editar pasta e de mover conexão
+  const [fMenu, setFMenu] = useState<{ path: string; at: { x: number; y: number } } | null>(null);
+  const [fDlg, setFDlg] = useState<{ old: string | null } | null>(null);
+  const [moveConn, setMoveConn] = useState<ConnectionConfig | null>(null);
+  // grava a pasta nas conexões (renomear/apagar pasta, mover conexão)
+  const setConnFolders = async (changes: { c: ConnectionConfig; folder: string | null }[]) => {
+    try {
+      for (const { c, folder } of changes) if ((c.folder ?? null) !== folder) await api.saveConnection({ ...c, folder });
+      p.onConnChanged?.();
+    } catch (e) { p.onError(e); }
+  };
+  const inFolder = (c: ConnectionConfig, path: string) => c.folder === path || (c.folder ?? "").startsWith(path + "/");
+  const saveFolder = (old: string | null, name: string, color: string) => {
+    putFolder("conn", name, color, old ?? undefined);
+    if (old && old !== name) {
+      void setConnFolders(p.conns.filter((c) => inFolder(c, old)).map((c) => ({ c, folder: name + (c.folder ?? "").slice(old.length) })));
+    }
+    setFDlg(null);
+  };
+  const deleteFolder = async (path: string) => {
+    const n = p.conns.filter((c) => inFolder(c, path)).length;
+    if (n && !(await ask(t.fldDeleteAsk.replace("{0}", path).replace("{1}", String(n))))) return;
+    dropFolder("conn", path);
+    void setConnFolders(p.conns.filter((c) => inFolder(c, path)).map((c) => ({ c, folder: null })));
+  };
+  // pastas de conexões recolhidas (lembradas entre sessões)
+  const [shutFolders, setShutFolders] = useState<Set<string>>(() => {
+    try { return new Set(JSON.parse(localStorage.getItem("navShutFolders") ?? "[]") as string[]); } catch { return new Set(); }
+  });
+  const toggleFolder = (k: string) => setShutFolders((s) => {
+    const n = new Set(s);
+    if (n.has(k)) n.delete(k); else n.add(k);
+    localStorage.setItem("navShutFolders", JSON.stringify([...n]));
+    return n;
+  });
   const [editFilter, setEditFilter] = useState<ConnectionConfig | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [objDlg, setObjDlg] = useState<ObjTarget | null>(null);
@@ -190,26 +243,56 @@ export default function Navigator(p: Props) {
   // agrupa por pasta, como o "Database Navigator" do DBeaver; `/` aninha (N1:
   // "Testes/MySQL" fica dentro de "Testes", igual às pastas importadas do DBeaver)
   const groups = new Map<string, FolderNode>();
-  for (const c of [...p.conns].sort((a, b) => a.name.localeCompare(b.name))) {
-    if (filter && !c.name.toLowerCase().includes(filter) && !hits.has(c.id)) continue;
-    const parts = (c.folder ?? "").split("/").map((s) => s.trim()).filter(Boolean);
+  const folderNode = (path: string): FolderNode => {
+    const parts = path.split("/").map((s) => s.trim()).filter(Boolean);
     const top = parts[0] ?? "";
     let node: FolderNode | undefined = groups.get(top);
-    if (!node) groups.set(top, (node = { name: top, conns: [], kids: new Map() }));
+    if (!node) groups.set(top, (node = { name: top, path: top, conns: [], kids: new Map() }));
     for (const name of parts.slice(1)) {
       let k: FolderNode | undefined = node.kids.get(name);
-      if (!k) node.kids.set(name, (k = { name, conns: [], kids: new Map() }));
+      if (!k) node.kids.set(name, (k = { name, path: `${node.path}/${name}`, conns: [], kids: new Map() }));
       node = k;
     }
-    node.conns.push(c);
+    return node;
+  };
+  folderNode(""); // sem pasta (raiz) sempre primeiro
+  // pastas criadas sem conexão ainda aparecem (vazias)
+  if (!filter) for (const name of Object.keys(fstore.conn)) folderNode(name);
+  for (const c of [...p.conns].sort((a, b) => a.name.localeCompare(b.name))) {
+    if (filter && !c.name.toLowerCase().includes(filter) && !hits.has(c.id)) continue;
+    folderNode(c.folder ?? "").conns.push(c);
   }
-  const renderFolder = (f: FolderNode, key: string, depth: number): React.ReactNode => (
-    <div key={key} className={depth ? "folder-sub" : undefined}>
-      {f.name && <div className="folder">{"\uf07b"} {f.name}</div>}
-      {f.conns.map((c) => <ConnNode key={c.id} c={c} {...p} onReset={reset} onFilterEdit={setEditFilter} />)}
-      {[...f.kids.values()].sort((a, b) => a.name.localeCompare(b.name)).map((k) => renderFolder(k, `${key}/${k.name}`, depth + 1))}
-    </div>
-  );
+  // pastas: sem pasta primeiro, depois por nome
+  const rootList = [...groups.values()].sort((a, b) => (a.name ? 1 : 0) - (b.name ? 1 : 0) || a.name.localeCompare(b.name));
+  const allFolders = [...new Set([...Object.keys(fstore.conn), ...p.conns.map((c) => c.folder ?? "").filter(Boolean)])].sort();
+  // pasta de conexões: cabeçalho como nó da árvore (seta, ícone, nome, quantas conexões); recolhível
+  const countConns = (f: FolderNode): number => f.conns.length + [...f.kids.values()].reduce((n, k) => n + countConns(k), 0);
+  const renderFolder = (f: FolderNode, key: string, depth: number): React.ReactNode => {
+    const shut = !!f.name && (filter ? fShut.has("folder:" + key) : shutFolders.has(key));
+    return (
+      <div key={key} className={depth ? "folder-sub" : undefined}>
+        {f.name && (
+          <div className={"node folder-node" + (fMenu?.path === f.path ? " sel" : "")} title={t.navFolderHint} onClick={() => (filter ? toggleF("folder:" + key) : toggleFolder(key))}
+            style={fstore.conn[f.path]?.color ? { ["--fc" as string]: fstore.conn[f.path].color } : undefined}
+            onContextMenu={(e) => { e.preventDefault(); setFMenu({ path: f.path, at: { x: e.clientX, y: e.clientY } }); }}>
+            <span className="caret clickable">{shut ? "\uf105" : "\uf107"}</span>
+            <span className="folder-ic">{shut ? "\uf07b" : "\uf07c"}</span>
+            <span className="name">{f.name}</span>
+            <span className="muted small folder-count">{countConns(f)}</span>
+            <button className="icon more" title={t.options}
+              onClick={(e) => { e.stopPropagation(); const r = e.currentTarget.getBoundingClientRect(); setFMenu({ path: f.path, at: { x: r.left, y: r.bottom + 2 } }); }}>{"\uf141"}</button>
+          </div>
+        )}
+        {!shut && (
+          <div className={f.name ? "folder-kids" : undefined}
+            style={f.name && fstore.conn[f.path]?.color ? { borderLeftColor: fstore.conn[f.path].color } : undefined}>
+            {f.conns.map((c) => <ConnNode key={c.id} c={c} {...p} onReset={reset} onFilterEdit={setEditFilter} onMove={setMoveConn} />)}
+            {[...f.kids.values()].sort((a, b) => a.name.localeCompare(b.name)).map((k) => renderFolder(k, `${key}/${k.name}`, depth + 1))}
+          </div>
+        )}
+      </div>
+    );
+  };
 
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const toggleConn = useCallback((id: string) => setCollapsed((s) => {
@@ -286,7 +369,7 @@ export default function Navigator(p: Props) {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dbHits]);
-  const tree: Tree = { kindF, cache, open, load, toggle, filter, hits, actions: p, openObj: setObjDlg, collapsed, toggleConn, copyTable: (conn, path) => setCopySrc({ conn, path }), flash, openObjs: p.openObjs ?? new Map() };
+  const tree: Tree = { kindF, fShut, toggleF, cache, open, load, toggle, filter, hits, actions: p, openObj: setObjDlg, collapsed, toggleConn, copyTable: (conn, path) => setCopySrc({ conn, path }), flash, openObjs: p.openObjs ?? new Map(), busyObjs: p.busyObjs ?? new Set() };
 
   // depois de executar: recarrega só os nós afetados que já foram carregados
   const objDone = (o: ObjTarget) => {
@@ -321,6 +404,7 @@ export default function Navigator(p: Props) {
           <span>
             <button className="icon" title={t.collapseAll} disabled={p.connected.size === 0} onClick={collapseAll}>{"\uf066"}</button>
             <button className="icon" title={t.settings} onClick={() => setShowSettings(true)}>{"\uf013"}</button>
+            <button className="icon" title={t.fldNew} onClick={() => setFDlg({ old: null })}>{"\u{F0257}"}</button>
             <button className="icon" title={t.importDbeaver} onClick={p.onImport}>{"\uf019"}</button>
             <button className="icon" title={t.newConnection} onClick={p.onNew}>{"\uf067"}</button>
           </span>
@@ -351,8 +435,22 @@ export default function Navigator(p: Props) {
             <button onClick={p.onImport}>{"\uf019"} {t.importDbeaver}</button>
           </div>
         )}
-        {[...groups.values()].map((f) => renderFolder(f, f.name, 0))}
+        {rootList.map((f) => renderFolder(f, f.name, 0))}
       </div>
+      {fMenu && (
+        <ConnMenu at={fMenu.at} onClose={() => setFMenu(null)} items={[
+          { label: t.fldEdit, icon: "\uf044", run: () => setFDlg({ old: fMenu.path }) },
+          { label: t.fldDelete, icon: "\uf1f8", danger: true, sep: true, run: () => void deleteFolder(fMenu.path) },
+        ]} />
+      )}
+      {fDlg && (
+        <FolderDialog initial={fDlg.old ? { name: fDlg.old, color: fstore.conn[fDlg.old]?.color ?? "" } : null}
+          taken={allFolders} onClose={() => setFDlg(null)} onSave={(n, col) => saveFolder(fDlg.old, n, col)} />
+      )}
+      {moveConn && (
+        <MoveDialog what={moveConn.name} folders={allFolders} current={moveConn.folder ?? ""} onClose={() => setMoveConn(null)}
+          onMove={(v) => { void setConnFolders([{ c: moveConn, folder: v || null }]); setMoveConn(null); }} />
+      )}
       {showSettings && <SettingsDialog conns={p.conns} onConnsChanged={p.onConnChanged} onClose={() => setShowSettings(false)} />}
       {editFilter && (
         <SchemaFilterDialog conn={editFilter} onClose={() => setEditFilter(null)} onSave={(v) => saveFilter(editFilter, v)} />
@@ -370,10 +468,10 @@ export default function Navigator(p: Props) {
 }
 
 /** pasta de conexões: subpastas (`Pai/Filha`) e as conexões dela */
-interface FolderNode { name: string; conns: ConnectionConfig[]; kids: Map<string, FolderNode> }
+interface FolderNode { name: string; path: string; conns: ConnectionConfig[]; kids: Map<string, FolderNode> }
 
-function ConnNode({ c, onReset, onFilterEdit, ...p }: Props & {
-  c: ConnectionConfig; onReset(id: string, keepOpen?: boolean): void; onFilterEdit(c: ConnectionConfig): void;
+function ConnNode({ c, onReset, onFilterEdit, onMove, ...p }: Props & {
+  c: ConnectionConfig; onReset(id: string, keepOpen?: boolean): void; onFilterEdit(c: ConnectionConfig): void; onMove(c: ConnectionConfig): void;
 }) {
   const tree = useTree();
   const favs = useFavorites()[c.id] ?? [];
@@ -390,7 +488,7 @@ function ConnNode({ c, onReset, onFilterEdit, ...p }: Props & {
   const openMenu = (r: DOMRect) => setMenu(menu ? null : { x: r.left, y: r.bottom + 2 });
 
   // com filtro ativo, conexão recolhida volta a mostrar os resultados
-  const open = !tree.collapsed.has(c.id) || !!tree.filter;
+  const open = tree.filter ? !tree.fShut.has(c.id) : !tree.collapsed.has(c.id);
 
   // ao desconectar, a próxima conexão recarrega a árvore do zero
   useEffect(() => { if (!on) onReset(c.id); }, [on, c.id, onReset]);
@@ -400,13 +498,13 @@ function ConnNode({ c, onReset, onFilterEdit, ...p }: Props & {
       <div
         className={"node conn" + (p.selected === c.id ? " sel" : "") + (tree.flash === c.id ? " reveal" : "")}
         data-key={c.id}
-        onClick={() => { p.onSelect(c.id); if (on) tree.toggleConn(c.id); }}
+        onClick={() => { p.onSelect(c.id); if (on) { if (tree.filter) tree.toggleF(c.id); else tree.toggleConn(c.id); } }}
         onDoubleClick={() => { if (!on && !busy) p.onToggleConnect(c); }}
         onContextMenu={(e) => { e.preventDefault(); p.onSelect(c.id); setMenu({ x: e.clientX, y: e.clientY }); }}
         title={title}
       >
         <span className={"caret" + (on ? " clickable" : "")} title={on ? (open ? t.collapse : t.expand) : undefined}
-          onClick={(e) => { if (!on) return; e.stopPropagation(); tree.toggleConn(c.id); }}>
+          onClick={(e) => { if (!on) return; e.stopPropagation(); if (tree.filter) tree.toggleF(c.id); else tree.toggleConn(c.id); }}>
           {on ? (open ? "\uf107" : "\uf105") : " "}
         </span>
         {busy
@@ -434,6 +532,7 @@ function ConnNode({ c, onReset, onFilterEdit, ...p }: Props & {
           ...(on && ddlSupported(c.driver) && c.driver !== "sqlite"
             ? [{ label: t.objNewSchema, icon: "\uf067", run: () => tree.openObj({ conn: c, action: "createSchema", schema: null, base: [] }) }] : []),
           { label: t.navSchemaFilter, icon: "\uf0b0", run: () => onFilterEdit(c) },
+          { label: t.fldMoveTo, icon: "\uf07b", run: () => onMove(c) },
           { label: t.edit, icon: "\uf044", run: () => p.onEdit(c) },
           { label: t.remove, icon: "\uf1f8", danger: true, sep: true, run: () => p.onRemove(c) },
         ]} />
@@ -522,7 +621,7 @@ function ObjectTree({ conn, path, depth, shown }: { conn: ConnectionConfig; path
         // filtro por tipo: esconde as pastas de categoria que não são do tipo escolhido
         if (tree.kindF !== "all" && o.kind === "folder" && CAT_FOLDERS.has(o.name) && !KIND_FOLDERS[tree.kindF].includes(o.name)) return null;
         // com filtro, ramos que contêm resultado ficam abertos
-        const isOpen = tree.open.has(ok) || (!!filter && hit);
+        const isOpen = filter && hit ? !tree.fShut.has(ok) : tree.open.has(ok);
         const isData = o.kind === "table" || o.kind === "view";
         const isEntity = isData && isEntityPath(p) && !!actions.onOpenEntity;
         const hasDdl = ["table", "view", "function", "procedure", "sequence"].includes(o.kind);
@@ -537,7 +636,9 @@ function ObjectTree({ conn, path, depth, shown }: { conn: ConnectionConfig; path
                 // tabela/view: um clique abre os dados numa aba; o resto expande. Expandir tabela só pelo ">"
                 if (isEntity && settings().tableClick === "entity") actions.onOpenEntity!(conn, p);
                 else if (isData) actions.onViewData(conn, p);
-                else if (o.has_children) tree.toggle(ok);
+                else if (o.has_children) { if (filter && hit) tree.toggleF(ok); else tree.toggle(ok); }
+                // função, procedure, sequência: um clique abre o código (DDL)
+                else if (hasDdl) actions.onDdl(conn, p);
               }}
               onContextMenu={(e) => {
                 if (!hasMenu) return;
@@ -546,13 +647,14 @@ function ObjectTree({ conn, path, depth, shown }: { conn: ConnectionConfig; path
               }}
             >
               <span className={"caret" + (o.has_children ? " clickable" : "")}
-                onClick={(e) => { if (!o.has_children) return; e.stopPropagation(); tree.toggle(ok); }}>
+                onClick={(e) => { if (!o.has_children) return; e.stopPropagation(); if (filter && hit) tree.toggleF(ok); else tree.toggle(ok); }}>
                 {o.has_children ? (isOpen ? "\uf107" : "\uf105") : " "}
               </span>
               <span className="kind">{KIND_ICON[o.kind] ?? "\uf15b"}</span>
               <span className="name"><Highlight text={label(o)} filter={filter} /></span>
               {isData && isFavorite(favs, conn.id, p) && <span className="fav-star small" title={t.favOn}>{"\uf005"}</span>}
               {o.detail && <span className="muted small detail">{o.detail}</span>}
+              {tree.busyObjs.has(ok) && <span className="node-busy" title={t.ddlLoading}><Spinner size={12} /></span>}
               {tree.openObjs.has(ok) && (
                 <span className={"open-dot" + (tree.openObjs.get(ok) ? " cur" : "")} title={t.navOpenInTab} />
               )}

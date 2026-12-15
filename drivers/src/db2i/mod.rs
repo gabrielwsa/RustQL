@@ -290,7 +290,25 @@ impl Session for Db2iSession {
                                 lit(s),
                                 lit(&spec)
                             );
-                            out.push(self.lines(&sql).await?);
+                            let body = self.lines(&sql).await?;
+                            if !body.trim().is_empty() {
+                                out.push(body);
+                                continue;
+                            }
+                            // rotina externa (RPG, CL, COBOL...): não há código SQL; mostra o programa
+                            let sql = format!(
+                                "SELECT COALESCE(EXTERNAL_LANGUAGE, ''), COALESCE(EXTERNAL_NAME, '') FROM QSYS2.SYSROUTINES \
+                                 WHERE SPECIFIC_SCHEMA = {} AND SPECIFIC_NAME = {}",
+                                lit(s),
+                                lit(&spec)
+                            );
+                            let info = self.names(&sql).await?;
+                            let (lang, ext) = info.into_iter().next().map(|(l, e)| (l, e.unwrap_or_default())).unwrap_or_default();
+                            out.push(format!(
+                                "-- {kind} {s}.{r} ({spec}): sem código SQL no catálogo\n-- rotina externa{}{}",
+                                if lang.trim().is_empty() { String::new() } else { format!(" {}", lang.trim()) },
+                                if ext.trim().is_empty() { String::new() } else { format!(", programa {}", ext.trim()) }
+                            ));
                         }
                     }
                 }

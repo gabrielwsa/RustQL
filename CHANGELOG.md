@@ -6,6 +6,44 @@ Uma seção por versão, a mais nova em cima: "## X.Y.Z - AAAA-MM-DD", depois "#
 Ver novidades) e o release do GitHub usa a seção da versão como notas.
 -->
 
+## 0.1.38 - 2026-12-15
+
+### pt
+#### Pastas para conexões e scripts
+- crie pastas com nome e cor para organizar conexões e scripts (botão de pasta no topo de cada painel)
+- "Mover para pasta..." no menu de cada conexão e script; excluir uma pasta só tira os itens dela, nada é apagado
+#### Ctrl+K encontra funções e procedures
+- a busca rápida também lista funções e procedures; Enter abre o código
+#### Indicador ao abrir código
+- ao abrir o código de uma função, procedure ou objeto aparece um indicador de carregamento na árvore e na barra de status
+- cliques repetidos no mesmo objeto enquanto carrega não fazem outra consulta
+#### Rotinas externas no IBM i
+- funções e procedures em RPG/CL sem código SQL mostram a linguagem e o programa em vez de uma aba vazia
+
+### es
+#### Carpetas para conexiones y scripts
+- cree carpetas con nombre y color para organizar conexiones y scripts (botón de carpeta arriba de cada panel)
+- "Mover a carpeta..." en el menú de cada conexión y script; eliminar una carpeta solo saca sus elementos, nada se borra
+#### Ctrl+K encuentra funciones y procedimientos
+- la búsqueda rápida también lista funciones y procedimientos; Enter abre el código
+#### Indicador al abrir código
+- al abrir el código de una función, procedimiento u objeto aparece un indicador de carga en el árbol y en la barra de estado
+- los clics repetidos en el mismo objeto mientras carga no hacen otra consulta
+#### Rutinas externas en IBM i
+- las funciones y procedimientos en RPG/CL sin código SQL muestran el lenguaje y el programa en vez de una pestaña vacía
+
+### en
+#### Folders for connections and scripts
+- create named, colored folders to organize connections and scripts (folder button at the top of each panel)
+- "Move to folder..." in every connection and script menu; deleting a folder only moves its items out, nothing is deleted
+#### Ctrl+K finds functions and procedures
+- quick search also lists functions and procedures; Enter opens their code
+#### Indicator while opening code
+- opening the code of a function, procedure or object shows a loading indicator in the tree and the status bar
+- repeated clicks on the same object while it loads don't run another query
+#### External routines on IBM i
+- RPG/CL functions and procedures without SQL code show their language and program instead of an empty tab
+
 ## 0.1.37 - 2026-12-15
 
 ### pt

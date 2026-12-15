@@ -151,6 +151,67 @@ fn catalog_sql(driver: DriverKind, q: &str, schema: Option<&str>, limit: usize, 
     })
 }
 
+/// SQL das rotinas (funções e procedures): (schema, nome, F/P[, banco]). O nome é o mesmo
+/// do nó da árvore (no PostgreSQL, com os argumentos). SQLite não tem rotinas.
+fn routine_sql(driver: DriverKind, q: &str, schema: Option<&str>, limit: usize, filter: &SchemaFilter) -> Option<String> {
+    if q.is_empty() && schema.is_none() {
+        return None;
+    }
+    let my = matches!(driver, DriverKind::MySql | DriverKind::MariaDb);
+    let sch = |col: &str| match schema {
+        Some(sc) => {
+            let mut v = sc.to_uppercase().replace('\'', "''");
+            if my {
+                v = v.replace('\\', "\\\\");
+            }
+            format!(" AND UPPER({col}) = '{v}'")
+        }
+        None => String::new(),
+    };
+    Some(match driver {
+        DriverKind::Postgres => format!(
+            "SELECT n.nspname, p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')', \
+             CASE WHEN p.prokind = 'p' THEN 'P' ELSE 'F' END \
+             FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
+             WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') AND p.prokind IN ('f', 'p') AND {}{} \
+             ORDER BY length(p.proname), p.proname LIMIT {limit}",
+            cond(q, || like_any("p.proname", q, driver, "ILIKE")),
+            sch("n.nspname")
+        ),
+        DriverKind::MySql | DriverKind::MariaDb => format!(
+            "SELECT routine_schema, routine_name, CASE WHEN routine_type = 'PROCEDURE' THEN 'P' ELSE 'F' END \
+             FROM information_schema.routines \
+             WHERE routine_schema NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys') AND {}{} \
+             ORDER BY LENGTH(routine_name), routine_name LIMIT {limit}",
+            cond(q, || like_any("LOWER(routine_name)", &q.to_lowercase(), driver, "LIKE")),
+            sch("routine_schema")
+        ),
+        DriverKind::Db2i => {
+            let p = like(&q.to_uppercase(), driver);
+            let libs = filter
+                .sql_condition("ROUTINE_SCHEMA")
+                .unwrap_or_else(|| "ROUTINE_SCHEMA NOT LIKE 'Q%' AND ROUTINE_SCHEMA NOT LIKE 'SYS%'".into());
+            format!(
+                "SELECT DISTINCT ROUTINE_SCHEMA, ROUTINE_NAME, CASE WHEN ROUTINE_TYPE = 'FUNCTION' THEN 'F' ELSE 'P' END, \
+                 LENGTH(ROUTINE_NAME) FROM QSYS2.SYSROUTINES \
+                 WHERE {libs} AND {}{} \
+                 ORDER BY LENGTH(ROUTINE_NAME), ROUTINE_NAME FETCH FIRST {limit} ROWS ONLY",
+                cond(q, || format!("ROUTINE_NAME LIKE {p}")),
+                sch("ROUTINE_SCHEMA")
+            )
+        }
+        DriverKind::MsSql => format!(
+            "SELECT TOP {limit} s.name, o.name, CASE WHEN o.type IN ('P', 'PC', 'X') THEN 'P' ELSE 'F' END, DB_NAME() \
+             FROM sys.objects o JOIN sys.schemas s ON s.schema_id = o.schema_id \
+             WHERE o.type IN ('P', 'PC', 'X', 'FN', 'IF', 'TF', 'FS', 'FT', 'AF') AND o.is_ms_shipped = 0 AND {}{} \
+             ORDER BY LEN(o.name), o.name",
+            cond(q, || format!("o.name LIKE {}", like(q, driver))),
+            sch("s.name")
+        ),
+        _ => return None,
+    })
+}
+
 /// Caminho do navegador do resultado. SQL Server: com o banco da conexão na frente
 /// (`[banco, schema, pasta, objeto]`, o nó do banco na árvore, N6).
 fn hit_path(driver: DriverKind, schema: &Option<String>, folder: &str, obj: &str, db: Option<String>) -> Vec<String> {
@@ -197,7 +258,17 @@ pub async fn search_objects(state: tauri::State<'_, AppState>, query: String, li
             // sessão ocupada (consulta rodando): espera um pouco antes de pular
             let Ok(mut s) = tokio::time::timeout(Duration::from_secs(2), sess.lock()).await else { return Err(name) };
             match tokio::time::timeout(Duration::from_secs(20), s.execute(&sql, Some(limit))).await {
-                Ok(Ok(r)) => Ok((id, name, driver, r)),
+                Ok(Ok(mut r)) => {
+                    // funções e procedures: segunda consulta; falha aqui não derruba as tabelas
+                    if let Some(rsql) = routine_sql(driver, &q, sc.as_deref(), limit, &filter) {
+                        match tokio::time::timeout(Duration::from_secs(10), s.execute(&rsql, Some(limit))).await {
+                            Ok(Ok(rr)) => r.rows.extend(rr.rows),
+                            Ok(Err(e)) => crate::applog::line(&format!("busca Ctrl+K (rotinas) em {name}: {e}")),
+                            Err(_) => crate::applog::line(&format!("busca Ctrl+K (rotinas) em {name}: tempo esgotado")),
+                        }
+                    }
+                    Ok((id, name, driver, r))
+                }
                 Ok(Err(e)) => {
                     crate::applog::line(&format!("busca Ctrl+K em {name}: {e}"));
                     Err(name)
@@ -215,10 +286,20 @@ pub async fn search_objects(state: tauri::State<'_, AppState>, query: String, li
                 for row in r.rows {
                     let schema = text(row.first());
                     let Some(obj) = text(row.get(1)) else { continue };
-                    let view = text(row.get(2)).as_deref() == Some("V");
-                    let folder = if view { "views" } else { "tables" };
-                    let path = hit_path(driver, &schema, folder, &obj, text(row.get(3)));
-                    out.hits.push(Hit { conn_id: id, conn_name: name.clone(), path, kind: if view { "view" } else { "table" }, schema, name: obj });
+                    let (folder, kind) = match text(row.get(2)).as_deref() {
+                        Some("V") => ("views", "view"),
+                        Some("F") => ("functions", "function"),
+                        Some("P") => ("procedures", "procedure"),
+                        _ => ("tables", "table"),
+                    };
+                    // banco (SQL Server) só quando a 4ª coluna é texto (no Db2 é o comprimento do nome)
+                    let db = if driver == DriverKind::MsSql { text(row.get(3)) } else { None };
+                    let path = hit_path(driver, &schema, folder, &obj, db);
+                    // mesma rotina com várias assinaturas (Db2): uma só
+                    if out.hits.iter().any(|h| h.conn_id == id && h.path == path) {
+                        continue;
+                    }
+                    out.hits.push(Hit { conn_id: id, conn_name: name.clone(), path, kind, schema, name: obj });
                 }
             }
             Err(name) => out.skipped.push(name),
@@ -313,6 +394,12 @@ mod tests {
         assert!(pg.contains("UPPER(table_schema) = 'A_B'"), "{pg}");
         assert!(catalog_sql(DriverKind::Db2i, "x", Some("o'k"), 10, &none).unwrap().contains("= 'O''K'"));
         assert!(catalog_sql(DriverKind::MsSql, "x", Some("dbo"), 10, &none).unwrap().contains("UPPER(s.name) = 'DBO'"));
+        // rotinas: Db2 (SYSROUTINES com o filtro de bibliotecas), PG com assinatura, nada no SQLite
+        let r = routine_sql(DriverKind::Db2i, "CALC", Some("gxdb"), 10, &none).unwrap();
+        assert!(r.contains("QSYS2.SYSROUTINES") && r.contains("ROUTINE_NAME LIKE '%CALC%'") && r.contains("UPPER(ROUTINE_SCHEMA) = 'GXDB'"), "{r}");
+        assert!(routine_sql(DriverKind::Postgres, "f", None, 10, &none).unwrap().contains("pg_get_function_identity_arguments"));
+        assert!(routine_sql(DriverKind::Sqlite, "f", None, 10, &none).is_none());
+        assert!(routine_sql(DriverKind::MsSql, "f", None, 10, &none).unwrap().contains("'P', 'PC', 'X'"));
         assert!(catalog_sql(DriverKind::ClickHouse, "x", None, 10, &none).is_none());
     }
 }

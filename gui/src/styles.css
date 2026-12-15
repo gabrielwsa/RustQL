@@ -202,6 +202,8 @@ input[type="checkbox"]:checked::after { content: ""; width: 7px; height: 7px; ba
 .connecting { color: var(--test); }
 .spinner { display: inline-block; flex: none; vertical-align: -2px; transform-origin: 50% 50%; overflow: visible; }
 .connecting { display: inline-flex; align-items: center; gap: 6px; }
+/* árvore: código do objeto sendo carregado */
+.node .node-busy { display: inline-flex; align-items: center; flex: none; margin-left: 6px; }
 /* linha da conexão: mais alta que os nós da árvore */
 .node.conn { padding: 7px 8px 7px 9px; font-size: var(--ui-font, 14px); gap: 8px; }
 .node.conn .small { font-size: calc(var(--ui-font, 14px) - 1px); }
@@ -916,3 +918,12 @@ body.resizing-h, body.resizing-h * { cursor: col-resize !important; user-select:
 /* aba ativa "acima" das outras: sombra para os lados e para cima */
 .tabs .tab.active { z-index: 2; }
 .tabs .tab.active::after { content: ""; position: absolute; inset: 0 0 0 0; pointer-events: none; box-shadow: 10px 0 12px -6px #000000f0, -10px 0 12px -6px #000000f0, 0 -4px 12px #000000c0; clip-path: inset(-16px -16px 0 -16px); }
+/* pastas (navegador e Scripts): nó com seta, ícone na cor da pasta e contagem; itens recuados com guia */
+.folder-node { color: var(--fg); font-weight: 600; }
+.folder-node .folder-ic { color: var(--fc, var(--test)); flex: none; }
+.folder-node .folder-count { margin-left: auto; padding-right: 4px; font-weight: 400; }
+.folder-node .more { opacity: 0; }
+.folder-node:hover .more, .folder-node.sel .more { opacity: 1; }
+.folder-kids { margin-left: 14px; border-left: 1px solid var(--line); }
+.fld-cap { font-size: calc(var(--ui-font, 14px) - 1px); color: var(--muted); margin-bottom: -4px; }
+.fld-colors { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }

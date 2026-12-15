@@ -9,7 +9,7 @@ export interface Hit {
   conn_id: string;
   conn_name: string;
   path: string[];
-  kind: "table" | "view";
+  kind: "table" | "view" | "function" | "procedure";
   schema: string | null;
   name: string;
 }
@@ -27,6 +27,8 @@ interface Col { name: string; detail?: string | null }
 type Preview = { cols: Col[] } | { err: true } | null;
 
 const MAX_COLS = 14;
+const KIND_IC: Record<Hit["kind"], string> = { table: "\uf0ce", view: "\uf06e", function: "\uf121", procedure: "\uf121" };
+const isRoutine = (h: Hit) => h.kind === "function" || h.kind === "procedure";
 const hitKey = (h: Hit) => `${h.conn_id}|${h.path.join("|")}`;
 
 /** nome com o trecho digitado destacado (sem diferenciar maiúsculas) */
@@ -76,7 +78,7 @@ export default function QuickOpen({ connectedCount, conns, onOpen, onClose }: Pr
   // prévia das colunas da selecionada (do cache do autocomplete; senão, do banco)
   const cur = hits[sel];
   useEffect(() => {
-    if (!cur) { setPreview(null); return; }
+    if (!cur || isRoutine(cur)) { setPreview(null); return; }
     const k = hitKey(cur);
     const got = cols.current.get(k);
     if (got) { setPreview({ cols: got }); return; }
@@ -138,7 +140,7 @@ export default function QuickOpen({ connectedCount, conns, onOpen, onClose }: Pr
             {hits.map((h, i) => (
               <div key={hitKey(h)} className={"qo-item" + (i === sel ? " sel" : "")}
                 onMouseMove={() => setSel(i)} onClick={(e) => onOpen(h, e.altKey || e.shiftKey)}>
-                <span className="kind">{h.kind === "view" ? "\uf06e" : "\uf0ce"}</span>
+                <span className="kind">{KIND_IC[h.kind]}</span>
                 <span className="qo-name">
                   {h.schema && <span className="muted">{h.schema}.</span>}
                   <Marked text={h.name} part={q.trim()} />
@@ -151,10 +153,11 @@ export default function QuickOpen({ connectedCount, conns, onOpen, onClose }: Pr
             <div className="qo-preview">
               <div className="qo-pv-title">{cur.name}</div>
               <div className="qo-pv-sub muted">
-                {cur.kind === "view" ? t.qoView : t.qoTable}
-                {preview && "cols" in preview && <> · {t.qoCols.replace("{0}", String(preview.cols.length))}</>}
+                {cur.kind === "view" ? t.qoView : cur.kind === "function" ? t.qoFunction : cur.kind === "procedure" ? t.qoProcedure : t.qoTable}
+                {!isRoutine(cur) && preview && "cols" in preview && <> · {t.qoCols.replace("{0}", String(preview.cols.length))}</>}
               </div>
-              {!preview && <div className="qo-pv-wait"><Spinner size={12} /></div>}
+              {isRoutine(cur) && <div className="muted">{t.qoRoutineHint}</div>}
+              {!isRoutine(cur) && !preview && <div className="qo-pv-wait"><Spinner size={12} /></div>}
               {preview && "err" in preview && <div className="muted">{t.qoColsErr}</div>}
               {preview && "cols" in preview && (
                 <div className="qo-pv-cols">

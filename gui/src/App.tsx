@@ -28,6 +28,7 @@ import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { ProfileDot } from "./components/ProfileEditor";
 import { toast } from "./components/Toast";
 import { splitPath } from "./objects/api";
+import Spinner from "./components/Spinner";
 import { loadSession, saveSession } from "./session";
 
 interface ScriptTab { id: number; title: string; connId: string | null; text: string; savedText: string; path?: string; autorun: boolean; entity?: string[]; dataOf?: string; data?: { path: string[]; where: string; orderBy: string }; erd?: { base: string[]; focus: string[] | null } }
@@ -425,11 +426,24 @@ export default function App() {
     return () => { window.removeEventListener("rustql:open-data", h); window.removeEventListener("rustql:open-object", o); };
   }, [conns]);
 
+  // código (DDL) sendo carregado: chave conexão + caminho -> nome. Indicador na árvore e na barra de status;
+  // clique repetido no mesmo objeto enquanto carrega não dispara outra consulta
+  const ddlRun = useRef(new Map<string, string>());
+  const [ddlBusy, setDdlBusy] = useState<Map<string, string>>(new Map());
   const showDdl = async (c: ConnectionConfig, path: string[]) => {
+    const k = [c.id, ...path].join("\u0000");
+    if (ddlRun.current.has(k)) return;
+    ddlRun.current.set(k, path[path.length - 1]);
+    setDdlBusy(new Map(ddlRun.current));
     try {
       openTab(newTab(c.id, `${path[path.length - 1]} [DDL]`, await api.ddl(c.id, path)));
     } catch (e) { fail(e); }
+    finally {
+      ddlRun.current.delete(k);
+      setDdlBusy(new Map(ddlRun.current));
+    }
   };
+  const busyObjs = useMemo(() => new Set(ddlBusy.keys()), [ddlBusy]);
 
   // atalhos gerais (Configurações > Atalhos); Ctrl+K: busca de tabelas em todas as conexões abertas
   const [quick, setQuick] = useState(false);
@@ -513,6 +527,8 @@ export default function App() {
     const c = conns.find((x) => x.id === h.conn_id);
     if (!c) return;
     setQuick(false);
+    // função/procedure: abre o DDL (código) da rotina
+    if (h.kind === "function" || h.kind === "procedure") { void showDdl(c, h.path); return; }
     const entity = (settings().tableClick === "entity") !== alt;
     if (entity) openEntity(c, h.path); else viewData(c, h.path);
   };
@@ -742,6 +758,7 @@ export default function App() {
           connecting={connecting}
           selected={selected}
           openObjs={openObjs}
+          busyObjs={busyObjs}
           onSelect={setSelected}
           onNew={() => setEditing("new")}
           onImport={importDbeaver}
@@ -861,6 +878,11 @@ export default function App() {
         <footer className="status">
           <span className="status-left">
             {tabConn && <ConnInfo c={tabConn} on={connected.has(tabConn.id)} />}
+            {ddlBusy.size > 0 && (
+              <span className="connecting">
+                <Spinner size={12} /> {t.ddlLoadingOf} {[...ddlBusy.values()].join(", ")}...
+              </span>
+            )}
             <span className={connecting.size ? "connecting" : "err"}>{status}</span>
           </span>
           <span className="status-right">
