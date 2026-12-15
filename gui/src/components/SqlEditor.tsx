@@ -136,8 +136,6 @@ export default function SqlEditor(p: Props) {
 
   const addLog = (sql: string, msg: string, ok: boolean) =>
     set((x) => ({ log: [{ at: new Date().toLocaleTimeString(), sql, msg: ok ? msg : friendlyError(msg), ok }, ...x.log].slice(0, 500), err: ok ? x.err : friendlyError(msg) }));
-  /** fecha a aba Log: mostra o último resultado, ou recolhe o painel */
-  const closeLog = () => set((x) => ({ logClosed: true, panel: x.panel === "log" ? (x.results[x.results.length - 1]?.id ?? "none") : x.panel }));
 
   const fail = (msg: string) => addLog("", msg, false);
 
@@ -445,7 +443,38 @@ export default function SqlEditor(p: Props) {
     v.focus();
   };
 
-  const toggleHistory = () => set((x) => ({ panel: x.panel === "history" ? (x.results[0]?.id ?? (x.logClosed ? "none" : "log")) : "history" }));
+  // painel lateral (Log / Histórico), ao lado do editor e do resultado
+  const [side, setSide] = useState<"log" | "history" | null>(() => (localStorage.getItem("edSide") as "log" | "history" | null) || null);
+  const openSide = (v: "log" | "history" | null) => {
+    setSide(v);
+    if (v) localStorage.setItem("edSide", v); else localStorage.removeItem("edSide");
+  };
+  const toggleSide = (v: "log" | "history") => openSide(side === v ? null : v);
+  const toggleHistory = () => toggleSide("history");
+  const [logQ, setLogQ] = useState("");
+  // erros que entraram no Log desde a última vez que ele ficou aberto
+  const [logSeen, setLogSeen] = useState(s.log.length);
+  useEffect(() => { if (side === "log") setLogSeen(s.log.length); }, [side, s.log.length]);
+  const unseenErr = side === "log" ? 0 : s.log.slice(0, Math.max(0, s.log.length - logSeen)).filter((l) => !l.ok).length;
+  const [sideW, setSideW] = useState(() => Number(localStorage.getItem("edSideW")) || 340);
+  const saveSideW = (w: number) => {
+    const v = Math.round(Math.min(Math.max(w, 240), 700));
+    setSideW(v);
+    localStorage.setItem("edSideW", String(v));
+  };
+  const startSideResize = (e: React.MouseEvent) => {
+    e.preventDefault();
+    const x0 = e.clientX, w0 = sideW;
+    document.body.classList.add("resizing-h");
+    const move = (ev: MouseEvent) => saveSideW(w0 - (ev.clientX - x0));
+    const up = () => {
+      document.body.classList.remove("resizing-h");
+      window.removeEventListener("mousemove", move);
+      window.removeEventListener("mouseup", up);
+    };
+    window.addEventListener("mousemove", move);
+    window.addEventListener("mouseup", up);
+  };
 
   // atalhos (Configurações > Atalhos). Na captura, antes do CodeMirror: no WebKitGTK o Ctrl+Enter inseria uma linha.
   const onKey = (e: React.KeyboardEvent) => {
@@ -496,8 +525,8 @@ export default function SqlEditor(p: Props) {
   useEffect(() => {
     rtabs.current?.querySelector(".res-tab.on")?.scrollIntoView({ block: "nearest", inline: "nearest" });
   }, [panel, s.results.length]);
-  // sem resultados, Log fechado e fora do Histórico: o editor ocupa tudo
-  const collapsed = !active && s.logClosed && panel !== "history";
+  // sem resultado aberto: o editor ocupa tudo
+  const collapsed = !active;
 
   // altura do painel de resultados/log (arrastável; vale para todas as abas)
   const box = useRef<HTMLDivElement>(null);
@@ -554,7 +583,6 @@ export default function SqlEditor(p: Props) {
         <span className="et-seg">
           <button title={withKey(t.edOpen, "editor.open")} onClick={open}><G c={"\uf07c"} dx={-0.2} /></button>
           <button title={withKey(t.edSave, "editor.save")} onClick={() => save(false)}><G c={"\uf0c7"} dx={-0.13} /></button>
-          <button className={panel === "history" ? "on" : ""} title={withKey(t.edHistory, "editor.history")} onClick={toggleHistory}><G c={"\uf1da"} dx={-0.13} /></button>
         </span>
         <span className="et-seg">
           <button disabled={!p.conn || !p.isConnected} title={t.edRefreshMeta} onClick={refreshCompletion}><G c={"\uf021"} dx={-0.13} /></button>
@@ -567,8 +595,19 @@ export default function SqlEditor(p: Props) {
         <ProfileBadge conn={p.conn} />
         {s.busy && <span className="busy-note"><RunInline /></span>}
         {s.path && <span className="muted small path" title={s.path}>{s.path}</span>}
+        {/* painel lateral: Log (com erros não vistos) e Histórico */}
+        <span className="et-side">
+          <button className={side === "log" ? "on" : ""} onClick={() => toggleSide("log")}>
+            {"\uf03a"} {t.log}{unseenErr > 0 && <span className="et-badge">{unseenErr}</span>}
+          </button>
+          <button className={side === "history" ? "on" : ""} title={withKey(t.edHistory, "editor.history")} onClick={toggleHistory}>
+            {"\uf1da"} {t.edHistory}
+          </button>
+        </span>
       </div>
       {runMenu && <CtxMenu x={runMenu.x} y={runMenu.y} onClose={() => setRunMenu(null)} items={runItems()} />}
+      <div className="ed-body">
+      <div className="ed-main">
       <CodeEditor
         value={p.text}
         dialect={p.conn?.driver ?? null}
@@ -587,12 +626,8 @@ export default function SqlEditor(p: Props) {
       />
       {s.err && <ErrStrip msg={s.err} onClose={() => set(() => ({ err: null }))} />}
       {collapsed ? (
-        // tudo fechado: só uma barra fina para reabrir o Log ou o Histórico
-        <div className="panel-tabs result-collapsed">
-          {s.busy && <RunInline onCancel={cancelRun} />}
-          <button onClick={() => set(() => ({ logClosed: false, panel: "log" }))}>{"\uf0d8"} {t.log}</button>
-          <button onClick={() => set(() => ({ panel: "history" }))}>{t.edHistory}</button>
-        </div>
+        // sem resultado: o editor ocupa tudo (executando: barra fina com o tempo e cancelar)
+        s.busy ? <div className="panel-tabs result-collapsed"><RunInline onCancel={cancelRun} /></div> : null
       ) : <>
       <div className="hsplitter" title={t.resizeHint} onMouseDown={startResize}
         onDoubleClick={() => saveResH(null)} />
@@ -619,21 +654,6 @@ export default function SqlEditor(p: Props) {
               <button className="icon close" title={t.edCloseResult} onClick={() => closeResult(r.id)}>{"\uf00d"}</button>
             </span>
           ))}
-          {!s.logClosed && (
-            <span className={"res-tab" + (panel === "log" ? " on" : "") + (s.log[0] && !s.log[0].ok ? " err" : "")} onAuxClick={(e) => e.button === 1 && closeLog()}>
-              <button className={panel === "log" ? "on" : ""} onClick={() => set(() => ({ panel: "log" }))}>
-                <span className="rt-ic">{s.log[0] && !s.log[0].ok ? "\uf071" : "\uf03a"}</span>{t.log}
-                {s.log[0] && !s.log[0].ok && <span className="rt-count">{t.rtError}</span>}
-              </button>
-              <button className="icon close" title={t.edCloseLog} onClick={closeLog}>{"\uf00d"}</button>
-            </span>
-          )}
-          {panel === "history" ? (
-            <span className="res-tab on" onAuxClick={(e) => e.button === 1 && toggleHistory()}>
-              <button className="on"><span className="rt-ic">{"\uf1da"}</span>{t.edHistory}</button>
-              <button className="icon close" title={t.close} onClick={toggleHistory}>{"\uf00d"}</button>
-            </span>
-          ) : <span className="res-tab"><button onClick={() => set(() => ({ panel: "history" }))}><span className="rt-ic">{"\uf1da"}</span>{t.edHistory}</button></span>}
         </div>
         {active?.plan ? (
           <PlanView key={active.id} plan={active.plan} />
@@ -650,30 +670,43 @@ export default function SqlEditor(p: Props) {
             onFetchAll={() => run([active.sql], { tab: active.id }, null)}
             onRefresh={() => run([active.sql], { tab: active.id }, page() /* volta à 1ª página, mesmo depois de Buscar tudo */)}
           />
-        ) : panel === "history" ? (
-          <HistoryPanel version={s.histVersion} onInsert={insertText} onError={fail} />
-        ) : s.log.length === 0 && s.results.length === 0 ? (
-          <p className="muted pad">{t.emptyResult}</p>
-        ) : (
-          <div className="log log-tl">
-            {/* linha do tempo: hora, ok/erro, instrução (clique: seleciona no editor) e resultado */}
-            {s.log.map((l, i) => {
-              const sql = l.sql.replace(/\s+/g, " ").trim();
-              return (
-                <div key={i} className={"le" + (l.ok ? "" : " err") + (sql ? " has-sql" : "")}
-                  onClick={() => sql && selectInEditor(l.sql)} title={sql ? t.logPick : undefined}>
-                  <span className="le-at muted">{l.at}</span>
-                  <span className="le-ic">{l.ok ? "\uf00c" : "\uf00d"}</span>
-                  <span className="le-main">{sql || l.msg}</span>
-                  {sql && l.ok && <span className="le-res muted">{l.msg}</span>}
-                  {sql && !l.ok && <span className="le-msg">{l.msg}</span>}
-                </div>
-              );
-            })}
-          </div>
-        )}
+        ) : null}
       </div>
       </>}
+      </div>
+      {side && (
+        <aside className="ed-side" style={{ width: sideW }}>
+          <div className="sd-resize" title={t.resizeHint} onMouseDown={startSideResize} onDoubleClick={() => saveSideW(340)} />
+          {side === "history" ? (
+            <HistoryPanel version={s.histVersion} onInsert={insertText} onError={fail} />
+          ) : (
+            <>
+              <div className="sd-bar">
+                <input placeholder={t.logFilter} value={logQ} spellCheck={false} onChange={(e) => setLogQ(e.target.value)} />
+                <button className="icon" title={t.logClear} disabled={!s.log.length} onClick={() => set(() => ({ log: [] }))}>{"\uf1f8"}</button>
+              </div>
+              <div className="sd-list">
+                {s.log.length === 0 && <p className="muted pad">{t.emptyResult}</p>}
+                {s.log.filter((l) => !logQ || (l.sql + " " + l.msg).toLowerCase().includes(logQ.toLowerCase())).map((l, i) => {
+                  const sql = l.sql.replace(/\s+/g, " ").trim();
+                  return (
+                    <div key={i} className={"sd-item" + (l.ok ? "" : " err") + (sql ? "" : " plain")}
+                      onClick={() => sql && selectInEditor(l.sql)} title={sql ? `${l.sql.slice(0, 2000)}\n\n${t.logPick}` : undefined}>
+                      <div className="sd-meta">
+                        <span><span className="sd-ic">{l.ok ? "\uf00c" : "\uf00d"}</span> {l.at}</span>
+                        {sql && l.ok && <span>{l.msg}</span>}
+                      </div>
+                      {sql && <div className="sd-sql">{sql}</div>}
+                      {(!sql || !l.ok) && <div className="sd-msg">{l.msg}</div>}
+                    </div>
+                  );
+                })}
+              </div>
+            </>
+          )}
+        </aside>
+      )}
+      </div>
       {vars && <VarsDialog names={vars.names} params={vars.params} onDone={vars.resolve} />}
       {tplOpen && <TemplatesDialog onClose={() => { setTplOpen(false); handle.view?.focus(); }} />}
     </div>
