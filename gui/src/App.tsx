@@ -568,10 +568,14 @@ export default function App() {
   const closeTabs = async (ids: number[]): Promise<boolean> => {
     const gone = new Set(ids);
     // alterações não salvas (texto do script ou edições pendentes no grid): pergunta antes
+    // edições pendentes no grid se perdem de verdade (OK em vermelho); o texto do script volta ao reabrir
     const dirty = tabs.filter((x) => gone.has(x.id) && isDirty(x));
     if (dirty.length) {
-      const names = dirty.slice(0, 5).map((x) => `• ${x.title}`).join("\n") + (dirty.length > 5 ? "\n…" : "");
-      if (!(await ask(`${dirty.length === 1 ? t.tabCloseDirty1 : t.tabCloseDirty.replace("{0}", String(dirty.length))}\n\n${names}`, true))) return false;
+      const lost = dirty.some((x) => gridDirty.has(x.id));
+      const head = dirty.length === 1
+        ? t.tabCloseDirty1.replace("{0}", dirty[0].title)
+        : `${t.tabCloseDirty.replace("{0}", String(dirty.length))}\n${dirty.slice(0, 5).map((x) => `• ${x.title}`).join("\n")}${dirty.length > 5 ? "\n…" : ""}`;
+      if (!(await ask(head, lost))) return false;
     }
     const conIds = [...new Set(tabs.filter((x) => gone.has(x.id) && x.connId).map((x) => x.connId!))];
     for (const cid of conIds) {
