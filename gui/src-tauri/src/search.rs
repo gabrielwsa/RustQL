@@ -65,37 +65,69 @@ fn like_any(col: &str, q: &str, driver: DriverKind, op: &str) -> String {
     format!("({})", parts.join(" OR "))
 }
 
+/// `SCHEMA.NOME` digitado no Ctrl+K: com ponto, a parte antes é o schema exato
+/// e a depois o nome (contém; vazia = todas). Sem ponto: só nome. Aspas de identificador saem.
+fn split_query(q: &str) -> (Option<String>, String) {
+    let clean = |p: &str| p.trim().trim_matches(|c| c == '"' || c == '`' || c == '[' || c == ']').trim().to_string();
+    match q.trim().split_once('.') {
+        Some((sch, name)) if !clean(sch).is_empty() => (Some(clean(sch)), clean(name)),
+        Some((_, name)) => (None, clean(name)),
+        None => (None, clean(q)),
+    }
+}
+
+/// condição LIKE só quando há texto (nome vazio em `GXDB.` lista tudo do schema)
+fn cond(text: &str, f: impl FnOnce() -> String) -> String {
+    if text.is_empty() { "1 = 1".into() } else { f() }
+}
+
 /// SQL que devolve (schema, nome, tipo T/V) para o banco. `filter`: filtro de
-/// schemas/bibliotecas da conexão (o mesmo da árvore).
-fn catalog_sql(driver: DriverKind, q: &str, limit: usize, filter: &SchemaFilter) -> Option<String> {
+/// schemas/bibliotecas da conexão (o mesmo da árvore). `schema`: parte antes do ponto.
+fn catalog_sql(driver: DriverKind, q: &str, schema: Option<&str>, limit: usize, filter: &SchemaFilter) -> Option<String> {
+    // schema digitado: nome exato, sem diferenciar maiúsculas (`GXDB.` não traz GXDBPRUEBA)
+    let my = matches!(driver, DriverKind::MySql | DriverKind::MariaDb);
+    let sch = |col: &str| match schema {
+        Some(sc) => {
+            let mut v = sc.to_uppercase().replace('\'', "''");
+            if my {
+                v = v.replace('\\', "\\\\");
+            }
+            format!(" AND UPPER({col}) = '{v}'")
+        }
+        None => String::new(),
+    };
     Some(match driver {
         DriverKind::Postgres => format!(
             "SELECT table_schema, table_name, CASE WHEN table_type = 'VIEW' THEN 'V' ELSE 'T' END \
              FROM information_schema.tables \
-             WHERE table_schema NOT IN ('pg_catalog', 'information_schema') AND {} \
+             WHERE table_schema NOT IN ('pg_catalog', 'information_schema') AND {}{} \
              ORDER BY length(table_name), table_name LIMIT {limit}",
-            like_any("table_name", q, driver, "ILIKE")
+            cond(q, || like_any("table_name", q, driver, "ILIKE")),
+            sch("table_schema")
         ),
         DriverKind::MySql | DriverKind::MariaDb => format!(
             "SELECT table_schema, table_name, CASE WHEN table_type = 'VIEW' THEN 'V' ELSE 'T' END \
              FROM information_schema.tables \
              WHERE table_schema NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys') \
-             AND {} \
+             AND {}{} \
              ORDER BY LENGTH(table_name), table_name LIMIT {limit}",
             // ESCAPE não pode ficar dentro do LOWER(): padrão já em minúsculas
-            like_any("LOWER(table_name)", &q.to_lowercase(), driver, "LIKE")
+            cond(q, || like_any("LOWER(table_name)", &q.to_lowercase(), driver, "LIKE")),
+            sch("table_schema")
         ),
         DriverKind::Sqlite => format!(
             "SELECT NULL, name, CASE WHEN type = 'view' THEN 'V' ELSE 'T' END FROM sqlite_master \
              WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite!_%' ESCAPE '!' AND {} \
              ORDER BY length(name), name LIMIT {limit}",
-            like_any("name", q, driver, "LIKE")
+            cond(q, || like_any("name", q, driver, "LIKE"))
         ),
         // nomes do IBM i são maiúsculos; procura também pelo nome de sistema.
         // Sem filtro, as bibliotecas do sistema (Q*, SYS*) ficam de fora: varrer o
         // catálogo inteiro passava do prazo e a conexão sumia dos resultados.
         DriverKind::Db2i => {
             let p = like(&q.to_uppercase(), driver);
+            let names = cond(q, || format!("(TABLE_NAME LIKE {p} OR SYSTEM_TABLE_NAME LIKE {p})"));
+            let sc = sch("TABLE_SCHEMA");
             let libs = filter
                 .sql_condition("TABLE_SCHEMA")
                 .unwrap_or_else(|| "TABLE_SCHEMA NOT LIKE 'Q%' AND TABLE_SCHEMA NOT LIKE 'SYS%'".into());
@@ -103,16 +135,17 @@ fn catalog_sql(driver: DriverKind, q: &str, limit: usize, filter: &SchemaFilter)
                 "SELECT TABLE_SCHEMA, TABLE_NAME, CASE WHEN TABLE_TYPE IN ('V', 'L') THEN 'V' ELSE 'T' END \
                  FROM QSYS2.SYSTABLES \
                  WHERE TABLE_TYPE IN ('T', 'P', 'V', 'L') AND {libs} \
-                 AND (TABLE_NAME LIKE {p} OR SYSTEM_TABLE_NAME LIKE {p}) \
+                 AND {names}{sc} \
                  ORDER BY LENGTH(TABLE_NAME), TABLE_NAME FETCH FIRST {limit} ROWS ONLY"
             )
         }
         DriverKind::MsSql => format!(
             "SELECT TOP {limit} s.name, o.name, CASE WHEN o.type = 'V' THEN 'V' ELSE 'T' END, DB_NAME() \
              FROM sys.objects o JOIN sys.schemas s ON s.schema_id = o.schema_id \
-             WHERE o.type IN ('U', 'V') AND o.is_ms_shipped = 0 AND o.name LIKE {} \
+             WHERE o.type IN ('U', 'V') AND o.is_ms_shipped = 0 AND {}{} \
              ORDER BY LEN(o.name), o.name",
-            like(q, driver)
+            cond(q, || format!("o.name LIKE {}", like(q, driver))),
+            sch("s.name")
         ),
         _ => return None,
     })
@@ -158,9 +191,9 @@ pub async fn search_objects(state: tauri::State<'_, AppState>, query: String, li
 
     // todas as conexões em paralelo; cada uma com prazo curto
     let tasks = conns.into_iter().map(|(id, name, driver, filter, sess)| {
-        let q = query.clone();
+        let (sc, q) = split_query(&query);
         async move {
-            let Some(sql) = catalog_sql(driver, &q, limit, &filter) else { return Err(name) };
+            let Some(sql) = catalog_sql(driver, &q, sc.as_deref(), limit, &filter) else { return Err(name) };
             // sessão ocupada (consulta rodando): espera um pouco antes de pular
             let Ok(mut s) = tokio::time::timeout(Duration::from_secs(2), sess.lock()).await else { return Err(name) };
             match tokio::time::timeout(Duration::from_secs(20), s.execute(&sql, Some(limit))).await {
@@ -192,7 +225,7 @@ pub async fn search_objects(state: tauri::State<'_, AppState>, query: String, li
         }
     }
     // mais parecidos primeiro: começa com o texto, depois mais curtos
-    let ql = query.trim().to_lowercase();
+    let ql = split_query(&query).1.to_lowercase();
     out.hits.sort_by_key(|h| {
         let n = h.name.to_lowercase();
         (if n == ql { 0 } else if n.starts_with(&ql) { 1 } else { 2 }, n.len(), n)
@@ -216,7 +249,7 @@ pub async fn find_table(state: tauri::State<'_, AppState>, id: Uuid, schema: Opt
     };
     // Ctrl+clique: procura em todas as bibliotecas (o nome veio do SQL do usuário)
     let all = SchemaFilter::parse("*");
-    let Some(sql) = catalog_sql(driver, &name, 200, &all) else { return Ok(Vec::new()) };
+    let Some(sql) = catalog_sql(driver, &name, None, 200, &all) else { return Ok(Vec::new()) };
     let sess = state.session(id).await?;
     let r = {
         let mut s = sess.lock().await;
@@ -260,12 +293,26 @@ mod tests {
         // acentos: as três formas
         let c = like_any("name", "ção", DriverKind::Sqlite, "LIKE");
         assert!(c.contains("'%ção%'") && c.contains("'%ÇÃO%'"), "{c}");
-        assert!(catalog_sql(DriverKind::Db2i, "ção", 10, &SchemaFilter::default()).unwrap().contains("'%ÇÃO%'"));
+        assert!(catalog_sql(DriverKind::Db2i, "ção", None, 10, &SchemaFilter::default()).unwrap().contains("'%ÇÃO%'"));
         let none = SchemaFilter::default();
-        let db2 = catalog_sql(DriverKind::Db2i, "x", 10, &none).unwrap();
+        let db2 = catalog_sql(DriverKind::Db2i, "x", None, 10, &none).unwrap();
         assert!(db2.contains("FETCH FIRST 10 ROWS ONLY") && db2.contains("NOT LIKE 'Q%'"));
-        let f = catalog_sql(DriverKind::Db2i, "x", 10, &SchemaFilter::parse("APP*")).unwrap();
+        let f = catalog_sql(DriverKind::Db2i, "x", None, 10, &SchemaFilter::parse("APP*")).unwrap();
         assert!(f.contains("UPPER(TABLE_SCHEMA) LIKE 'APP%'") && !f.contains("NOT LIKE 'Q%'"));
-        assert!(catalog_sql(DriverKind::ClickHouse, "x", 10, &none).is_none());
+        // SCHEMA.NOME: schema exato, nome "contém"; "GXDB." lista o schema todo
+        assert_eq!(split_query("GXDB.AGENDA_CRM"), (Some("GXDB".into()), "AGENDA_CRM".into()));
+        assert_eq!(split_query(" \"app\".\"user\" "), (Some("app".into()), "user".into()));
+        assert_eq!(split_query("GXDB."), (Some("GXDB".into()), String::new()));
+        assert_eq!(split_query(".x"), (None, "x".into()));
+        assert_eq!(split_query("agenda"), (None, "agenda".into()));
+        let d = catalog_sql(DriverKind::Db2i, "AGEN", Some("gxdb"), 10, &none).unwrap();
+        assert!(d.contains("UPPER(TABLE_SCHEMA) = 'GXDB'") && d.contains("TABLE_NAME LIKE '%AGEN%'"), "{d}");
+        let all = catalog_sql(DriverKind::Db2i, "", Some("GXDB"), 10, &none).unwrap();
+        assert!(all.contains("1 = 1") && !all.contains("'%%'"), "{all}");
+        let pg = catalog_sql(DriverKind::Postgres, "us", Some("a_b"), 10, &none).unwrap();
+        assert!(pg.contains("UPPER(table_schema) = 'A_B'"), "{pg}");
+        assert!(catalog_sql(DriverKind::Db2i, "x", Some("o'k"), 10, &none).unwrap().contains("= 'O''K'"));
+        assert!(catalog_sql(DriverKind::MsSql, "x", Some("dbo"), 10, &none).unwrap().contains("UPPER(s.name) = 'DBO'"));
+        assert!(catalog_sql(DriverKind::ClickHouse, "x", None, 10, &none).is_none());
     }
 }

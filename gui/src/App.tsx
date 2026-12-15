@@ -17,7 +17,8 @@ import SshPrompt, { isHostKey, SSH_PASSWORD_REQUIRED, trustHostKey } from "./com
 import SqlEditor, { dropEditorState } from "./components/SqlEditor";
 import { ask, ConfirmHost, inform } from "./components/Confirm";
 import { t } from "./i18n";
-import { initProfiles } from "./profiles";
+import { initProfiles, profileOf, useProfiles } from "./profiles";
+import { HomeRecent } from "./components/StatusExtras";
 import { binding, match, useKeymap, withKey } from "./keymap";
 import { ChangelogOnNewVersion, fmt, gridPendingTotal, pendingTabs, updateApi, UpdatePill, useUpdate } from "./Update";
 import { TabIdContext } from "./tabctx";
@@ -433,6 +434,7 @@ export default function App() {
   // atalhos gerais (Configurações > Atalhos); Ctrl+K: busca de tabelas em todas as conexões abertas
   const [quick, setQuick] = useState(false);
   const [picker, setPicker] = useState(false);
+  const profs = useProfiles();
   // abre um .sql da pasta de scripts (ou ativa a aba onde já está)
   const openScriptFile = (f: { name: string; path: string; text: string }) => {
     const same = tabs.find((x) => x.path === f.path);
@@ -734,6 +736,11 @@ export default function App() {
               title={x.connId ? t.tabRevealHint : undefined}
               onAuxClick={(e) => e.button === 1 && closeTab(x.id)}
               onContextMenu={(e) => { e.preventDefault(); setTabMenu({ x: e.clientX, y: e.clientY, id: x.id }); }}>
+              {(() => {
+                // faixa no topo com a cor do perfil da conexão da aba (Produção, Teste...)
+                const col = profileOf(conns.find((c) => c.id === x.connId), profs)?.color;
+                return col ? <span className="tab-bar" style={{ background: col }} /> : null;
+              })()}
               <span title={(() => {
                 const o = tabObj(x);
                 const head = o ? `${o.c.name} / ${o.schema ? o.schema + "." : ""}${o.name}` : "";
@@ -749,8 +756,11 @@ export default function App() {
                 {x.entity && <span className="tab-ic">{ENTITY_IC.trim()}</span>}
                 {(() => { const o = tabObj(x); return o?.schema ? <span className="tab-schema">{o.schema}.</span> : null; })()}{x.entity ? x.title.replace(ENTITY_IC, "") : x.title}
               </span>
-              {isDirty(x) && <span className="tab-dirty" title={t.tabUnsaved}>*</span>}
-              <button className="icon" onClick={(e) => { e.stopPropagation(); closeTab(x.id); }}>{"\uf00d"}</button>
+              {/* não salvo: bolinha no lugar do X (o X volta ao passar o mouse) */}
+              <button className={"icon tab-x" + (isDirty(x) ? " dirty" : "")} title={isDirty(x) ? t.tabUnsaved : undefined}
+                onClick={(e) => { e.stopPropagation(); closeTab(x.id); }}>
+                <span className="tx-x">{"\uf00d"}</span><span className="tx-dot" />
+              </button>
             </div>
           ))}
           {tabMenu && <CtxMenu x={tabMenu.x} y={tabMenu.y} items={tabMenuItems(tabMenu.id)} onClose={() => setTabMenu(null)} />}
@@ -765,6 +775,7 @@ export default function App() {
               <button className="link" onClick={() => setQuick(true)}>{t.homeSearch}</button><kbd>{binding("app.quickOpen")}</kbd>
               <button className="link" onClick={() => setPicker(true)}>{t.kScripts}</button><kbd>{binding("app.scripts")}</kbd>
             </div>
+            <HomeRecent conns={conns} onOpen={openScriptFile} />
           </div>
         )}
         {tabs.filter((x) => alive.includes(x.id) || x.id === active).map((x) => {

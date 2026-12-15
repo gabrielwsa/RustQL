@@ -249,6 +249,12 @@ export default function SettingsDialog({ onClose, conns = [], onConnsChanged }: 
             </Select>
           </F>
           <F label={t.setGridFont}><Num value={s.gridFont} min={10} max={18} onChange={(v) => set({ gridFont: v })} /></F>
+          <F>
+            <label className="check" title={t.setTypeColorsHint}>
+              <input type="checkbox" checked={s.typeColors} onChange={(e) => set({ typeColors: e.target.checked })} />
+              {t.setTypeColors}
+            </label>
+          </F>
           <F label={t.setRadius}>
             <Select className="type" value={s.radius} onChange={(e) => set({ radius: Number(e.target.value) })}>
               <option value={0}>{t.setRadiusNone}</option>
@@ -274,12 +280,6 @@ export default function SettingsDialog({ onClose, conns = [], onConnsChanged }: 
             <label className="check">
               <input type="checkbox" checked={s.tintOn} onChange={(e) => set({ tintOn: e.target.checked })} />
               {t.setTintOn}
-            </label>
-          </F>
-          <F>
-            <label className="check" title={t.setTypeColorsHint}>
-              <input type="checkbox" checked={s.typeColors} onChange={(e) => set({ typeColors: e.target.checked })} />
-              {t.setTypeColors}
             </label>
           </F>
           <F label={t.setTintStrength}>

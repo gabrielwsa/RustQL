@@ -426,6 +426,15 @@ export default function SqlEditor(p: Props) {
     try { await refreshMeta(p.conn.id); addLog("", t.edMetaRefreshed, true); } catch (e) { fail(String(e)); }
   };
 
+  /** Log: seleciona a instrução no editor (se ainda estiver lá) */
+  const selectInEditor = (sql: string) => {
+    const v = handle.view;
+    if (!v) return;
+    const i = v.state.doc.toString().indexOf(sql.trim());
+    if (i < 0) return;
+    v.dispatch({ selection: { anchor: i, head: i + sql.trim().length }, scrollIntoView: true });
+    v.focus();
+  };
   const insertText = (sql: string) => {
     const v = handle.view;
     if (!v) return;
@@ -482,6 +491,11 @@ export default function SqlEditor(p: Props) {
   useKeymap(); // dicas dos botões seguem os atalhos configurados
   const active = typeof s.panel === "number" ? s.results.find((r) => r.id === s.panel) : undefined;
   const panel = active ? active.id : s.panel === "history" ? "history" : typeof s.panel === "number" ? "log" : s.panel;
+  // aba de resultado ativa sempre visível (Ctrl+\ cria abas no fim da faixa)
+  const rtabs = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    rtabs.current?.querySelector(".res-tab.on")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [panel, s.results.length]);
   // sem resultados, Log fechado e fora do Histórico: o editor ocupa tudo
   const collapsed = !active && s.logClosed && panel !== "history";
 
@@ -585,26 +599,41 @@ export default function SqlEditor(p: Props) {
       <div className="result-panel" style={resH ? { flexBasis: resH } : undefined}>
         {/* executando: barra correndo + tempo + cancelar por cima do resultado/log */}
         {s.busy && <RunOverlay solid={!active} connId={p.conn?.id} mark={s.mark} onCancel={cancelRun} />}
-        <div className="panel-tabs">
+        <div className="panel-tabs ed-rtabs" ref={rtabs}
+          onWheel={(e) => { const d = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY; e.currentTarget.scrollLeft += d; }}>
           {s.results.map((r) => (
             <span key={r.id} className={"res-tab" + (panel === r.id ? " on" : "")}
               onAuxClick={(e) => e.button === 1 && closeResult(r.id)}>
-              <button className={panel === r.id ? "on" : ""} title={r.sql.slice(0, 500)} onClick={() => set(() => ({ panel: r.id }))}>{r.title}</button>
+              <button className={panel === r.id ? "on" : ""} title={r.sql.slice(0, 500)} onClick={() => set(() => ({ panel: r.id }))}>
+                <span className="rt-ic">{r.plan ? "\uf0e8" : r.r.affected != null ? "\uf044" : "\uf0ce"}</span>
+                {r.title}
+                {/* quantas linhas trouxe (ou alterou) */}
+                {!r.plan && (
+                  <span className="rt-count">
+                    {r.r.affected != null
+                      ? `${r.r.affected.toLocaleString()} ${pl(r.r.affected, t.rtChanged, t.rtChanged1)}`
+                      : `${r.r.rows.length.toLocaleString()}${r.r.has_more ? "+" : ""}`}
+                  </span>
+                )}
+              </button>
               <button className="icon close" title={t.edCloseResult} onClick={() => closeResult(r.id)}>{"\uf00d"}</button>
             </span>
           ))}
           {!s.logClosed && (
-            <span className={"res-tab" + (panel === "log" ? " on" : "")} onAuxClick={(e) => e.button === 1 && closeLog()}>
-              <button className={panel === "log" ? "on" : ""} onClick={() => set(() => ({ panel: "log" }))}>{t.log}</button>
+            <span className={"res-tab" + (panel === "log" ? " on" : "") + (s.log[0] && !s.log[0].ok ? " err" : "")} onAuxClick={(e) => e.button === 1 && closeLog()}>
+              <button className={panel === "log" ? "on" : ""} onClick={() => set(() => ({ panel: "log" }))}>
+                <span className="rt-ic">{s.log[0] && !s.log[0].ok ? "\uf071" : "\uf03a"}</span>{t.log}
+                {s.log[0] && !s.log[0].ok && <span className="rt-count">{t.rtError}</span>}
+              </button>
               <button className="icon close" title={t.edCloseLog} onClick={closeLog}>{"\uf00d"}</button>
             </span>
           )}
           {panel === "history" ? (
             <span className="res-tab on" onAuxClick={(e) => e.button === 1 && toggleHistory()}>
-              <button className="on">{t.edHistory}</button>
+              <button className="on"><span className="rt-ic">{"\uf1da"}</span>{t.edHistory}</button>
               <button className="icon close" title={t.close} onClick={toggleHistory}>{"\uf00d"}</button>
             </span>
-          ) : <button onClick={() => set(() => ({ panel: "history" }))}>{t.edHistory}</button>}
+          ) : <span className="res-tab"><button onClick={() => set(() => ({ panel: "history" }))}><span className="rt-ic">{"\uf1da"}</span>{t.edHistory}</button></span>}
         </div>
         {active?.plan ? (
           <PlanView key={active.id} plan={active.plan} />
@@ -626,12 +655,21 @@ export default function SqlEditor(p: Props) {
         ) : s.log.length === 0 && s.results.length === 0 ? (
           <p className="muted pad">{t.emptyResult}</p>
         ) : (
-          <div className="log">
-            {s.log.map((l, i) => (
-              <div key={i} className={l.ok ? "" : "err"}>
-                <span className="muted">{l.at}</span> <span className="log-msg">{l.msg}</span> <code>{l.sql.slice(0, 300)}</code>
-              </div>
-            ))}
+          <div className="log log-tl">
+            {/* linha do tempo: hora, ok/erro, instrução (clique: seleciona no editor) e resultado */}
+            {s.log.map((l, i) => {
+              const sql = l.sql.replace(/\s+/g, " ").trim();
+              return (
+                <div key={i} className={"le" + (l.ok ? "" : " err") + (sql ? " has-sql" : "")}
+                  onClick={() => sql && selectInEditor(l.sql)} title={sql ? t.logPick : undefined}>
+                  <span className="le-at muted">{l.at}</span>
+                  <span className="le-ic">{l.ok ? "\uf00c" : "\uf00d"}</span>
+                  <span className="le-main">{sql || l.msg}</span>
+                  {sql && l.ok && <span className="le-res muted">{l.msg}</span>}
+                  {sql && !l.ok && <span className="le-msg">{l.msg}</span>}
+                </div>
+              );
+            })}
           </div>
         )}
       </div>

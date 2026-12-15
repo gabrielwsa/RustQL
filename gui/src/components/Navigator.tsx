@@ -15,6 +15,7 @@ import type { Hit } from "./QuickOpen";
 import { ddlSupported, ObjAction, ObjTarget, splitPath } from "../objects/api";
 import { tint, useProfiles } from "../profiles";
 import { ProfileDot } from "./ProfileEditor";
+import { isFavorite, toggleFavorite, useFavorites } from "../favorites";
 
 // glifos Nerd Font
 const KIND_ICON: Record<string, string> = {
@@ -57,7 +58,14 @@ const nodeKey = (connId: string, path: string[]) => [connId, ...path].join(SEP);
 
 type Loaded = DbObject[] | "loading" | { error: string };
 
+/** filtro por tipo da árvore: esconde as pastas das outras categorias */
+type KindF = "all" | "tables" | "views" | "routines";
+const KIND_FOLDERS: Record<Exclude<KindF, "all">, string[]> = { tables: ["tables"], views: ["views"], routines: ["functions", "procedures"] };
+/** pastas de categoria (as de dentro da tabela, como colunas e índices, não entram no filtro) */
+const CAT_FOLDERS = new Set(["tables", "views", "functions", "procedures", "sequences"]);
+
 interface Tree {
+  kindF: KindF;
   openObjs: Map<string, boolean>;
   /** nó que pisca (revelado pela aba) */
   flash: string | null;
@@ -93,6 +101,7 @@ export default function Navigator(p: Props) {
   const [cache, setCache] = useState<Map<string, Loaded>>(new Map());
   const [open, setOpen] = useState<Set<string>>(new Set());
   const [filterRaw, setFilter] = useState("");
+  const [kindF, setKindF] = useState<KindF>("all");
   const [editFilter, setEditFilter] = useState<ConnectionConfig | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [objDlg, setObjDlg] = useState<ObjTarget | null>(null);
@@ -277,7 +286,7 @@ export default function Navigator(p: Props) {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dbHits]);
-  const tree: Tree = { cache, open, load, toggle, filter, hits, actions: p, openObj: setObjDlg, collapsed, toggleConn, copyTable: (conn, path) => setCopySrc({ conn, path }), flash, openObjs: p.openObjs ?? new Map() };
+  const tree: Tree = { kindF, cache, open, load, toggle, filter, hits, actions: p, openObj: setObjDlg, collapsed, toggleConn, copyTable: (conn, path) => setCopySrc({ conn, path }), flash, openObjs: p.openObjs ?? new Map() };
 
   // depois de executar: recarrega só os nós afetados que já foram carregados
   const objDone = (o: ObjTarget) => {
@@ -329,6 +338,11 @@ export default function Navigator(p: Props) {
             <button className="qo-hint" title={t.navQuickHint} onClick={() => window.dispatchEvent(new Event("rustql:quick-open"))}>
               {"\uf002"} <kbd>{binding("app.quickOpen")}</kbd>
             </button>
+            <div className="nav-kinds">
+              {(["all", "tables", "views", "routines"] as KindF[]).map((k) => (
+                <button key={k} className={kindF === k ? "on" : ""} onClick={() => setKindF(k)}>{t.navKinds[k]}</button>
+              ))}
+            </div>
           </div>
         )}
         {p.conns.length === 0 && (
@@ -362,6 +376,7 @@ function ConnNode({ c, onReset, onFilterEdit, ...p }: Props & {
   c: ConnectionConfig; onReset(id: string, keepOpen?: boolean): void; onFilterEdit(c: ConnectionConfig): void;
 }) {
   const tree = useTree();
+  const favs = useFavorites()[c.id] ?? [];
   const on = p.connected.has(c.id);
   const busy = p.connecting.has(c.id);
   const drv = p.drivers.find((d) => d.kind === c.driver);
@@ -423,6 +438,22 @@ function ConnNode({ c, onReset, onFilterEdit, ...p }: Props & {
           { label: t.remove, icon: "\uf1f8", danger: true, sep: true, run: () => p.onRemove(c) },
         ]} />
       )}
+      {/* favoritas no topo da conexão (estrela no menu da tabela) */}
+      {on && open && favs.filter((fp) => !tree.filter || fp[fp.length - 1].toLowerCase().includes(tree.filter)).map((fp) => {
+        const name = fp[fp.length - 1];
+        const sch = fp.length > 2 ? fp[0] : null;
+        const isView = fp[fp.length - 2] === "views";
+        return (
+          <div key={fp.join("\u0000")} className="node fav-node" style={{ paddingLeft: 14 }} title={fp.join(" / ")}
+            onClick={() => (!isView && isEntityPath(fp) && p.onOpenEntity && settings().tableClick === "entity" ? p.onOpenEntity(c, fp) : p.onViewData(c, fp))}
+            onContextMenu={(e) => { e.preventDefault(); toggleFavorite(c.id, fp); }}>
+            <span className="caret"> </span>
+            <span className="fav-star">{"\uf005"}</span>
+            <span className="name">{sch && <span className="muted">{sch}.</span>}<Highlight text={name} filter={tree.filter} /></span>
+            <button className="icon more" title={t.favRemove} onClick={(e) => { e.stopPropagation(); toggleFavorite(c.id, fp); }}>{"\uf00d"}</button>
+          </div>
+        );
+      })}
       {on && open && <ObjectTree conn={c} path={[]} depth={1} shown={!tree.filter || c.name.toLowerCase().includes(tree.filter)} />}
     </div>
   );
@@ -432,6 +463,7 @@ function ConnNode({ c, onReset, onFilterEdit, ...p }: Props & {
 function ObjectTree({ conn, path, depth, shown }: { conn: ConnectionConfig; path: string[]; depth: number; shown: boolean }) {
   const tree = useTree();
   const { actions, filter } = tree;
+  const favs = useFavorites();
   const [menu, setMenu] = useState<{ key: string; x: number; y: number; items: MenuItem[] } | null>(null);
   const menuItems = (kind: string, p: string[], isData: boolean, isEntity: boolean, hasDdl: boolean): MenuItem[] => {
     const obj = objItems(conn, kind, p, tree.openObj);
@@ -440,6 +472,8 @@ function ObjectTree({ conn, path, depth, shown }: { conn: ConnectionConfig; path
       ...(isData ? [{ label: t.viewData, icon: "\uf0ce", run: () => actions.onViewData(conn, p) }] : []),
       ...(hasDdl ? [{ label: t.showDdl, icon: "\uf121", run: () => actions.onDdl(conn, p) }] : []),
       ...(isData && (kind === "table" || kind === "view") ? [{ label: t.trMenu, icon: "\uf019", run: () => tree.copyTable(conn, p) }] : []),
+      ...(isData && (kind === "table" || kind === "view")
+        ? [{ label: isFavorite(favs, conn.id, p) ? t.favRemove : t.favAdd, icon: "\uf005", run: () => toggleFavorite(conn.id, p) }] : []),
       ...(kind === "table" && isEntityPath(p) ? [{ label: t.erdMenu, icon: "\uf1e0", run: () => window.dispatchEvent(new CustomEvent("rustql:erd", { detail: { connId: conn.id, base: splitPath(conn, p).base, focus: p } })) }] : []),
       ...(kind === "schema" || (kind === "database" && conn.driver !== "mssql") || (conn.driver === "sqlite" && kind === "folder" && p[p.length - 1] === "tables")
         ? [{ label: t.erdMenuSchema, icon: "\uf1e0", run: () => window.dispatchEvent(new CustomEvent("rustql:erd", { detail: { connId: conn.id, base: splitPath(conn, p).base, focus: null } })) }] : []),
@@ -485,6 +519,8 @@ function ObjectTree({ conn, path, depth, shown }: { conn: ConnectionConfig; path
         const match = !!filter && label(o).toLowerCase().includes(filter);
         const hit = tree.hits.has(ok);
         if (filter && !shown && !match && !hit) return null;
+        // filtro por tipo: esconde as pastas de categoria que não são do tipo escolhido
+        if (tree.kindF !== "all" && o.kind === "folder" && CAT_FOLDERS.has(o.name) && !KIND_FOLDERS[tree.kindF].includes(o.name)) return null;
         // com filtro, ramos que contêm resultado ficam abertos
         const isOpen = tree.open.has(ok) || (!!filter && hit);
         const isData = o.kind === "table" || o.kind === "view";
@@ -515,6 +551,7 @@ function ObjectTree({ conn, path, depth, shown }: { conn: ConnectionConfig; path
               </span>
               <span className="kind">{KIND_ICON[o.kind] ?? "\uf15b"}</span>
               <span className="name"><Highlight text={label(o)} filter={filter} /></span>
+              {isData && isFavorite(favs, conn.id, p) && <span className="fav-star small" title={t.favOn}>{"\uf005"}</span>}
               {o.detail && <span className="muted small detail">{o.detail}</span>}
               {tree.openObjs.has(ok) && (
                 <span className={"open-dot" + (tree.openObjs.get(ok) ? " cur" : "")} title={t.navOpenInTab} />
