@@ -41,7 +41,12 @@ struct Open {
     version: String,
     /// túnel SSH: vive enquanto a sessão viver
     _tunnel: Option<tunnel::Tunnel>,
+    /// segunda sessão, só para abrir código (DDL): abre no primeiro uso, para o código de
+    /// uma procedure não esperar a consulta que está rodando na principal
+    side: Side,
 }
+
+type Side = Arc<Mutex<Option<(Box<dyn Session>, Option<tunnel::Tunnel>)>>>;
 
 struct AppState {
     store: Mutex<ConnectionStore>,
@@ -304,9 +309,16 @@ async fn connect(
             state.store.lock().await.upsert(cfg)?;
         }
     }
-    let open = Open { cancel: s.cancel_handle(), session: Arc::new(Mutex::new(s)), version: version.clone(), _tunnel: tun };
+    let open = Open {
+        cancel: s.cancel_handle(),
+        session: Arc::new(Mutex::new(s)),
+        version: version.clone(),
+        _tunnel: tun,
+        side: Arc::default(),
+    };
     if let Some(old) = state.sessions.lock().await.insert(id, open) {
         old.session.lock().await.close().await.ok();
+        close_side(&old.side).await;
     }
     Ok(ConnectInfo { version })
 }
@@ -317,17 +329,22 @@ fn unreachable(e: Error, target: &str) -> Error {
     if matches!(e, Error::Unreachable { .. } | Error::PasswordRequired) {
         return e;
     }
-    let s = e.to_string().to_lowercase();
+    if net_error(&e.to_string()) {
+        Error::Unreachable { target: target.to_string(), detail: e.to_string() }
+    } else {
+        e
+    }
+}
+
+/// Mensagem de erro de rede (servidor fora, VPN caída, conexão fechada).
+fn net_error(msg: &str) -> bool {
+    let s = msg.to_lowercase();
     const NET: [&str; 13] = [
         "timed out", "tempo esgotado", "no route to host", "network is unreachable", "connection refused",
         "failed to lookup", "name or service not known", "temporary failure in name resolution",
         "os error 110", "os error 111", "os error 113", "os error 101", "host is unreachable",
     ];
-    if NET.iter().any(|n| s.contains(n)) {
-        Error::Unreachable { target: target.to_string(), detail: e.to_string() }
-    } else {
-        e
-    }
+    NET.iter().any(|n| s.contains(n)) || s.contains("broken pipe") || s.contains("connection reset")
 }
 
 #[tauri::command]
@@ -337,7 +354,50 @@ async fn disconnect(state: tauri::State<'_, AppState>, id: Uuid) -> Result<()> {
     if let Some(c) = &open.cancel {
         c.cancel().await.ok();
     }
+    close_side(&open.side).await;
     open.session.lock().await.close().await
+}
+
+/// DDL pela sessão separada. `None` quando ela não abre ou caiu (aí vai pela principal).
+async fn ddl_side(state: &AppState, id: Uuid, path: &ObjectPath) -> Option<Result<String>> {
+    let side = state.sessions.lock().await.get(&id)?.side.clone();
+    let mut slot = side.lock().await;
+    if slot.is_none() {
+        let cfg = state.store.lock().await.get(id).ok()?.clone();
+        let ssh = tunnel::SshInput { password: None, trust: None };
+        match tokio::time::timeout(std::time::Duration::from_secs(30), state.open_session(&cfg, None, &ssh)).await {
+            Ok(Ok(s)) => {
+                applog::line("ddl: sessão separada aberta");
+                *slot = Some(s);
+            }
+            Ok(Err(e)) => {
+                applog::line(&format!("ddl: sessão separada não abriu ({e}); usando a principal"));
+                return None;
+            }
+            Err(_) => {
+                applog::line("ddl: sessão separada sem resposta em 30 s; usando a principal");
+                return None;
+            }
+        }
+    }
+    let (s, _) = slot.as_mut()?;
+    let r = s.ddl(path).await;
+    // conexão caiu: descarta a separada e tenta pela principal
+    if let Err(e) = &r
+        && (matches!(e, Error::Unreachable { .. }) || net_error(&e.to_string()))
+    {
+        if let Some((mut s, _)) = slot.take() {
+            s.close().await.ok();
+        }
+        return None;
+    }
+    Some(r)
+}
+
+async fn close_side(side: &Side) {
+    if let Some((mut s, _)) = side.lock().await.take() {
+        s.close().await.ok();
+    }
 }
 
 #[tauri::command]
@@ -372,9 +432,15 @@ async fn children(state: tauri::State<'_, AppState>, id: Uuid, path: ObjectPath)
 
 #[tauri::command]
 async fn ddl(state: tauri::State<'_, AppState>, id: Uuid, path: ObjectPath) -> Result<String> {
-    let s = state.session(id).await?;
-    let mut s = connwait::lock(id, &s).await;
-    let r = s.ddl(&path).await;
+    let r = match ddl_side(&state, id, &path).await {
+        Some(r) => r,
+        // sem a sessão separada (senha não guardada, falha ao abrir): usa a principal
+        None => {
+            let s = state.session(id).await?;
+            let mut s = connwait::lock(id, &s).await;
+            s.ddl(&path).await
+        }
+    };
     match &r {
         Ok(d) => applog::line(&format!("ddl {path:?} ok {} caracteres", d.len())),
         Err(e) => applog::line(&format!("ddl {path:?}: {e}")),

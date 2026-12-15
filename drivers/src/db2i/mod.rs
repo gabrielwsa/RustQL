@@ -72,7 +72,7 @@ struct Db2iCancel {
 #[async_trait]
 impl CancelHandle for Db2iCancel {
     async fn cancel(&self) -> Result<()> {
-        if self.level >= 5 && !self.job_id.trim().is_empty() {
+        if self.can_server_cancel() {
             let mut opts = self.opts.clone();
             opts.libraries.clear();
             // se a segunda conexão abrir, vale a resposta do servidor ao cancelamento
@@ -86,6 +86,16 @@ impl CancelHandle for Db2iCancel {
         self.sock.shutdown(std::net::Shutdown::Both).map_err(Error::Io)
     }
 }
+
+impl Db2iCancel {
+    /// O servidor cancela só a instrução (a sessão continua usável).
+    fn can_server_cancel(&self) -> bool {
+        self.level >= 5 && !self.job_id.trim().is_empty()
+    }
+}
+
+/// Espera máxima do GENERATE_SQL antes de cair no catálogo.
+const GEN_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
 
 pub struct Db2iSession {
     conn: Option<Conn>,
@@ -113,11 +123,70 @@ impl Db2iSession {
         Ok(r.rows.iter().filter_map(|row| text(row.get(col))).map(|s| s.trim_end().to_string()).collect::<Vec<_>>().join("\n"))
     }
 
-    /// DDL pelo QSYS2.GENERATE_SQL (result set de um CALL).
+    /// DDL pelo QSYS2.GENERATE_SQL (result set de um CALL). O GENERATE_SQL espera o lock
+    /// do objeto: uma procedure em uso na produção prende a chamada por minutos. Depois de
+    /// [`GEN_WAIT`] cancela no servidor e devolve erro (não `Cancelled`), e quem chama usa
+    /// o catálogo.
     async fn generate_sql(&mut self, lib: &str, name: &str, kind: &str) -> Result<String> {
         let sql = format!("CALL QSYS2.GENERATE_SQL({}, {}, '{kind}')", lit(name), lit(lib));
-        let s = self.lines(&sql).await?;
+        let cancel = self.cancel.clone();
+        let mut timed_out = false;
+        let r = {
+            let fut = self.lines(&sql);
+            tokio::pin!(fut);
+            tokio::select! {
+                r = &mut fut => r,
+                _ = tokio::time::sleep(GEN_WAIT), if cancel.can_server_cancel() => {
+                    timed_out = true;
+                    cancel.cancel().await.ok();
+                    fut.await
+                }
+            }
+        };
+        let s = match r {
+            Err(_) if timed_out => {
+                return Err(Error::Database(format!("GENERATE_SQL sem resposta em {} s (objeto em uso?)", GEN_WAIT.as_secs())));
+            }
+            r => r?,
+        };
         if s.trim().is_empty() { Err(Error::Database(format!("GENERATE_SQL não devolveu DDL para {lib}.{name}"))) } else { Ok(s) }
+    }
+
+    /// Cabeçalho `CREATE OR REPLACE PROCEDURE lib.nome (parâmetros)` pelo SYSPARMS, para o
+    /// corpo do catálogo. Se a consulta falhar, só o nome.
+    async fn routine_head(&mut self, lib: &str, name: &str, spec: &str, kind: &str) -> String {
+        let sql = format!(
+            "SELECT COALESCE(PARAMETER_MODE, ''), COALESCE(PARAMETER_NAME, ''), DATA_TYPE, CHARACTER_MAXIMUM_LENGTH, \
+             NUMERIC_PRECISION, NUMERIC_SCALE, ROW_TYPE FROM QSYS2.SYSPARMS \
+             WHERE SPECIFIC_SCHEMA = {} AND SPECIFIC_NAME = {} ORDER BY ROW_TYPE, ORDINAL_POSITION",
+            lit(lib),
+            lit(spec)
+        );
+        let rows = match self.c() {
+            Ok(c) => c.rows(&sql).await.unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+        let ty = |r: &Vec<Value>| {
+            let t = text(r.get(2)).unwrap_or_default();
+            let t = t.trim().to_string();
+            match (text(r.get(3)), text(r.get(4)), text(r.get(5))) {
+                (Some(l), _, _) if t.contains("CHAR") || t.contains("BINARY") || t.contains("GRAPHIC") => format!("{t}({l})"),
+                (_, Some(p), Some(sc)) if t == "DECIMAL" || t == "NUMERIC" => format!("{t}({p}, {sc})"),
+                _ => t,
+            }
+        };
+        let params: Vec<String> = rows
+            .iter()
+            .filter(|r| text(r.get(6)).as_deref().map(str::trim) == Some("P"))
+            .map(|r| {
+                let mode = if kind == "PROCEDURE" { text(r.first()).unwrap_or_default().trim().to_string() } else { String::new() };
+                let n = text(r.get(1)).unwrap_or_default();
+                [mode, n.trim().to_string(), ty(r)].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" ")
+            })
+            .collect();
+        let ret = rows.iter().find(|r| text(r.get(6)).as_deref().map(str::trim) == Some("R")).map(|r| format!("\nRETURNS {}", ty(r)));
+        let args = if params.is_empty() { "()".to_string() } else { format!("(\n    {}\n)", params.join(",\n    ")) };
+        format!("CREATE OR REPLACE {kind} {}.{} {args}{}\n", ident(lib), ident(name), ret.unwrap_or_default())
     }
 
     /// CREATE TABLE montado do SYSCOLUMNS, quando o GENERATE_SQL não está disponível.
@@ -284,7 +353,7 @@ impl Session for Db2iSession {
                     match self.generate_sql(s, &spec, kind).await {
                         Ok(d) => out.push(d),
                         Err(Error::Cancelled) => return Err(Error::Cancelled),
-                        Err(_) => {
+                        Err(e) => {
                             let sql = format!(
                                 "SELECT ROUTINE_DEFINITION FROM QSYS2.SYSROUTINES WHERE SPECIFIC_SCHEMA = {} AND SPECIFIC_NAME = {}",
                                 lit(s),
@@ -292,7 +361,8 @@ impl Session for Db2iSession {
                             );
                             let body = self.lines(&sql).await?;
                             if !body.trim().is_empty() {
-                                out.push(body);
+                                let head = self.routine_head(s, r, &spec, kind).await;
+                                out.push(format!("-- montado pelo catálogo (SYSROUTINES); {e}\n{head}{body}"));
                                 continue;
                             }
                             // rotina externa (RPG, CL, COBOL...): não há código SQL; mostra o programa

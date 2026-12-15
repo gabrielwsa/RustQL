@@ -6,6 +6,23 @@ Uma seção por versão, a mais nova em cima: "## X.Y.Z - AAAA-MM-DD", depois "#
 Ver novidades) e o release do GitHub usa a seção da versão como notas.
 -->
 
+## 0.1.40 - 2026-12-15
+
+### pt
+#### Código de procedures e funções mais rápido
+- abrir o código usa uma conexão separada: não espera mais a consulta que está rodando
+- no IBM i, se o servidor demorar mais de 8 s para gerar o código (objeto em uso), o app mostra o código do catálogo, sem precisar cancelar nada
+
+### es
+#### Código de procedimientos y funciones más rápido
+- abrir el código usa una conexión aparte: ya no espera la consulta que está corriendo
+- en IBM i, si el servidor tarda más de 8 s en generar el código (objeto en uso), la app muestra el código del catálogo, sin tener que cancelar nada
+
+### en
+#### Faster procedure and function code
+- opening code uses a separate connection: it no longer waits for the running query
+- on IBM i, if the server takes more than 8 s to generate the code (object in use), the app shows the code from the catalog, no need to cancel anything
+
 ## 0.1.39 - 2026-12-15
 
 ### pt
