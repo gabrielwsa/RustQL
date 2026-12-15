@@ -913,3 +913,6 @@ body.resizing-h, body.resizing-h * { cursor: col-resize !important; user-select:
   left: var(--fj-l); width: var(--fj-w);
   background: linear-gradient(to right, var(--fj-pc) 2px, transparent 2px, transparent calc(100% - 2px), var(--fj-pc) calc(100% - 2px));
 }
+/* aba ativa "acima" das outras: sombra para os lados e para cima */
+.tabs .tab.active { z-index: 2; }
+.tabs .tab.active::after { content: ""; position: absolute; inset: 0 0 0 0; pointer-events: none; box-shadow: 10px 0 12px -6px #000000f0, -10px 0 12px -6px #000000f0, 0 -4px 12px #000000c0; clip-path: inset(-16px -16px 0 -16px); }
