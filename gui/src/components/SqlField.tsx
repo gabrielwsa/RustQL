@@ -50,7 +50,9 @@ const theme = EditorView.theme({
 /** uma linha só: quebras de linha coladas viram espaço */
 const oneLine = EditorState.transactionFilter.of((tr) => {
   if (!tr.docChanged || tr.newDoc.lines === 1) return tr;
-  return [tr, { changes: { from: 0, to: tr.newDoc.length, insert: tr.newDoc.toString().replace(/\s*\n\s*/g, " ") }, sequential: true }];
+  // troca só as quebras (não o texto todo), para o cursor ficar depois do que foi colado
+  const changes = [...tr.newDoc.toString().matchAll(/\s*\n\s*/g)].map((m) => ({ from: m.index, to: m.index + m[0].length, insert: " " }));
+  return [tr, { changes, sequential: true }];
 });
 
 const SqlField = forwardRef<SqlFieldHandle, Props>(function SqlField(p, ref) {
