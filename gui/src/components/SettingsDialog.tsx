@@ -282,14 +282,20 @@ export default function SettingsDialog({ onClose, conns = [], onConnsChanged }: 
               {t.setTintOn}
             </label>
           </F>
-          <F label={t.setTintStrength}>
+          <F label={t.setTintStyle}>
+            <Select value={s.tintStyle} disabled={!s.tintOn} onChange={(e) => set({ tintStyle: e.target.value as Settings["tintStyle"] })}>
+              <option value="frame">{t.setTintFrame}</option>
+              <option value="fill">{t.setTintFill}</option>
+            </Select>
+          </F>
+          {s.tintStyle === "fill" && <F label={t.setTintStrength}>
             <div className="tint-range">
               <input type="range" min={5} max={60} step={1} value={s.tintPct} disabled={!s.tintOn}
                 onChange={(e) => set({ tintPct: Number(e.target.value) })} />
               <span className="tint-val">{s.tintPct}%</span>
               <span className="tint-sample" style={{ background: `color-mix(in srgb, #d05050 ${s.tintOn ? s.tintPct : 0}%, #1b1e23)` }} title={t.setTintSample}>Produção</span>
             </div>
-          </F>
+          </F>}
                 <div className="f-section">{t.profList}</div>
                 <div className="prof-wrap"><ProfilesPane conns={conns} onConnsChanged={onConnsChanged} /></div>
               </div>

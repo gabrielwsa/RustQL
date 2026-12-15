@@ -873,3 +873,14 @@ body.resizing-h, body.resizing-h * { cursor: col-resize !important; user-select:
 .node .fav-star.small { font-size: 0.8em; margin-left: 4px; }
 .fav-node .more { opacity: 0; }
 .fav-node:hover .more { opacity: 1; }
+/* perfil em modo moldura: borda na cor do perfil e faixa no topo do editor (fundo normal) */
+.prof-strip { display: none; }
+.tint-frame .tinted:not(.conn-block) { position: relative; }
+.tint-frame .tinted:not(.conn-block)::after { content: ""; position: absolute; inset: 0; border: 2px solid var(--pc); pointer-events: none; z-index: 30; }
+.tint-frame .conn-block.tinted { position: relative; }
+.tint-frame .conn-block.tinted::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; background: var(--pc); pointer-events: none; }
+.tint-frame .editor.tinted .prof-strip {
+  display: flex; justify-content: space-between; gap: 12px; flex: none; padding: 2px 12px;
+  background: var(--pc); color: #15181c; font-weight: 700; font-size: calc(var(--ui-font, 14px) - 2px); white-space: nowrap; overflow: hidden;
+}
+.tint-frame .editor.tinted .prof-strip > span:last-child { font-weight: 400; overflow: hidden; text-overflow: ellipsis; }

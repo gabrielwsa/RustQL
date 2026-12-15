@@ -4,6 +4,7 @@
 export type Lang = "auto" | "pt" | "es" | "en";
 export type TableClick = "data" | "entity";
 export type CursorStyle = "block" | "line" | "underline";
+export type TintStyle = "frame" | "fill";
 
 export interface Settings {
   lang: Lang;
@@ -21,6 +22,7 @@ export interface Settings {
   tintOn: boolean;     // pintar fundo pela cor do perfil da conexão
   tintStrength: number; // antigo (Fraca/Média/Forte); só para migrar
   tintPct: number;      // % da cor do perfil misturada no fundo (5–60)
+  tintStyle: TintStyle; // moldura (borda + faixa com o perfil) ou fundo pintado
   keys: Record<string, string>; // atalhos alterados (keymap.ts); "" = sem atalho
   restoreSession: boolean; // reabrir abas, textos e conexões de onde parou
   infiniteScroll: boolean; // grid busca a próxima página ao chegar no fim
@@ -44,6 +46,7 @@ export const DEFAULTS: Settings = {
   tintOn: true,
   tintStrength: 10,
   tintPct: 20,
+  tintStyle: "frame",
   keys: {},
   restoreSession: true,
   infiniteScroll: true,
@@ -133,7 +136,9 @@ export function apply(s: Settings = current) {
   r.setProperty("--radius", `${s.radius}px`);
   r.setProperty("--radius-sm", `${Math.round(s.radius * 0.67)}px`);
   // quanto da cor do perfil entra no fundo (.tinted em styles.css)
-  r.setProperty("--tint-pct", s.tintOn ? `${Math.min(60, Math.max(5, s.tintPct))}%` : "0%");
+  // moldura: sem tinta no fundo (a cor fica na borda e na faixa do topo)
+  r.setProperty("--tint-pct", s.tintOn && s.tintStyle === "fill" ? `${Math.min(60, Math.max(5, s.tintPct))}%` : "0%");
+  document.documentElement.classList.toggle("tint-frame", s.tintOn && s.tintStyle === "frame");
   document.documentElement.classList.toggle("type-colors", s.typeColors);
 }
 

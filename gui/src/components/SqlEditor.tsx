@@ -15,7 +15,7 @@ import { ask, policyCheck } from "./Confirm";
 import { t, pl } from "../i18n";
 import { keyHint, matchArea, useKeymap, withKey } from "../keymap";
 import CtxMenu, { justClosedBy, type MenuEntry } from "../grid/CtxMenu";
-import { tint, useProfiles } from "../profiles";
+import { profileOf, tint, useProfiles } from "../profiles";
 import { ProfileBadge } from "./ProfileEditor";
 import { editorApi } from "../editor/api";
 import { formatSql } from "../editor/format";
@@ -516,7 +516,9 @@ export default function SqlEditor(p: Props) {
 
   const canRun = !!p.conn && p.isConnected && !s.busy;
   const cancelRun = () => { if (p.conn) api.cancel(p.conn.id); };
-  const tn = tint(p.conn, useProfiles());
+  const profs = useProfiles();
+  const tn = tint(p.conn, profs);
+  const prof = profileOf(p.conn, profs);
   useKeymap(); // dicas dos botões seguem os atalhos configurados
   const active = typeof s.panel === "number" ? s.results.find((r) => r.id === s.panel) : undefined;
   const panel = active ? active.id : s.panel === "history" ? "history" : typeof s.panel === "number" ? "log" : s.panel;
@@ -565,6 +567,13 @@ export default function SqlEditor(p: Props) {
 
   return (
     <div className={"editor" + tn.cls} style={tn.style} ref={box} onKeyDownCapture={onKey}>
+      {/* moldura do perfil (Configurações > Perfis > Estilo): faixa com nome e servidor */}
+      {prof?.color && p.conn && (
+        <div className="prof-strip">
+          <span>{prof.policy !== "allow" && <>{"\uf071"} </>}{prof.name.toUpperCase()} · {p.conn.name}</span>
+          <span>{p.conn.driver === "sqlite" ? p.conn.database : `${p.conn.user ? p.conn.user + "@" : ""}${p.conn.host}`}</span>
+        </div>
+      )}
       <div className="toolbar ed-toolbar">
         {/* executar: botão principal (vira Parar enquanto roda) + variantes na setinha */}
         <span className="et-split">

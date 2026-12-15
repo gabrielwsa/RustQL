@@ -6,6 +6,35 @@ Uma seção por versão, a mais nova em cima: "## X.Y.Z - AAAA-MM-DD", depois "#
 Ver novidades) e o release do GitHub usa a seção da versão como notas.
 -->
 
+## 0.1.34 - 2026-12-15
+
+### pt
+#### Painel lateral, moldura de produção e Ctrl+K melhor
+- Log e Histórico num painel lateral do editor (botões no fim da barra), fora das abas de resultado; histórico agrupado por dia
+- perfis da conexão em moldura: borda e faixa no topo do editor com o nome do perfil e o servidor (Configurações > Perfis > Estilo)
+- Ctrl+K aceita SCHEMA.NOME (o schema vira etiqueta) e mostra as colunas da tabela selecionada
+- abas de resultado com a contagem de linhas; abas do editor com a cor da conexão e bolinha de não salvo
+- navegador com filtro por tipo (Tabelas, Views, Rotinas) e tabelas favoritas no topo
+- tela inicial com os scripts recentes
+
+### es
+#### Panel lateral, marco de producción y Ctrl+K mejor
+- Log e Historial en un panel lateral del editor (botones al final de la barra), fuera de las pestañas de resultado; historial agrupado por día
+- perfiles de la conexión en marco: borde y franja arriba del editor con el nombre del perfil y el servidor (Configuración > Perfiles > Estilo)
+- Ctrl+K acepta ESQUEMA.NOMBRE (el esquema se vuelve etiqueta) y muestra las columnas de la tabla seleccionada
+- pestañas de resultado con la cantidad de filas; pestañas del editor con el color de la conexión y punto de no guardado
+- navegador con filtro por tipo (Tablas, Vistas, Rutinas) y tablas favoritas arriba
+- pantalla inicial con los scripts recientes
+
+### en
+#### Side panel, production frame and better Ctrl+K
+- Log and History in an editor side panel (buttons at the end of the toolbar), out of the result tabs; history grouped by day
+- connection profiles as a frame: border and top strip on the editor with the profile name and server (Settings > Profiles > Style)
+- Ctrl+K accepts SCHEMA.NAME (the schema becomes a tag) and shows the columns of the selected table
+- result tabs with the row count; editor tabs with the connection color and an unsaved dot
+- navigator with a type filter (Tables, Views, Routines) and favorite tables on top
+- start screen with recent scripts
+
 ## 0.1.33 - 2026-12-14
 
 ### pt
