@@ -6,6 +6,20 @@ Uma seção por versão, a mais nova em cima: "## X.Y.Z - AAAA-MM-DD", depois "#
 Ver novidades) e o release do GitHub usa a seção da versão como notas.
 -->
 
+## 0.1.37 - 2026-12-15
+
+### pt
+#### Aviso ao fechar sem salvar
+- fechar uma aba com alterações não salvas (Ctrl+W, X, clique do meio, fechar outras) pede confirmação
+
+### es
+#### Aviso al cerrar sin guardar
+- cerrar una pestaña con cambios sin guardar (Ctrl+W, X, clic del medio, cerrar otras) pide confirmación
+
+### en
+#### Warning when closing unsaved tabs
+- closing a tab with unsaved changes (Ctrl+W, X, middle click, close others) asks for confirmation
+
 ## 0.1.36 - 2026-12-15
 
 ### pt

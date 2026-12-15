@@ -567,6 +567,12 @@ export default function App() {
   /** fecha várias abas; a conexão que fica sem nenhuma aba e tem transação aberta pergunta antes */
   const closeTabs = async (ids: number[]): Promise<boolean> => {
     const gone = new Set(ids);
+    // alterações não salvas (texto do script ou edições pendentes no grid): pergunta antes
+    const dirty = tabs.filter((x) => gone.has(x.id) && isDirty(x));
+    if (dirty.length) {
+      const names = dirty.slice(0, 5).map((x) => `• ${x.title}`).join("\n") + (dirty.length > 5 ? "\n…" : "");
+      if (!(await ask(`${dirty.length === 1 ? t.tabCloseDirty1 : t.tabCloseDirty.replace("{0}", String(dirty.length))}\n\n${names}`, true))) return false;
+    }
     const conIds = [...new Set(tabs.filter((x) => gone.has(x.id) && x.connId).map((x) => x.connId!))];
     for (const cid of conIds) {
       if (!connected.has(cid) || tabs.some((x) => !gone.has(x.id) && x.connId === cid)) continue;
