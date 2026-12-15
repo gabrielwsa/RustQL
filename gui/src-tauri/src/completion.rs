@@ -5,12 +5,14 @@
 //!
 //! O cache também vai para o disco (~/.cache/RustQL/meta/<conexão>.json): ao abrir o app,
 //! o editor já tem os nomes sem consultar o banco. O que veio do disco pode estar velho;
-//! quem precisa de certeza pede `fresh` e a entrada é buscada de novo (uma vez por execução).
+//! quem precisa de certeza pede `fresh` e a entrada é buscada de novo no banco, a não ser
+//! que tenha sido buscada há menos de [`FRESH_TTL`] (um DDL feito no editor durante a mesma
+//! execução aparece no próximo `fresh`, B9).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dbviwear_core::model::{ConnectionConfig, DbObject, DriverKind};
 use dbviwear_core::{Error, Result};
@@ -22,6 +24,15 @@ use crate::AppState;
 
 /// máximo de schemas carregados por chamada (evita pedidos enormes)
 const MAX_PER_CALL: usize = 16;
+
+/// `fresh` dentro deste prazo desde a última busca usa o que já está em memória: o
+/// verificador pode pedir a cada pausa na digitação, e um nome errado de verdade não
+/// pode virar uma consulta ao catálogo por tecla.
+const FRESH_TTL: Duration = Duration::from_secs(2);
+
+fn recent(t: Option<&Instant>) -> bool {
+    t.is_some_and(|t| t.elapsed() < FRESH_TTL)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Name {
@@ -45,10 +56,10 @@ struct ConnCache {
     data: Stored,
     /// já tentou ler do disco
     loaded: bool,
-    /// buscados do banco nesta execução (o resto veio do disco)
+    /// buscados do banco nesta execução, com a hora da busca (o resto veio do disco)
     fresh_schemas: bool,
-    fresh_tables: HashSet<String>,
-    fresh_cols: HashSet<String>,
+    fresh_tables: HashMap<String, Instant>,
+    fresh_cols: HashMap<String, Instant>,
 }
 
 #[derive(Default)]
@@ -89,7 +100,10 @@ impl CompletionCache {
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(Duration::from_secs(3)).await;
             let me = app.state::<CompletionCache>();
-            me.dirty.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+            // esquecida nesse meio tempo (conexão excluída/alterada): não regrava o arquivo
+            if !me.dirty.lock().unwrap_or_else(|e| e.into_inner()).remove(&id) {
+                return;
+            }
             let json = me.with(id, |c| serde_json::to_vec(&c.data));
             let Ok(json) = json else { return };
             // grava fora do lock, em temporário + rename
@@ -105,6 +119,17 @@ impl CompletionCache {
             .await;
         });
     }
+}
+
+/// Esquece os metadados da conexão: memória e arquivo `~/.cache/RustQL/meta/<id>.json`.
+/// Chamar ao excluir a conexão e ao salvá-la com host/porta/banco/usuário diferentes
+/// (os nomes guardados são de outro banco). Também cancela a gravação pendente.
+pub fn forget_connection(cache: &CompletionCache, id: Uuid) {
+    cache.dirty.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+    cache.conns.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+    let f = file(id);
+    let _ = std::fs::remove_file(f.with_extension("json.tmp"));
+    let _ = std::fs::remove_file(f);
 }
 
 #[derive(Debug, Serialize)]
@@ -230,7 +255,9 @@ pub async fn completion_names(
 
     let mut tables = BTreeMap::new();
     for s in want {
-        let must = fresh.contains(&s) && !cache.with(id, |c| c.fresh_tables.contains(&s));
+        // `fresh`: rebusca mesmo o que já veio do banco nesta execução (CREATE/DROP feito
+        // depois), salvo se a última busca foi há menos de FRESH_TTL
+        let must = fresh.contains(&s) && !cache.with(id, |c| recent(c.fresh_tables.get(&s)));
         if !must && let Some(t) = cache.with(id, |c| c.data.tables.get(&s).cloned()) {
             tables.insert(s, t);
             continue;
@@ -244,7 +271,7 @@ pub async fn completion_names(
         }
         cache.with(id, |c| {
             c.data.tables.insert(s.clone(), list.clone());
-            c.fresh_tables.insert(s.clone());
+            c.fresh_tables.insert(s.clone(), Instant::now());
         });
         cache.touch(&app, id);
         tables.insert(s, list);
@@ -265,7 +292,7 @@ pub async fn completion_columns(
 ) -> Result<Vec<Name>> {
     let key = col_key(&schema, &table);
     let cached = cache.with(id, |c| {
-        let ok = fresh != Some(true) || c.fresh_cols.contains(&key);
+        let ok = fresh != Some(true) || recent(c.fresh_cols.get(&key));
         c.data.columns.get(&key).filter(|_| ok).cloned()
     });
     if let Some(c) = cached {
@@ -280,7 +307,7 @@ pub async fn completion_columns(
     let cols = names(fetch_children(&state, id, path).await?, "column");
     cache.with(id, |c| {
         c.data.columns.insert(key.clone(), cols.clone());
-        c.fresh_cols.insert(key);
+        c.fresh_cols.insert(key, Instant::now());
     });
     cache.touch(&app, id);
     Ok(cols)
@@ -324,6 +351,26 @@ mod tests {
         assert_eq!(back.schemas, s.schemas);
         assert_eq!(back.tables["APP"], s.tables["APP"]);
         assert_eq!(back.columns[&col_key("APP", "T")][0].name, "ID");
+    }
+
+    #[test]
+    fn fresh_ttl_and_forget() {
+        assert!(!recent(None));
+        assert!(recent(Some(&Instant::now())));
+        assert!(!recent(Instant::now().checked_sub(FRESH_TTL + Duration::from_millis(10)).as_ref()));
+        // forget_connection: some da memória e do disco
+        let id = Uuid::new_v4();
+        let f = file(id);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(&f, b"{}").unwrap();
+        let cache = CompletionCache::default();
+        cache.with(id, |c| c.data.schemas = Some(list(&["X"])));
+        cache.dirty.lock().unwrap().insert(id);
+        forget_connection(&cache, id);
+        assert!(!f.exists());
+        assert!(cache.dirty.lock().unwrap().is_empty());
+        assert!(cache.with(id, |c| c.data.schemas.is_none()));
+        cache.conns.lock().unwrap().remove(&id);
     }
 
     #[test]

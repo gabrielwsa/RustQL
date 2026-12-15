@@ -7,7 +7,7 @@ import Spinner from "./Spinner";
 import { ask } from "./Confirm";
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api, ConnectionConfig, DbObject, DriverInfo, qualifiedName } from "../api";
-import { t } from "../i18n";
+import { pl, t } from "../i18n";
 import { isEntityPath, SCHEMA_FILTER } from "../entity/api";
 import "../entity/entity.css";
 import ObjectDialog from "../objects/ObjectDialog";
@@ -141,7 +141,12 @@ export default function Navigator(p: Props) {
   };
   const deleteFolder = async (path: string) => {
     const n = p.conns.filter((c) => inFolder(c, path)).length;
-    if (n && !(await ask(t.fldDeleteAsk.replace("{0}", path).replace("{1}", String(n))))) return;
+    const subs = allFolders.filter((x) => x.startsWith(path + "/")).length;
+    if (n || subs) {
+      const q = (n ? pl(n, t.fldDeleteAsk, t.fldDeleteAsk1) : t.fldDeleteAsk0).replace("{0}", path).replace("{1}", String(n))
+        + (subs ? " " + pl(subs, t.fldDeleteSubs, t.fldDeleteSubs1).replace("{0}", String(subs)) : "");
+      if (!(await ask(q))) return;
+    }
     dropFolder("conn", path);
     void setConnFolders(p.conns.filter((c) => inFolder(c, path)).map((c) => ({ c, folder: null })));
   };
@@ -264,7 +269,9 @@ export default function Navigator(p: Props) {
   }
   // pastas: sem pasta primeiro, depois por nome
   const rootList = [...groups.values()].sort((a, b) => (a.name ? 1 : 0) - (b.name ? 1 : 0) || a.name.localeCompare(b.name));
-  const allFolders = [...new Set([...Object.keys(fstore.conn), ...p.conns.map((c) => c.folder ?? "").filter(Boolean)])].sort();
+  // todas as pastas, incluindo as "pais" de subpastas (a de "a/b")
+  const allFolders = [...new Set([...Object.keys(fstore.conn), ...p.conns.map((c) => c.folder ?? "").filter(Boolean)]
+    .flatMap((f) => f.split("/").map((_, i, parts) => parts.slice(0, i + 1).join("/"))))].sort();
   // pasta de conexões: cabeçalho como nó da árvore (seta, ícone, nome, quantas conexões); recolhível
   const countConns = (f: FolderNode): number => f.conns.length + [...f.kids.values()].reduce((n, k) => n + countConns(k), 0);
   const renderFolder = (f: FolderNode, key: string, depth: number): React.ReactNode => {
@@ -445,7 +452,7 @@ export default function Navigator(p: Props) {
       )}
       {fDlg && (
         <FolderDialog initial={fDlg.old ? { name: fDlg.old, color: fstore.conn[fDlg.old]?.color ?? "" } : null}
-          taken={allFolders} onClose={() => setFDlg(null)} onSave={(n, col) => saveFolder(fDlg.old, n, col)} />
+          taken={allFolders} nested onClose={() => setFDlg(null)} onSave={(n, col) => saveFolder(fDlg.old, n, col)} />
       )}
       {moveConn && (
         <MoveDialog what={moveConn.name} folders={allFolders} current={moveConn.folder ?? ""} onClose={() => setMoveConn(null)}

@@ -119,7 +119,7 @@ pub async fn explain_plan(
         || state.sessions.lock().await.get(&id).is_some_and(|o| o.version.to_lowercase().contains("mariadb"));
     let (q, format) = explain_sql(driver, mariadb, &sql, analyze)?;
     let s = state.session(id).await?;
-    let mut s = s.lock().await;
+    let mut s = crate::connwait::lock(id, &s).await;
     let t0 = Instant::now();
     let res = s.execute(&q, None).await;
     crate::applog::result("explain", t0, &res, |r| r.rows.len());

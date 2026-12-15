@@ -256,6 +256,13 @@ mod tests {
         assert!(blocked("select 1e0delete from dbo.t where id=1", DriverKind::MsSql));
         assert!(blocked("select 1 begin tran", DriverKind::MsSql));
         assert!(blocked("select \"setval\"('s', 500)", DriverKind::Postgres));
+        // B1: `[`/`"`/crase dentro de string não escondem o resto
+        assert!(blocked("select '[' as a delete from dbo.canary where id=21 select ']' as b", DriverKind::MsSql));
+        assert!(blocked(
+            "with q as (select '[' as z), x as (delete from r4.canary where id=9 returning 1) select ']' from q, x",
+            DriverKind::Postgres
+        ));
+        assert!(blocked("select '\"' as a delete from t select '\"' as b", DriverKind::MySql));
         // leituras normais seguem liberadas
         assert!(!blocked("select 'C:\\' as p, [x] from t", DriverKind::MsSql));
         assert!(!blocked("describe t; desc t; show databases", DriverKind::MySql));

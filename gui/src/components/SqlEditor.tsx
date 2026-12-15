@@ -212,6 +212,9 @@ export default function SqlEditor(p: Props) {
     // classificação do backend: T-SQL sem `;` (`select 1 delete from t`), `\` por dialeto...
     const ro = await api.sqlReadOnly(sqls, conn.driver).catch(() => sqls.every(isReadOnlySql));
     if (!(await policyCheck(conn, t.prodConfirm, !ro))) return;
+    // R5: UPDATE/DELETE sem WHERE pergunta antes (Configurações > Comportamento)
+    if (!ro && settings().confirmNoWhere && (await api.sqlMissingWhere(sqls, conn.driver).catch(() => false))
+      && !(await ask(t.noWhereAsk, true))) return;
     if (store.s.busy) return;
     // o Log fica fechado: só volta quando der erro
     set((x) => ({ busy: true, mark: inflightMark(), logClosed: true, err: null, panel: x.panel === "log" ? (x.results[x.results.length - 1]?.id ?? "none") : x.panel }));
@@ -222,12 +225,19 @@ export default function SqlEditor(p: Props) {
       for (const sql of sqls) {
         try {
           const r = await api.execute(conn.id, sql, fetch);
-          addLog(sql, r.affected != null ? `${r.affected} ${pl(r.affected, t.affected, t.affected1)}, ${fmtMs(r.elapsed_ms)}`
-            : `${r.rows.length}${r.has_more ? "+" : ""} ${pl(r.has_more ? 2 : r.rows.length, t.rows, t.rows1)}, ${fmtMs(r.elapsed_ms)}`, true);
+          // PRINT/RAISERROR/RAISE NOTICE sem resultado nem linha afetada: só a mensagem (antes
+          // vinha também um "0 linhas afetadas" para cada PRINT); DML com aviso mostra os dois
+          const onlyNotices = !!r.notices?.length && r.columns.length === 0 && !r.affected;
+          if (!onlyNotices) {
+            addLog(sql, r.affected != null ? `${r.affected} ${pl(r.affected, t.affected, t.affected1)}, ${fmtMs(r.elapsed_ms)}`
+              : `${r.rows.length}${r.has_more ? "+" : ""} ${pl(r.has_more ? 2 : r.rows.length, t.rows, t.rows1)}, ${fmtMs(r.elapsed_ms)}`, true);
+          }
           // avisos do servidor vão para o Log e o deixam aberto (não somem em silêncio)
           if (r.notices?.length) {
             addLog(sql, r.notices.join("\n"), true); // fica no Log, sem abrir a aba
           }
+          // sem conjunto de resultados (DDL/DML): o verificador do editor reconfirma os nomes
+          if (r.columns.length === 0) window.dispatchEvent(new CustomEvent("rustql:sql-ran", { detail: conn.id }));
           const tab: ResTab = { id: 0, title: "", r, sql, fetch };
           if (mode === "script") {
             lastAny = tab;

@@ -25,3 +25,12 @@ export function friendlyError(msg: string): string {
   const hit = RULES.find(([re]) => re.test(msg));
   return hit ? `${hit[1]()} - ${msg}` : msg;
 }
+
+/** `UNREACHABLE|host:porta|detalhe` em texto legível; diz quando quem falhou foi o túnel SSH */
+export function unreachableText(msg: string, c?: { host: string; ssh?: { host: string } | null } | null): string {
+  const [, target = "", ...rest] = msg.split("|");
+  const detail = rest.join("|").trim();
+  // com túnel, o banco é alcançado por dentro dele: alvo diferente do host do banco = servidor SSH
+  const ssh = !!c?.ssh && !target.startsWith(`${c.host}:`);
+  return `${ssh ? t.sshUnreachable : t.dbUnreachable} ${target}${detail ? ` (${detail})` : ""}`;
+}

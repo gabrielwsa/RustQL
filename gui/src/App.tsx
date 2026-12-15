@@ -3,6 +3,7 @@ import ErdView from "./components/ErdView";
 import { moveScriptConn, scriptConn, setScriptConn } from "./scriptConn";
 import TabStrip from "./components/TabStrip";
 import { api, ConnectionConfig, DriverInfo, PASSWORD_REQUIRED, qualifiedName, UNREACHABLE } from "./api";
+import { unreachableText } from "./errors";
 import Navigator from "./components/Navigator";
 import QuickOpen, { type Hit } from "./components/QuickOpen";
 import DataTab from "./components/DataTab";
@@ -60,7 +61,10 @@ export default function App() {
   const [askingSsh, setAskingSsh] = useState<{ conn: ConnectionConfig; error: string | null; password?: string } | null>(null);
   const [tabs, setTabs] = useState<ScriptTab[]>([]); // começa na tela inicial
   const [active, setActive] = useState<number>(-1);
-  const [status, setStatus] = useState("");
+  const [status, setStatusText] = useState("");
+  // conexão a que o aviso da barra se refere: trocar para aba de outra conexão limpa o aviso
+  const [statusConn, setStatusConn] = useState<string | null>(null);
+  const setStatus = (text: string, conn?: string | null) => { setStatusText(text); setStatusConn(conn ?? null); };
   const [sideW, setSideW] = useState(() => Number(localStorage.getItem("sideW")) || SIDE_DEFAULT);
   const saveSideW = (w: number) => {
     const v = Math.round(Math.min(Math.max(w, 200), window.innerWidth * 0.6));
@@ -218,12 +222,11 @@ export default function App() {
 
   // servidor fora de alcance: aviso no centro, não só na barra de status
   const showUnreachable = (msg: string, c: ConnectionConfig | null) => {
-    // UNREACHABLE|host:porta|detalhe: mostra onde tentou e o motivo (recusada, tempo, DNS)
-    const [, target, ...rest] = msg.split("|");
-    const detail = rest.join("|").trim();
-    const name = c?.name ?? target;
-    setStatus(`${t.connectFailed}: ${name} (${target}${detail ? ` - ${detail}` : ""})`);
-    inform(`${t.connectFailed}: ${name}\n\n${target}${detail ? `\n${detail}` : ""}`);
+    // UNREACHABLE|host:porta|detalhe: mostra onde tentou e o motivo (recusada, tempo, DNS); SSH ou banco
+    const text = unreachableText(msg, c);
+    const name = c?.name ?? msg.split("|")[1];
+    setStatus(`${t.connectFailed}: ${name} - ${text}`, c?.id);
+    inform(`${t.connectFailed}: ${name}\n\n${text}`);
   };
 
   // tentativa de conexão em andamento por conexão: Cancelar no diálogo de senha avança o
@@ -263,7 +266,7 @@ export default function App() {
       if (msg === SSH_PASSWORD_REQUIRED) { setStatus(""); setAsking(null); setAskingSsh({ conn: c, error: null, password }); return; }
       if (msg.startsWith("SSH")) {
         if (ssh?.password !== undefined) return setAskingSsh({ conn: c, error: msg, password });
-        setAsking(null); setStatus(msg); inform(`${t.connectFailed}: ${c.name}\n\n${msg}`);
+        setAsking(null); setStatus(msg, c.id); inform(`${t.connectFailed}: ${c.name}\n\n${msg}`);
         return;
       }
       setAskingSsh(null);
@@ -272,7 +275,7 @@ export default function App() {
       else if (password !== undefined) setAsking({ conn: c, error: msg });
       // senha guardada não serve mais (trocaram a senha): pede de novo
       else if (isAuthError(msg)) { setStatus(""); setAsking({ conn: c, error: msg }); }
-      else { setStatus(msg); inform(`${t.connectFailed}: ${c.name}\n\n${msg}`); }
+      else { setStatus(msg, c.id); inform(`${t.connectFailed}: ${c.name}\n\n${msg}`); }
     } finally {
       if (!stale()) setConnecting((s) => { const n = new Set(s); n.delete(c.id); return n; });
     }
@@ -641,7 +644,16 @@ export default function App() {
       setConnected((m) => { if (!m.has(id)) return m; const n = new Map(m); n.delete(id); return n; });
       unloadConnRef.current(id);
       const c = connsRef.current.find((x) => x.id === id);
-      setStatus(`${t.connLost}: ${c?.name ?? id}`);
+      setStatus(`${t.connLost}: ${c?.name ?? id}`, id);
+    });
+    return () => { void un.then((f) => f()); };
+  }, []);
+  // R6: chamadas esperando a sessão da conexão (ocupada por outra consulta): aviso na barra de status
+  const [connWait, setConnWait] = useState<Map<string, number>>(new Map());
+  useEffect(() => {
+    const un = listen<[string, number]>("conn-wait", (e) => {
+      const [id, n] = e.payload;
+      setConnWait((m) => { const x = new Map(m); if (n > 0) x.set(id, n); else x.delete(id); return x; });
     });
     return () => { void un.then((f) => f()); };
   }, []);
@@ -705,6 +717,11 @@ export default function App() {
   const tab: ScriptTab | undefined = tabs.find((x) => x.id === active) ?? tabs[0];
   useKeymap();
   const tabConn = (tab && conns.find((c) => c.id === tab.connId)) ?? null;
+  // aviso de erro de outra conexão não fica preso ao trocar para aba de outra conexão
+  useEffect(() => {
+    if (statusConn && tabConn && tabConn.id !== statusConn) setStatus("");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tabConn?.id]);
 
   // aba de tabela (dados ou definições): objeto, schema e menu do botão direito
   const tabObj = (x: ScriptTab) => {
@@ -878,6 +895,11 @@ export default function App() {
         <footer className="status">
           <span className="status-left">
             {tabConn && <ConnInfo c={tabConn} on={connected.has(tabConn.id)} />}
+            {connWait.size > 0 && (
+              <span className="connecting" title={t.connWaitHint}>
+                <Spinner size={12} /> {t.connWaiting.replace("{0}", [...connWait.keys()].map((id) => conns.find((c) => c.id === id)?.name ?? id).join(", "))}
+              </span>
+            )}
             {ddlBusy.size > 0 && (
               <span className="connecting">
                 <Spinner size={12} /> {t.ddlLoadingOf} {[...ddlBusy.values()].join(", ")}...

@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod entity_cmd;
+mod connwait;
 mod objects; // objects
 mod edit; // grid-edit
 mod export;
@@ -24,7 +25,7 @@ use std::time::Instant;
 
 use dbviwear_core::dbeaver;
 use dbviwear_core::driver::{CancelHandle, DriverInfo, DriverRegistry, Session};
-use dbviwear_core::model::{ConnectionConfig, DbObject, ObjectPath, QueryResult};
+use dbviwear_core::model::{ConnectionConfig, DbObject, DriverKind, ObjectPath, QueryResult};
 use dbviwear_core::profile::{self, ProfileStore};
 use dbviwear_core::sql::{self, Statement};
 use dbviwear_core::store::ConnectionStore;
@@ -175,6 +176,7 @@ fn parse_url(url: String) -> Result<ParsedUrl> {
 #[tauri::command]
 async fn save_connection(
     state: tauri::State<'_, AppState>,
+    meta: tauri::State<'_, completion::CompletionCache>,
     mut cfg: ConnectionConfig,
     password: Option<String>,
     ssh_password: Option<String>,
@@ -189,7 +191,14 @@ async fn save_connection(
     } else if let Some(p) = ssh_password.filter(|p| !p.is_empty()) {
         tunnel::save_secret(cfg.id, &p)?;
     }
-    state.store.lock().await.upsert(cfg)
+    let mut store = state.store.lock().await;
+    // outro servidor/banco/usuário: os nomes guardados para o autocompletar são de outro lugar (B9)
+    if let Ok(old) = store.get(cfg.id)
+        && (old.driver != cfg.driver || old.host != cfg.host || old.port != cfg.port || old.database != cfg.database || old.user != cfg.user)
+    {
+        completion::forget_connection(&meta, cfg.id);
+    }
+    store.upsert(cfg)
 }
 
 /// Importa as conexões do DBeaver (sem usuários/senhas, que lá ficam cifrados).
@@ -202,6 +211,7 @@ async fn import_dbeaver(state: tauri::State<'_, AppState>) -> Result<dbeaver::Im
     let mut store = state.store.lock().await;
     let profiles = state.profiles.lock().await.list().to_vec();
     let mut total = dbeaver::ImportReport::default();
+    let avail: Vec<DriverKind> = state.registry.catalog().into_iter().filter(|d| d.available).map(|d| d.kind).collect();
     for f in files {
         // N9: arquivo ruim (JSON quebrado, sem permissão) não derruba os outros
         let (conns, rep) = match dbeaver::import_file(&f, store.list(), &profiles) {
@@ -211,20 +221,30 @@ async fn import_dbeaver(state: tauri::State<'_, AppState>) -> Result<dbeaver::Im
                 continue;
             }
         };
+        total.skipped.extend(rep.skipped);
         for c in conns {
+            // banco sem driver no RustQL (Oracle, Db2 LUW...): vai para Ignoradas, não vira conexão que só falha ao conectar
+            if !avail.contains(&c.driver) {
+                total.skipped.push((c.name.clone(), format!("driver {} ainda não disponível no RustQL", c.driver.label())));
+                continue;
+            }
+            total.added.push(c.name.clone());
             store.upsert(c)?;
         }
-        total.added.extend(rep.added);
-        total.skipped.extend(rep.skipped);
     }
     Ok(total)
 }
 
 #[tauri::command]
-async fn delete_connection(state: tauri::State<'_, AppState>, id: Uuid) -> Result<()> {
+async fn delete_connection(
+    state: tauri::State<'_, AppState>,
+    meta: tauri::State<'_, completion::CompletionCache>,
+    id: Uuid,
+) -> Result<()> {
     disconnect(state.clone(), id).await?;
     vault::delete(id)?;
     tunnel::delete_secret(id)?;
+    completion::forget_connection(&meta, id);
     state.store.lock().await.remove(id)
 }
 
@@ -333,7 +353,7 @@ async fn children(state: tauri::State<'_, AppState>, id: Uuid, path: ObjectPath)
             return entity_cmd::root(&state, id).await; // aplica o filtro de schemas
         }
         let s = state.session(id).await?;
-        let mut s = s.lock().await;
+        let mut s = connwait::lock(id, &s).await;
         s.children(&path).await
     };
     let t0 = Instant::now();
@@ -353,7 +373,7 @@ async fn children(state: tauri::State<'_, AppState>, id: Uuid, path: ObjectPath)
 #[tauri::command]
 async fn ddl(state: tauri::State<'_, AppState>, id: Uuid, path: ObjectPath) -> Result<String> {
     let s = state.session(id).await?;
-    let mut s = s.lock().await;
+    let mut s = connwait::lock(id, &s).await;
     let r = s.ddl(&path).await;
     match &r {
         Ok(d) => applog::line(&format!("ddl {path:?} ok {} caracteres", d.len())),
@@ -391,7 +411,7 @@ async fn execute(
         None => state.policy_guard(id, &sql).await?,
     }
     let sess = state.session(id).await?;
-    let mut s = sess.lock().await;
+    let mut s = connwait::lock(id, &sess).await;
     let t0 = Instant::now();
     let mut res = s.execute(&sql, fetch_size).await;
     if let Some(c) = res.as_ref().ok().and_then(|r| r.cursor) {
@@ -455,7 +475,7 @@ async fn fetch_more(
     n: usize,
 ) -> Result<Option<QueryResult>> {
     let sess = state.session(id).await?;
-    let mut s = sess.lock().await;
+    let mut s = connwait::lock(id, &sess).await;
     let t0 = Instant::now();
     let res = s.fetch_more(cursor, n).await;
     if let Some(c) = res.as_ref().ok().and_then(|r| r.as_ref()).and_then(|r| r.cursor) {
@@ -576,6 +596,7 @@ fn main() {
         .manage(transfer::Transfers::default())
         .setup(|app| {
             update::start(app.handle().clone());
+            connwait::init(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

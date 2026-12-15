@@ -236,6 +236,73 @@ enum PgCur {
     Portal(Portal),
     /// DECLARE dbviwear_cur (tipos lidos como texto), dentro do SAVEPOINT dbviwear_sp
     Text(Vec<Type>),
+    /// resultado lido até o fim (leitura adiante, B11): cursor e transação já fechados,
+    /// as páginas saem de `extra` sem nada aberto no servidor
+    Done,
+}
+
+/// Leitura adiante: com cursor na transação NOSSA, lê até `AHEAD_PAGES` páginas a mais
+/// (no máximo `AHEAD_ROWS` linhas / ~`AHEAD_BYTES`). Se o resultado acaba ali, fecha
+/// cursor e transação na hora: a sessão não fica `idle in transaction` segurando o
+/// AccessShareLock (ALTER de outra sessão esperava até o lock_timeout, B11).
+const AHEAD_PAGES: usize = 4;
+const AHEAD_ROWS: usize = 5000;
+const AHEAD_BYTES: usize = 4 << 20;
+
+/// Tamanho aproximado de uma linha (para limitar a leitura adiante).
+fn row_bytes(r: &[Value]) -> usize {
+    r.iter()
+        .map(|v| match v {
+            Value::Text(t) | Value::Bytes(t) => t.len() + 8,
+            _ => 8,
+        })
+        .sum()
+}
+
+/// Próximas `want` linhas do portal/cursor guardado (`Done`: nenhuma).
+async fn fetch_rows(client: &mut Client, cur: &PgCur, want: usize) -> Result<Vec<Vec<Value>>> {
+    match cur {
+        PgCur::Portal(p) => {
+            // BEGIN dentro da transação aberta vira só um WARNING; o Transaction é
+            // esquecido para não mandar COMMIT/ROLLBACK
+            let tx = client.transaction().await.map_err(pg_err)?;
+            let max = i32::try_from(want).unwrap_or(i32::MAX);
+            let rows = tx.query_portal(p, max).await.map_err(pg_err);
+            std::mem::forget(tx);
+            rows.map(|rows| rows.iter().map(decode_row).collect())
+        }
+        PgCur::Text(types) => client
+            .simple_query(&format!("FETCH FORWARD {want} FROM dbviwear_cur"))
+            .await
+            .map_err(pg_err)
+            .map(|msgs| {
+                msgs.iter()
+                    .filter_map(|m| match m {
+                        SimpleQueryMessage::Row(r) => Some((0..r.len()).map(|i| text_value(types.get(i), r.get(i))).collect()),
+                        _ => None,
+                    })
+                    .collect()
+            }),
+        PgCur::Done => Ok(Vec::new()),
+    }
+}
+
+/// Lê adiante (ver `AHEAD_PAGES`). `Ok((linhas, true))` = o resultado acabou.
+async fn read_ahead(client: &mut Client, cur: &PgCur, fetch: usize) -> Result<(Vec<Vec<Value>>, bool)> {
+    let total = fetch.saturating_mul(AHEAD_PAGES).min(AHEAD_ROWS);
+    let chunk = fetch.max(50);
+    let (mut rows, mut bytes) = (Vec::new(), 0usize);
+    while rows.len() < total && bytes < AHEAD_BYTES {
+        let want = chunk.min(total - rows.len());
+        let got = fetch_rows(client, cur, want).await?;
+        let n = got.len();
+        bytes += got.iter().map(|r| row_bytes(r)).sum::<usize>();
+        rows.extend(got);
+        if n < want {
+            return Ok((rows, true));
+        }
+    }
+    Ok((rows, false))
 }
 
 impl PgSession {
@@ -330,6 +397,39 @@ impl PgSession {
         } else {
             text_all(client, sql, &stmt, fetch).await
         };
+        // B11: na transação nossa, lê adiante; se acabou, fecha cursor e transação já
+        let mut ahead: Vec<Vec<Value>> = Vec::new();
+        let mut rolled_back = false;
+        if own && res.is_ok() {
+            let got = match &kept {
+                Some((cur, _)) => Some(read_ahead(client, cur, limited.unwrap_or(1)).await),
+                None => None,
+            };
+            match got {
+                Some(Ok((rows, true))) => {
+                    ahead = rows;
+                    if let Some((cur, _)) = &mut kept {
+                        let close = match std::mem::replace(cur, PgCur::Done) {
+                            PgCur::Portal(p) => {
+                                drop(p); // manda o Close do portal
+                                "COMMIT"
+                            }
+                            _ => "CLOSE dbviwear_cur; RELEASE SAVEPOINT dbviwear_sp; COMMIT",
+                        };
+                        client.batch_execute(close).await.map_err(pg_err)?;
+                    }
+                }
+                Some(Ok((rows, false))) => ahead = rows,
+                Some(Err(_)) => {
+                    // erro adiante (ex.: divisão por zero numa linha à frente): entrega a
+                    // 1ª página sem cursor; a tela refaz a consulta e mostra o erro então
+                    kept = None;
+                    let _ = client.batch_execute("ROLLBACK").await;
+                    rolled_back = true;
+                }
+                None => {}
+            }
+        }
         let got = take(&notices);
         // cursor de texto guardado: os formatos voltam no release
         let restore = match (&kept, restore) {
@@ -341,7 +441,7 @@ impl PgSession {
             (_, None) => None,
         };
         // cursor guardado: a transação nossa fica aberta até o próximo pedido (release)
-        if own && !portal_path && kept.is_none() {
+        if own && !portal_path && kept.is_none() && !rolled_back {
             match &res {
                 Ok(_) => client.batch_execute("COMMIT").await.map_err(pg_err)?,
                 Err(_) => {
@@ -355,7 +455,9 @@ impl PgSession {
         if let Some((cur, extra)) = kept {
             self.last_cursor += 1;
             r.cursor = Some(self.last_cursor);
-            self.open = Some(PgOpen { id: self.last_cursor, cur, columns: r.columns.clone(), extra: vec![extra], own: state == b'I', restore });
+            let mut buf = vec![extra];
+            buf.extend(ahead);
+            self.open = Some(PgOpen { id: self.last_cursor, cur, columns: r.columns.clone(), extra: buf, own: state == b'I', restore });
         }
         Ok(r)
     }
@@ -363,8 +465,14 @@ impl PgSession {
     /// Fecha o cursor guardado (e confirma a transação nossa) antes de outro pedido.
     async fn release(&mut self) -> Result<()> {
         let Some(o) = self.open.take() else { return Ok(()) };
+        if matches!(o.cur, PgCur::Done) {
+            // nada aberto no servidor: o resto já lido sobrevive a outros pedidos
+            self.open = Some(o);
+            return Ok(());
+        }
         let c = self.c()?;
         let close = match o.cur {
+            PgCur::Done => unreachable!("tratado acima"),
             PgCur::Portal(p) => {
                 drop(p); // manda o Close do portal
                 if o.own { "COMMIT" } else { "" }
@@ -387,38 +495,18 @@ impl PgSession {
         }
         let mut o = self.open.take().expect("conferido acima");
         let notices = self.notices.clone();
-        // a linha a mais da página anterior já está aqui: pede só o que falta
-        let want = (n + 1).saturating_sub(o.extra.len()).max(1);
+        // as linhas já lidas (a mais da página anterior e a leitura adiante) estão aqui:
+        // pede ao servidor só o que falta
+        let need = (n + 1).saturating_sub(o.extra.len());
         let client = self.client.as_mut().ok_or_else(|| Error::NotConnected("postgres".into()))?;
-        let rows = match &o.cur {
-            PgCur::Portal(p) => {
-                // BEGIN dentro da transação aberta vira só um WARNING; o Transaction é
-                // esquecido para não mandar COMMIT/ROLLBACK
-                let tx = client.transaction().await.map_err(pg_err)?;
-                let max = i32::try_from(want).unwrap_or(i32::MAX);
-                let rows = tx.query_portal(p, max).await.map_err(pg_err);
-                std::mem::forget(tx);
-                rows.map(|rows| rows.iter().map(decode_row).collect::<Vec<_>>())
-            }
-            PgCur::Text(types) => client
-                .simple_query(&format!("FETCH FORWARD {want} FROM dbviwear_cur"))
-                .await
-                .map_err(pg_err)
-                .map(|msgs| {
-                    msgs.iter()
-                        .filter_map(|m| match m {
-                            SimpleQueryMessage::Row(r) => Some((0..r.len()).map(|i| text_value(types.get(i), r.get(i))).collect()),
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>()
-                }),
-        };
+        let rows = if need == 0 { Ok(Vec::new()) } else { fetch_rows(client, &o.cur, need).await };
         take(&notices);
         let rows = match rows {
             Ok(r) => r,
             Err(e) => {
                 // falhou no meio: desfaz a transação nossa (ou só o savepoint na do usuário)
                 let undo = match (&o.cur, o.own) {
+                    (PgCur::Done, _) => "",
                     (_, true) => "ROLLBACK",
                     (PgCur::Text(_), false) => "ROLLBACK TO SAVEPOINT dbviwear_sp; RELEASE SAVEPOINT dbviwear_sp",
                     (PgCur::Portal(_), false) => "",
@@ -434,11 +522,15 @@ impl PgSession {
         };
         let mut all = std::mem::take(&mut o.extra);
         all.extend(rows);
-        let (mut r, extra) = finish_keep(o.columns.clone(), all, Some(n));
-        if let Some(extra) = extra {
+        // página = n primeiras; o resto (>= 1 se há mais) começa a próxima
+        let rest = if all.len() > n { all.split_off(n) } else { Vec::new() };
+        let mut r = QueryResult { columns: o.columns.clone(), rows: all, has_more: !rest.is_empty(), ..Default::default() };
+        if !rest.is_empty() {
             self.last_cursor += 1;
             r.cursor = Some(self.last_cursor);
-            self.open = Some(PgOpen { id: self.last_cursor, extra: vec![extra], ..o });
+            self.open = Some(PgOpen { id: self.last_cursor, extra: rest, ..o });
+        } else if matches!(o.cur, PgCur::Done) {
+            // acabou: nada a fechar no servidor
         } else {
             self.open = Some(o);
             self.release().await?;
@@ -820,7 +912,11 @@ impl Session for PgSession {
 
     async fn close_cursor(&mut self, cursor: u64) -> Result<()> {
         if self.open.as_ref().is_some_and(|o| o.id == cursor) {
-            self.release().await?;
+            if self.open.as_ref().is_some_and(|o| matches!(o.cur, PgCur::Done)) {
+                self.open = None;
+            } else {
+                self.release().await?;
+            }
         }
         Ok(())
     }

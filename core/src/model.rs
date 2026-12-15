@@ -233,14 +233,19 @@ impl ConnectionConfig {
                 c.properties.insert("libraries".into(), std::mem::take(&mut c.database).to_uppercase());
             }
             c.name = c.host.clone();
-            for (k, v) in props {
-                match k.as_str() {
-                    "naming" | "libraries" => { c.properties.insert(k, v); }
-                    "user" if c.user.is_empty() => c.user = v,
-                    "password" if password.is_none() => password = Some(v),
-                    _ => {}
-                }
+        }
+        // parâmetros na URL: `?user=a&password=b` (PG/MySQL), `;databaseName=x;user=sa;password=y` (SQL Server JDBC)
+        for (k, v) in props {
+            match k.as_str() {
+                "naming" | "libraries" if driver == DriverKind::Db2i => { c.properties.insert(k, v); }
+                "user" | "username" if c.user.is_empty() => c.user = v,
+                "password" if password.is_none() => password = Some(v),
+                "databasename" | "database" | "dbname" if c.database.is_empty() && driver != DriverKind::Db2i => c.database = v,
+                _ => {}
             }
+        }
+        if driver != DriverKind::Db2i {
+            c.name = if c.database.is_empty() { c.host.clone() } else { format!("{}@{}", c.database, c.host) };
         }
         Ok((c, password))
     }
@@ -266,6 +271,18 @@ fn percent_decode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn url_query_params() {
+        let (c, pw) = ConnectionConfig::from_url("postgresql://db.local/vendas?user=a&password=b").unwrap();
+        assert_eq!((c.user.as_str(), pw.as_deref(), c.name.as_str()), ("a", Some("b"), "vendas@db.local"));
+        let (c, pw) = ConnectionConfig::from_url("jdbc:sqlserver://srv:1433;databaseName=x;user=sa;password=p%3B1").unwrap();
+        assert_eq!((c.driver, c.database.as_str(), c.user.as_str(), pw.as_deref()), (DriverKind::MsSql, "x", "sa", Some("p;1")));
+        assert_eq!(c.name, "x@srv");
+        // usuário/senha antes do @ valem mais que os parâmetros
+        let (c, pw) = ConnectionConfig::from_url("mysql://u:s@h/d?user=o&password=o").unwrap();
+        assert_eq!((c.user.as_str(), pw.as_deref()), ("u", Some("s")));
+    }
 
     #[test]
     fn url_postgres_full() {

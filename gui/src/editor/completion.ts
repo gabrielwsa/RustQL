@@ -23,13 +23,31 @@ export interface Meta {
   columns: Map<string, MetaName[]>;
   /** pedido de schemas em andamento */
   loading: Promise<void> | null;
-  /** já confirmados no banco nesta execução (o cache pode ter vindo do disco) */
-  verified: Set<string>;
+  /** hora (ms) da última confirmação no banco de cada schema/tabela: o cache pode ter vindo
+   *  do disco ou estar velho por um CREATE/ALTER feito depois (ver `needsVerify`) */
+  verified: Map<string, number>;
+}
+
+/** Reconfirma no banco no máximo a cada 5 s por chave (o backend ainda limita a 1 busca a cada 2 s). */
+const VERIFY_MS = 5000;
+export function needsVerify(m: Meta, key: string): boolean {
+  const at = m.verified.get(key);
+  return at === undefined || Date.now() - at >= VERIFY_MS;
 }
 
 const metas = new Map<string, Meta>();
 
 /** Esquece o cache da conexão; o próximo pedido recarrega do banco. */
+/** Depois de executar SQL: o que foi confirmado volta a ser confirmado no próximo check. */
+export function markStale(connId: string): void {
+  metas.get(connId)?.verified.clear();
+}
+
+/** Esquece o cache em memória da conexão (conexão excluída ou com host/banco alterado). */
+export function forgetMeta(connId: string): void {
+  metas.delete(connId);
+}
+
 export async function refreshMeta(connId: string): Promise<void> {
   metas.delete(connId);
   const m = newMeta();
@@ -38,7 +56,7 @@ export async function refreshMeta(connId: string): Promise<void> {
 }
 
 function newMeta(): Meta {
-  return { schemas: [], defaults: [], tables: new Map(), columns: new Map(), loading: null, verified: new Set() };
+  return { schemas: [], defaults: [], tables: new Map(), columns: new Map(), loading: null, verified: new Map() };
 }
 
 export async function load(connId: string, m: Meta, schemas: string[], refresh = false, fresh: string[] = []): Promise<void> {

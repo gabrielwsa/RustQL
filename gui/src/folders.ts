@@ -35,7 +35,11 @@ export const folderColor = (kind: FolderKind, name: string) => store[kind][name]
 /** cria ou altera (renomear move as entradas; para conexões, quem grava as conexões é o chamador) */
 export function putFolder(kind: FolderKind, name: string, color: string, old?: string) {
   const list = { ...store[kind] };
-  if (old && old !== name) delete list[old];
+  if (old && old !== name) {
+    delete list[old];
+    // subpastas ("old/x") acompanham o novo nome
+    for (const k of Object.keys(list)) if (k.startsWith(old + "/")) { list[name + k.slice(old.length)] = list[k]; delete list[k]; }
+  }
   list[name] = { color };
   let scriptIn = store.scriptIn;
   if (kind === "script" && old && old !== name) {
@@ -44,10 +48,10 @@ export function putFolder(kind: FolderKind, name: string, color: string, old?: s
   save({ ...store, [kind]: list, scriptIn });
 }
 
-/** apaga a pasta; os itens dela saem para a raiz */
+/** apaga a pasta e as subpastas ("name/x"); os itens delas saem para a raiz */
 export function dropFolder(kind: FolderKind, name: string) {
   const list = { ...store[kind] };
-  delete list[name];
+  for (const k of Object.keys(list)) if (k === name || k.startsWith(name + "/")) delete list[k];
   const scriptIn = kind === "script" ? Object.fromEntries(Object.entries(store.scriptIn).filter(([, d]) => d !== name)) : store.scriptIn;
   save({ ...store, [kind]: list, scriptIn });
 }

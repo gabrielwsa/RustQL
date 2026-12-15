@@ -81,7 +81,7 @@ const nn = (s: string) => (s.trim() ? s : null);
 /** N4: aplicou só parte (MySQL/Db2, sem transação): as pendências que não rodaram e o erro.
  *  Fora do componente: recarregar a entidade desmonta o editor (EntityEditor mostra
  *  "carregando"), e um ref perderia tudo. Chave: conexão + schema + tabela. */
-const leftovers = new Map<string, { rows: Row[]; keys: Set<string>; err: string }>();
+const leftovers = new Map<string, { rows: Row[]; keys: Set<string>; err: string; seen?: Entity }>();
 
 interface Props {
   conn: ConnectionConfig;
@@ -109,9 +109,13 @@ export default function ColumnsEditor({ conn, ent, onApplied }: Props) {
   useEffect(() => { objectsApi.types(drv).then(setTypes, () => setTypes([])); }, [drv]);
   useEffect(() => {
     const fresh = ent.columns.map((c) => fromEntity(c, drv));
-    const p = leftovers.get(stashKey);
-    leftovers.delete(stashKey);
+    let p = leftovers.get(stashKey);
+    // R1: vale para a PRIMEIRA entidade recarregada depois do apply. Não apaga ao usar:
+    // o StrictMode (dev) roda o efeito duas vezes ao montar e a 2ª vez achava o mapa
+    // vazio (pendência e erro sumiam). Uma recarga seguinte (outra entidade) descarta.
+    if (p?.seen && p.seen !== ent) { leftovers.delete(stashKey); p = undefined; }
     if (!p) { setRows(fresh); setRunErr(null); return; }
+    p.seen = ent;
     // pela coluna de origem; ou pelo nome novo (o RENAME rodou e o resto da alteração não)
     const out = fresh.map((f) => {
       const o = p.rows.find((r) => r.orig && p.keys.has(r.key) && r.orig.name === f.orig!.name)
@@ -173,7 +177,7 @@ export default function ColumnsEditor({ conn, ent, onApplied }: Props) {
     }]);
   };
   const toggleDrop = (i: number) => setRows((rs) => (rs[i].orig ? rs.map((r, j) => (j === i ? { ...r, drop: !r.drop } : r)) : rs.filter((_, j) => j !== i)));
-  const discard = () => { setRows(ent.columns.map((c) => fromEntity(c, drv))); setRunErr(null); };
+  const discard = () => { leftovers.delete(stashKey); setRows(ent.columns.map((c) => fromEntity(c, drv))); setRunErr(null); };
 
   const script = joinScript(stmts);
   const dirty = ops.length > 0;
@@ -189,6 +193,7 @@ export default function ColumnsEditor({ conn, ent, onApplied }: Props) {
     } else if (drops && !(await ask(t.objConfirmDrop + myNote + `\n\n${script}`, true))) return;
     setBusy(true);
     setRunErr(null);
+    leftovers.delete(stashKey);
     // B5: o backend roda numa transação (PG/SQLite/SQL Server) ou para no 1º erro
     // (MySQL/Db2); o erro sempre aparece e o que não rodou continua pendente
     const run = stmts, per = opStmts, keys = opKeys;

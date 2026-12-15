@@ -1,8 +1,9 @@
 import Spinner from "./Spinner";
 import Select from "./Select";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { open as openFile } from "@tauri-apps/plugin-dialog";
-import { api, ConnectionConfig, DriverInfo, DriverKind, PASSWORD_REQUIRED, SshAuth, SshTunnel } from "../api";
+import { api, ConnectionConfig, DriverInfo, DriverKind, PASSWORD_REQUIRED, SshAuth, SshTunnel, UNREACHABLE } from "../api";
+import { unreachableText } from "../errors";
 import { isHostKey, SSH_PASSWORD_REQUIRED, trustHostKey } from "./SshPrompt";
 import { t } from "../i18n";
 import { useProfiles } from "../profiles";
@@ -97,12 +98,20 @@ export default function ConnectionDialog({ initial, drivers, onSave, onClose }: 
     set({ driver: kind, port: d.default_port, host: d.file_based ? "" : c.host || "localhost" });
   };
 
+  // nome que veio da última URL: enquanto o usuário não o mudar, acompanha a URL nova
+  const urlName = useRef<string | null>(null);
+  const urlPw = useRef<string | null>(null);
   const fromUrl = async () => {
     try {
       const r = await api.parseUrl(url);
-      setC({ ...r.cfg, id: c.id, name: c.name || r.cfg.name, folder: c.folder, profile_id: c.profile_id, save_password: c.save_password });
+      const keepName = !!c.name && c.name !== urlName.current;
+      urlName.current = r.cfg.name;
+      setC({ ...r.cfg, id: c.id, name: keepName ? c.name : r.cfg.name, folder: c.folder, profile_id: c.profile_id, save_password: c.save_password });
       setMsg(null);
+      // a senha da URL anterior não fica no formulário (a digitada à mão fica, se a URL não trouxer outra)
       if (r.password) setPassword(r.password);
+      else if (urlPw.current !== null && password === urlPw.current) setPassword("");
+      urlPw.current = r.password ?? null;
       setUrl("");
       setMsg(null);
     } catch (e) { setMsg({ ok: false, text: String(e) }); }
@@ -129,6 +138,7 @@ export default function ConnectionDialog({ initial, drivers, onSave, onClose }: 
       }
       if (m === PASSWORD_REQUIRED && !emptyPw) return await test(trust, true);
       const text = m === SSH_PASSWORD_REQUIRED ? (c.ssh?.auth === "key" ? t.cdNeedSshPassphrase : t.cdNeedSshPassword)
+        : m.startsWith(UNREACHABLE) ? unreachableText(m, c)
         : emptyPw ? `${t.cdTestEmptyPw}\n${m}` : m;
       setMsg({ ok: false, text });
     } finally { setTesting(false); }

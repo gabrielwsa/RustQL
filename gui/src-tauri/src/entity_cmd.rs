@@ -11,7 +11,7 @@ use crate::AppState;
 #[tauri::command]
 pub async fn object_entity(state: tauri::State<'_, AppState>, conn_id: Uuid, path: ObjectPath) -> Result<Entity> {
     let s = state.session(conn_id).await?;
-    let mut s = s.lock().await;
+    let mut s = crate::connwait::lock(conn_id, &s).await;
     s.entity(&path).await
 }
 
@@ -27,6 +27,6 @@ pub async fn root(state: &AppState, id: Uuid) -> Result<Vec<DbObject>> {
         .and_then(|c| c.properties.get(SchemaFilter::PROPERTY).map(|f| SchemaFilter::parse(f)))
         .unwrap_or_default();
     let s = state.session(id).await?;
-    let mut s = s.lock().await;
+    let mut s = crate::connwait::lock(id, &s).await;
     s.root(&filter).await
 }

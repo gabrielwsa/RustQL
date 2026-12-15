@@ -1,6 +1,6 @@
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { api, ConnectionConfig } from "../api";
+import { ConnectionConfig } from "../api";
 import { Entity, humanSize } from "../entity/api";
 import { t, pl } from "../i18n";
 import { DdlOp, joinScript, objectsApi } from "../objects/api";
@@ -46,6 +46,11 @@ export function normName(drv: string, s: string): string {
   return v;
 }
 
+/** R1: aplicou só parte (MySQL/Db2, sem transação): pendências que não rodaram e o
+ *  erro. Fora do componente porque recarregar a entidade desmonta o editor. `seen`: a
+ *  entidade recarregada que já usou (o StrictMode roda o efeito duas vezes ao montar). */
+const leftovers = new Map<string, { pend: Record<string, string>; err: string; seen?: Entity }>();
+
 interface Props {
   conn: ConnectionConfig;
   ent: Entity;
@@ -69,35 +74,48 @@ export default function PropsEditor({ conn, ent, path, onApplied, onRenamed }: P
   const [editing, setEditing] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
   const [stmts, setStmts] = useState<string[]>([]);
+  /** instruções de cada operação (mesma ordem de `ops`) */
+  const [opStmts, setOpStmts] = useState<string[][]>([]);
   const [genErr, setGenErr] = useState<string | null>(null);
   const [runErr, setRunErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const input = useRef<HTMLInputElement | HTMLTextAreaElement>(null);
 
-  useEffect(() => { setPend({}); setEditing(null); setRunErr(null); }, [ent]);
+  const stashKey = `${conn.id}\u0000${ent.schema ?? ""}\u0000${ent.name}`;
+  useEffect(() => {
+    setEditing(null);
+    let p = leftovers.get(stashKey);
+    if (p?.seen && p.seen !== ent) { leftovers.delete(stashKey); p = undefined; }
+    if (p) p.seen = ent;
+    setPend(p ? { ...p.pend } : {});
+    setRunErr(p ? p.err : null);
+  }, [ent]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const schema = ent.schema ?? null;
-  const ops = useMemo((): DdlOp[] => {
+  // opKeys: a propriedade de cada operação
+  const [ops, opKeys] = useMemo((): [DdlOp[], string[]] => {
     const out: DdlOp[] = [];
+    const keys: string[] = [];
     // propriedades antes do nome (depois de renomear o nome antigo não existe mais)
     for (const [k, v] of Object.entries(pend)) {
       if (k === "name") continue;
       out.push({ op: "set_table_prop", schema, table: ent.name, prop: k, value: v.trim() || null });
+      keys.push(k);
     }
-    if (pend.name !== undefined) out.push({ op: "rename_table", schema, table: ent.name, new_name: pend.name });
-    return out;
+    if (pend.name !== undefined) { out.push({ op: "rename_table", schema, table: ent.name, new_name: pend.name }); keys.push("name"); }
+    return [out, keys];
   }, [pend, schema, ent.name]);
 
   useEffect(() => {
-    if (!ops.length) { setStmts([]); setGenErr(null); return; }
+    if (!ops.length) { setStmts([]); setOpStmts([]); setGenErr(null); return; }
     let alive = true;
     const h = setTimeout(async () => {
       try {
-        const all: string[] = [];
-        for (const op of ops) all.push(...(await objectsApi.script(conn.id, op)));
-        if (alive) { setStmts(all); setGenErr(null); }
+        const per: string[][] = [];
+        for (const op of ops) per.push(await objectsApi.script(conn.id, op));
+        if (alive) { setStmts(per.flat()); setOpStmts(per); setGenErr(null); }
       } catch (e) {
-        if (alive) { setStmts([]); setGenErr(String(e)); }
+        if (alive) { setStmts([]); setOpStmts([]); setGenErr(String(e)); }
       }
     }, 120);
     return () => { alive = false; clearTimeout(h); };
@@ -123,15 +141,29 @@ export default function PropsEditor({ conn, ent, path, onApplied, onRenamed }: P
     if (policyOf(conn) !== "allow" && !(await policyCheck(conn, t.objConfirmProd + `\n\n${joinScript(stmts)}`))) return;
     setBusy(true);
     setRunErr(null);
-    let done = 0;
+    leftovers.delete(stashKey);
+    // R1: o backend roda numa transação (PG/SQLite/SQL Server) ou para no 1º erro
+    // (MySQL/Db2, `ScriptRun.done` = quantas ficaram gravadas); o erro sempre aparece e
+    // o que não rodou continua pendente
+    const per = opStmts, keys = opKeys, all = pend;
     try {
-      for (const st of stmts) { await api.execute(conn.id, st, null); done++; }
-      toast(t.peApplied);
-      if (pend.name !== undefined) onRenamed([...path.slice(0, -1), normName(drv, pend.name)]);
-      else onApplied();
+      const r = await objectsApi.apply(conn.id, stmts);
+      if (!r.error) {
+        toast(t.peApplied);
+        if (all.name !== undefined) onRenamed([...path.slice(0, -1), normName(drv, all.name)]);
+        else onApplied();
+      } else if (!r.done) {
+        setRunErr(r.error);
+      } else {
+        // parte aplicada: as operações que rodaram inteiras saem das pendências
+        let n = 0;
+        const left: Record<string, string> = {};
+        per.forEach((s, i) => { n += s.length; if (n > r.done && all[keys[i]] !== undefined) left[keys[i]] = all[keys[i]]; });
+        leftovers.set(stashKey, { pend: left, err: `${r.error}\n(${t.objPartial})` });
+        onApplied();
+      }
     } catch (e) {
-      setRunErr(stmts.length > 1 ? `${t.objStmtFailed} ${done + 1}/${stmts.length}${done ? ` (${t.objPartial})` : ""}:\n${e}` : String(e));
-      if (done) onApplied();
+      setRunErr(String(e));
     } finally {
       setBusy(false);
     }

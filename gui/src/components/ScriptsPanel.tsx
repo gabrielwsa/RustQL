@@ -1,7 +1,7 @@
 // painel "Scripts": os .sql guardados na pasta do app (Ctrl+S de um script novo grava aqui)
 import { useCallback, useEffect, useState } from "react";
 import { editorApi, type ScriptEntry } from "../editor/api";
-import { t } from "../i18n";
+import { pl, t } from "../i18n";
 import { binding } from "../keymap";
 import { ask } from "./Confirm";
 import { ConnMenu, type MenuItem } from "./Navigator";
@@ -53,7 +53,7 @@ export default function ScriptsPanel({ openPaths, onOpen, onNew, onRenamed, onEr
   const folderNames = Object.keys(fs.script).sort((a, b) => a.localeCompare(b));
   const removeFolder = async (name: string) => {
     const n = list.filter((x) => fs.scriptIn[x.name] === name).length;
-    if (n && !(await ask(t.fldDeleteAskS.replace("{0}", name).replace("{1}", String(n))))) return;
+    if (n && !(await ask(pl(n, t.fldDeleteAskS, t.fldDeleteAskS1).replace("{0}", name).replace("{1}", String(n))))) return;
     dropFolder("script", name);
   };
 

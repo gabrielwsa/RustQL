@@ -7,9 +7,9 @@
 import { forceLinting, linter, type Diagnostic } from "@codemirror/lint";
 import { api } from "../api";
 import { StateEffect } from "@codemirror/state";
-import type { EditorView } from "@codemirror/view";
+import { ViewPlugin, type EditorView } from "@codemirror/view";
 import { cmDialect } from "./dialects";
-import { columns, ensureMeta, find, load, norm, type CompletionEnv, type Meta } from "./completion";
+import { columns, ensureMeta, find, load, markStale, needsVerify, norm, type CompletionEnv, type Meta } from "./completion";
 import { tableRefs, tokenize, unquote, type NamePart, type TableRef, type Tok } from "./sqlparse";
 import { t } from "../i18n";
 
@@ -130,10 +130,11 @@ async function lookup(env: CompletionEnv, m: Meta, parts: NamePart[], budget: { 
     if (!list?.length) return null;
     f = pick(s);
     if (!f) {
-      // a lista pode ter vindo do cache em disco: confirma no banco antes de acusar
+      // a lista pode ter vindo do disco ou ser de antes de um CREATE feito agora: confirma
+      // no banco antes de acusar (no máximo a cada poucos segundos por schema)
       const k = "t\u0000" + s;
-      if (!m.verified.has(k)) {
-        try { await load(env.connId!, m, [s], false, [s]); m.verified.add(k); } catch { return null; }
+      if (needsVerify(m, k)) {
+        try { await load(env.connId!, m, [s], false, [s]); m.verified.set(k, Date.now()); } catch { return null; }
         f = pick(s);
       }
       if (!f) return "missing";
@@ -150,16 +151,17 @@ async function lookup(env: CompletionEnv, m: Meta, parts: NamePart[], budget: { 
 }
 
 /**
- * Colunas confirmadas no banco (uma vez por execução): o cache pode ter vindo do disco e
- * estar velho. false = não deu para confirmar (sessão ocupada...): melhor não acusar.
+ * Colunas confirmadas no banco (de novo só depois de alguns segundos): o cache pode ter vindo
+ * do disco ou ser de antes de um ALTER. false = não deu para confirmar (sessão ocupada...):
+ * melhor não acusar.
  */
 async function verify(env: CompletionEnv, m: Meta, fs: Found[]): Promise<boolean> {
   for (const f of fs) {
     const key = "c\u0000" + f.schema + "\u0000" + f.table;
-    if (m.verified.has(key)) continue;
+    if (!needsVerify(m, key)) continue;
     try {
       f.cols = (await columns(env, m, f.schema, f.table, true)).map((c) => c.name);
-      m.verified.add(key);
+      m.verified.set(key, Date.now());
     } catch { return false; }
   }
   return true;
@@ -271,7 +273,7 @@ async function semantic(env: CompletionEnv, m: Meta, stmt: Tok[], words: Set<str
 
 /** Extensão do editor SQL. `getEnv` = conexão atual (a mesma do autocompletar). */
 export function sqlCheck(getEnv: () => CompletionEnv) {
-  return linter(async (view: EditorView) => {
+  return [linter(async (view: EditorView) => {
     const env = getEnv();
     const doc = view.state.doc.toString();
     const lexOpt = { hashComments: env.driver === "mysql" || env.driver === "mariadb", systemNaming: env.systemNaming };
@@ -296,7 +298,37 @@ export function sqlCheck(getEnv: () => CompletionEnv) {
     // o texto pode ter mudado enquanto buscava no banco
     const len = view.state.doc.length;
     return out.filter((d) => d.to <= len);
-  }, { delay: 700, needsRefresh: (u) => u.transactions.some((tr) => tr.effects.some((e) => e.is(refresh))) });
+  }, { delay: 700, needsRefresh: (u) => u.transactions.some((tr) => tr.effects.some((e) => e.is(refresh))) }),
+  ranPlugin(getEnv)];
+}
+
+/** Prazo do backend para repetir um `fresh` (FRESH_TTL em completion.rs) + folga. */
+const AFTER_RUN_MS = 2300;
+
+/**
+ * Depois de executar SQL na conexão do editor (evento `rustql:sql-ran`, detail = connId),
+ * um CREATE/ALTER/DROP pode ter mudado o catálogo: as marcas "não existe" voltam a ser
+ * confirmadas no banco, sem esperar o usuário mexer no texto.
+ */
+function ranPlugin(getEnv: () => CompletionEnv) {
+  return ViewPlugin.fromClass(class {
+    timer: ReturnType<typeof setTimeout> | undefined;
+    onRan: (e: Event) => void;
+    constructor(readonly view: EditorView) {
+      this.onRan = (e: Event) => {
+        const id = (e as CustomEvent<string>).detail;
+        if (!id || getEnv().connId !== id) return;
+        markStale(id);
+        clearTimeout(this.timer);
+        this.timer = setTimeout(() => recheck(this.view), AFTER_RUN_MS);
+      };
+      window.addEventListener("rustql:sql-ran", this.onRan);
+    }
+    destroy() {
+      clearTimeout(this.timer);
+      window.removeEventListener("rustql:sql-ran", this.onRan);
+    }
+  });
 }
 
 // pede uma nova verificação sem o texto mudar

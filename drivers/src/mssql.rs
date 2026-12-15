@@ -542,6 +542,9 @@ async fn run(c: &mut Conn, sql: &str, fetch: Option<usize>, log: &Mutex<tds_log:
         // contagem (NOCOUNT) o @@ROWCOUNT; lote sem escrita (DDL, SET): 0; escrita sem
         // contagem nenhuma: desconhecido (melhor que um 0 errado)
         res.affected = match (rc, lg.counted) {
+            // PRINT/RAISERROR depois do DML zera o @@ROWCOUNT (R8: `UPDATE ...; PRINT 'x'`
+            // mostrava 0 linhas): vale a contagem dos DONE
+            (Some(0), true) if dml == 1 && lg.affected > 0 && msg_after_dml(sql) => Some(lg.affected),
             (Some(n), _) if dml == 1 => Some(n),
             (_, true) if writes => Some(lg.affected),
             (Some(n), _) => Some(n),
@@ -1596,6 +1599,13 @@ fn wants_rowcount(sql: &str) -> bool {
     !matches!(words(sql).first().map(String::as_str), None | Some("CREATE" | "ALTER")) && dml_words(sql) > 0
 }
 
+/// PRINT/RAISERROR depois da última palavra de DML (fora de strings e comentários).
+fn msg_after_dml(sql: &str) -> bool {
+    let w = words(sql);
+    let Some(last) = w.iter().rposition(|x| matches!(x.as_str(), "INSERT" | "UPDATE" | "DELETE" | "MERGE")) else { return false };
+    w[last + 1..].iter().any(|x| matches!(x.as_str(), "PRINT" | "RAISERROR"))
+}
+
 fn dml_words(sql: &str) -> usize {
     words(sql).iter().filter(|x| matches!(x.as_str(), "INSERT" | "UPDATE" | "DELETE" | "MERGE")).count()
 }
@@ -1615,6 +1625,15 @@ fn read_only_check(sql: &str) -> std::result::Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn print_after_dml() {
+        assert!(msg_after_dml("UPDATE t SET a = 1; PRINT 'x'"));
+        assert!(msg_after_dml("delete from t raiserror('x', 10, 1)"));
+        assert!(!msg_after_dml("PRINT 'x'; UPDATE t SET a = 1"));
+        assert!(!msg_after_dml("UPDATE t SET a = 'print'"));
+        assert!(!msg_after_dml("PRINT 'update'"));
+    }
 
     #[test]
     fn numeric_text() {

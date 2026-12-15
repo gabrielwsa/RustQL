@@ -167,6 +167,10 @@ const KIND: u8 = 0x0f;
 /// byte dentro de BEGIN...END ou de região com DELIMITER próprio: o modo do
 /// editor não separa por linha aí
 const QUIET: u8 = 0x10;
+/// primeiro byte de uma ficha QUOTED (abre string, identificador ou `$tag$`): só
+/// aí um `"`, `` ` `` ou `[` abre identificador; os mesmos bytes no meio de uma
+/// string '...' são texto (B1)
+const QSTART: u8 = 0x20;
 
 struct Scan {
     /// por byte: CODE / QUOTED / COMMENT (+ QUIET)
@@ -210,8 +214,10 @@ fn scan(script: &str, d: Dialect) -> Scan {
     let mut exec = false;
     // última palavra de código (início, fim)
     let mut pw = (0usize, 0usize);
-    // PG: instrução CREATE e parênteses abertos nela (`;` dentro não separa)
-    let (mut create_stmt, mut paren) = (false, 0u32);
+    // PG: instrução CREATE [OR REPLACE] RULE e parênteses abertos nela (`;` dentro
+    // não separa). Só RULE tem ações entre parênteses separadas por `;`; em qualquer
+    // outro CREATE um parêntese sem fechar engoliria o resto do script (B15)
+    let (mut create_stmt, mut rule_stmt, mut paren) = (false, false, 0u32);
     let mut i = 0;
     while i < n {
         let start = i;
@@ -225,7 +231,7 @@ fn scan(script: &str, d: Dialect) -> Scan {
                     delim = if x == b";" { None } else { Some(x) };
                 }
                 (seg, i, depth, words, skip_word, stmt_code, prev_code) = (eol, eol, 0, 0, false, false, b';');
-                (create_stmt, paren) = (false, 0);
+                (create_stmt, rule_stmt, paren) = (false, false, 0);
                 continue;
             }
         let c = b[i];
@@ -239,16 +245,17 @@ fn scan(script: &str, d: Dialect) -> Scan {
                 seps += 1;
                 i += dl.len();
                 (seg, words, stmt_code, prev_code) = (i, 0, false, b';');
-                (create_stmt, paren) = (false, 0);
+                (create_stmt, rule_stmt, paren) = (false, false, 0);
                 continue;
             }
-        } else if c == b';' && depth == 0 && paren == 0 {
+        } else if c == b';' && depth == 0 && (paren == 0 || blank_after(b, i + 1)) {
+            // RULE com parêntese sem fechar: `;` seguido de linha em branco separa mesmo assim
             segs.push((seg, i));
             reps.push(0);
             seps += 1;
             i += 1;
             (seg, words, skip_word, stmt_code, prev_code) = (i, 0, false, false, b';');
-            create_stmt = false;
+            (create_stmt, rule_stmt, paren) = (false, false, 0);
             continue;
         }
         let next = b.get(i + 1).copied();
@@ -307,6 +314,9 @@ fn scan(script: &str, d: Dialect) -> Scan {
                 (stmt_code, prev_code) = (true, b'\'');
             }
             k[i..e].fill(kind);
+            if kind == QUOTED && e > i {
+                k[i] |= QSTART;
+            }
             i = e;
         } else if is_word_byte(c) {
             // PG: número/parâmetro termina antes de `$` (`1$a$` = 1 seguido de $a$...$a$)
@@ -324,6 +334,9 @@ fn scan(script: &str, d: Dialect) -> Scan {
                 let after_dot = i > 0 && b[i - 1] == b'.';
                 if words == 0 && w.eq_ignore_ascii_case("create") {
                     create_stmt = true;
+                } else if create_stmt && (words == 1 || words == 3) && w.eq_ignore_ascii_case("rule") {
+                    // CREATE RULE / CREATE OR REPLACE RULE
+                    rule_stmt = words == 1 || script[pw.0..pw.1].eq_ignore_ascii_case("replace");
                 }
                 if skip_word {
                     skip_word = false;
@@ -354,7 +367,7 @@ fn scan(script: &str, d: Dialect) -> Scan {
         } else {
             if !c.is_ascii_whitespace() {
                 (stmt_code, prev_code) = (true, c);
-                if d.parens && create_stmt {
+                if d.parens && rule_stmt {
                     match c {
                         b'(' => paren += 1,
                         b')' => paren = paren.saturating_sub(1),
@@ -371,6 +384,29 @@ fn scan(script: &str, d: Dialect) -> Scan {
     segs.push((seg, n));
     reps.push(1);
     Scan { kinds: k, segs, reps, seps, semis, unterminated: unterminated || exec }
+}
+
+/// Depois de `i`: só espaço/comentário `--` até o fim da linha e, em seguida, uma
+/// linha em branco (ou o fim do texto).
+fn blank_after(b: &[u8], mut i: usize) -> bool {
+    let sp = |i: &mut usize| {
+        while *i < b.len() && matches!(b[*i], b' ' | b'\t' | b'\r') {
+            *i += 1;
+        }
+    };
+    sp(&mut i);
+    if b[i..].starts_with(b"--") {
+        i = line_end(b, i, false);
+    }
+    if i >= b.len() {
+        return true;
+    }
+    if b[i] != b'\n' {
+        return false;
+    }
+    i += 1;
+    sp(&mut i);
+    i >= b.len() || b[i] == b'\n'
 }
 
 /// Linha `GO [n]` (SQL Server) ou `DELIMITER x` (MySQL) começando em `i`:
@@ -1043,6 +1079,16 @@ fn pg_unescape(raw: &str, esc: char) -> String {
     out
 }
 
+/// Fim da ficha QUOTED que começa em `a` (até o próximo byte que não é QUOTED ou
+/// que abre outra ficha).
+fn quoted_end(k: &[u8], a: usize) -> usize {
+    let mut i = a + 1;
+    while i < k.len() && k[i] & KIND == QUOTED && k[i] & QSTART == 0 {
+        i += 1;
+    }
+    i
+}
+
 /// Primeira violação de somente leitura (palavra em maiúsculas), ou None.
 fn write_with(sql: &str, d: Dialect, first_ok: &[&str]) -> Option<String> {
     let sc = scan(sql, d);
@@ -1063,14 +1109,17 @@ fn write_with(sql: &str, d: Dialect, first_ok: &[&str]) -> Option<String> {
                 i += 1;
             }
             words.push((sql[a..i].to_lowercase(), a, i));
-        } else if kind == QUOTED && matches!(b[i], b'"' | b'`' | b'[') {
-            // identificador entre aspas chamado como função: `"setval"(...)`
+        } else if kind == QUOTED && k[i] & QSTART != 0 && matches!(b[i], b'"' | b'`' | b'[') {
+            // identificador entre aspas chamado como função: `"setval"(...)`. Só no
+            // começo de uma ficha: `[`/`"`/crase dentro de '...' é texto, e o `scan` só
+            // abre crase/colchete nos dialetos que os têm (B1)
             let a = i;
             let (name, z) = quoted_ident(sql, k, i, d);
             if next_code_byte(b, k, z) == Some(b'(') && write_func(&name) {
                 return Some(name.to_uppercase());
             }
-            i = z.max(a + 1);
+            // `z` passa do fim da ficha só com o UESCAPE '?' do PG
+            i = quoted_end(k, a).max(z);
         } else {
             i += 1;
         }
@@ -1171,7 +1220,7 @@ fn pg_ro_with(sql: &str, d: Dialect) -> Option<String> {
                 i += 1;
             }
             toks.push((sql[a..i].to_lowercase(), a, i));
-        } else if kind == QUOTED && b[i] == b'"' {
+        } else if kind == QUOTED && k[i] & QSTART != 0 && b[i] == b'"' {
             let a = i;
             let (name, z) = quoted_ident(sql, k, i, d);
             // `U&` antes das aspas não é uma palavra à parte
@@ -1179,13 +1228,11 @@ fn pg_ro_with(sql: &str, d: Dialect) -> Option<String> {
                 toks.pop();
             }
             toks.push((name, a, z.max(a + 1)));
-            i = z.max(a + 1);
+            i = quoted_end(k, a).max(z);
         } else if kind == QUOTED {
-            // string: pula inteira, marcando a posição (um valor, não um nome)
+            // string: pula a ficha inteira, marcando a posição (um valor, não um nome)
             let a = i;
-            while i < b.len() && k[i] & KIND == QUOTED {
-                i += 1;
-            }
+            i = quoted_end(k, a);
             toks.push(("'".into(), a, i));
         } else {
             i += 1;
@@ -1202,8 +1249,24 @@ fn pg_ro_with(sql: &str, d: Dialect) -> Option<String> {
             continue;
         }
         let first = tok(f);
+        let in_st = || toks.get(f..).unwrap_or(&[]).iter().take_while(|t| t.1 < st.end);
         let bad = match first {
-            "discard" | "do" | "load" => true,
+            "discard" | "do" | "load" | "notify" => true,
+            // COPY ... TO/FROM PROGRAM roda comando no servidor; COPY ... TO 'arquivo'
+            // grava no disco do servidor (COPY TO STDOUT / FROM STDIN seguem liberados)
+            "copy" => {
+                let ts: Vec<&str> = in_st().map(|t| t.0.as_str()).collect();
+                ts.iter().enumerate().any(|(n, w)| {
+                    *w == "program"
+                        || (matches!(*w, "to" | "from")
+                            && match ts.get(n + 1).copied() {
+                                Some("'") => true,
+                                // E'...', U&'...'
+                                Some("e" | "u") => ts.get(n + 2) == Some(&"'"),
+                                _ => false,
+                            })
+                })
+            }
             "alter" => tok(f + 1) == "system",
             "set" | "reset" => {
                 let mut n = f + 1;
@@ -1244,6 +1307,97 @@ fn pg_ro_with(sql: &str, d: Dialect) -> Option<String> {
 /// rodar sem pedir, e a consulta pode ser repetida depois de reconectar.
 pub fn is_query(sql: &str, driver: Option<DriverKind>) -> bool {
     !split(sql, driver).is_empty() && is_read_only(sql, driver, &[])
+}
+
+/// Palavra antes de UPDATE/DELETE que faz deles parte de outra coisa, não uma
+/// instrução: `FOR UPDATE`, `ON DELETE CASCADE`, `ON CONFLICT DO UPDATE`,
+/// `ON DUPLICATE KEY UPDATE`, MERGE `THEN UPDATE`, gatilho `BEFORE/AFTER/OF/OR`,
+/// `GRANT/REVOKE/DENY UPDATE`.
+const NOT_DML_AFTER: &[&str] =
+    &["for", "on", "do", "key", "then", "before", "after", "of", "or", "grant", "revoke", "deny", "references"];
+/// Palavras que, na mesma profundidade, começam outra instrução (T-SQL dispensa `;`).
+const DML_ENDERS: &[&str] = &[
+    "select", "insert", "update", "delete", "merge", "end", "else", "exec", "execute", "declare", "if", "while", "return",
+    "print", "begin", "commit", "rollback", "truncate", "drop", "create", "alter", "go",
+];
+
+/// R5: alguma instrução do texto é UPDATE ou DELETE sem WHERE no próprio nível
+/// (WHERE de subconsulta não conta; strings e comentários são ignorados). Vale
+/// também para DML dentro de WITH (`WITH x AS (...) DELETE FROM t`, CTE com
+/// `DELETE ... RETURNING`) e para MySQL `DELETE ... LIMIT n`. TRUNCATE não entra.
+/// Corpos de CREATE/ALTER (gatilhos, procedures) não rodam ao criar: ficam de fora.
+pub fn missing_where(sql: &str, driver: Option<DriverKind>) -> bool {
+    let d = Dialect::of(driver);
+    let sc = scan(sql, d);
+    let b = sql.as_bytes();
+    let k = &sc.kinds;
+    split_smart(sql, driver).iter().any(|st| {
+        // fichas de código da instrução: palavra minúscula ou pontuação (`(`, `)`, `,`, `.`, `;`)
+        let mut toks: Vec<String> = Vec::new();
+        let mut i = st.start;
+        while i < st.end {
+            let kind = k[i] & KIND;
+            if kind == CODE && is_word_byte(b[i]) {
+                let a = i;
+                while i < st.end && k[i] & KIND == CODE && is_word_byte(b[i]) {
+                    i += 1;
+                }
+                toks.push(sql[a..i].to_lowercase());
+                continue;
+            }
+            if kind == QUOTED && k[i] & QSTART != 0 {
+                toks.push("'".into());
+            } else if kind == CODE && matches!(b[i], b'(' | b')' | b',' | b'.' | b';') {
+                toks.push((b[i] as char).to_string());
+            }
+            i += 1;
+        }
+        if matches!(toks.first().map(String::as_str), Some("create" | "alter" | "grant" | "revoke" | "deny" | "comment")) {
+            return false;
+        }
+        let mut depth = 0i32;
+        for (n, t) in toks.iter().enumerate() {
+            match t.as_str() {
+                "(" => depth += 1,
+                ")" => depth -= 1,
+                "update" | "delete" => {
+                    let prev = n.checked_sub(1).map(|p| toks[p].as_str());
+                    let next = toks.get(n + 1).map(String::as_str);
+                    // `t.update`, `a, delete`, T-SQL `UPDATE(col)`, `UPDATE STATISTICS`
+                    if prev.is_some_and(|p| NOT_DML_AFTER.contains(&p) || p == "," || p == ".")
+                        || matches!(next, Some("(" | "." | "statistics"))
+                    {
+                        continue;
+                    }
+                    let mut dd = depth;
+                    let mut has_where = false;
+                    for w in &toks[n + 1..] {
+                        match w.as_str() {
+                            "(" => dd += 1,
+                            ")" => {
+                                dd -= 1;
+                                if dd < depth {
+                                    break;
+                                }
+                            }
+                            ";" if dd == depth => break,
+                            "where" if dd == depth => {
+                                has_where = true;
+                                break;
+                            }
+                            x if dd == depth && DML_ENDERS.contains(&x) => break,
+                            _ => {}
+                        }
+                    }
+                    if !has_where {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    })
 }
 
 /// Valor (string, `$$...$$` ou, com `bare`, palavra solta) a partir de `p`, pulando
@@ -2147,5 +2301,107 @@ mod tests {
         assert_eq!(redact_secrets("exec x 'Server=s;Uid=u;Pwd=abc;'"), "exec x 'Server=s;Uid=u;Pwd=***;'");
         assert_eq!(redact_secrets("select 'password' from t"), "select 'password' from t");
         assert_eq!(redact_secrets("select 'nopassword=1'"), "select 'nopassword=1'");
+    }
+
+    const ALL: [Option<DriverKind>; 7] = [Some(Postgres), Some(MySql), Some(MariaDb), Some(MsSql), Some(Sqlite), Some(Db2i), None];
+
+    #[test]
+    fn quote_bytes_inside_strings_do_not_hide_code() {
+        // B1: `[`, `"` ou crase dentro de '...' não abrem identificador
+        for d in ALL {
+            for (o, c) in [("[", "]"), ("\"", "\""), ("`", "`")] {
+                let s = format!("select '{o}' as a delete from dbo.canary where id=21 select '{c}' as b");
+                assert!(!is_read_only(&s, d, &[]), "{d:?} {s}");
+                let s = format!("select '{o}' as a create table dbo.r4pwn (a int) select '{c}' as b");
+                assert!(!is_read_only(&s, d, &[]), "{d:?} {s}");
+                let s = format!("with q as (select '{o}' as z), x as (delete from r4.canary where id=9 returning 1) select '{c}' from q, x");
+                assert!(!is_read_only(&s, d, &[]), "{d:?} {s}");
+                let w = format!("nome = '{o}' or (select setval('r4.seq',8888)) > 0 or nome = '{c}'");
+                assert!(!is_read_only(&format!("select * from t where {w}"), d, &[]), "{d:?} {w}");
+                // dentro de string continua sendo texto
+                let s = format!("select '{o}delete{c}' as a, 'x' from t");
+                assert!(is_read_only(&s, d, &[]), "{d:?} {s}");
+            }
+            let s = "select '`' as a exec('delete from dbo.canary where id=1') select '`' as b";
+            assert!(!is_read_only(s, d, &[]), "{d:?}");
+            // falso positivo: `"` ímpar dentro de strings
+            for s in ["select 'a\"b' as x, 'c' as y from t", "select 'x\"', 1 from t; select '\"\"\"' from u", "select '[' as a, ']' as b"] {
+                assert!(is_read_only(s, d, &[]), "{d:?} {s}");
+            }
+        }
+        // identificadores entre aspas reais continuam reconhecidos
+        assert!(!is_read_only("select 1 as \"a\", \"setval\"('s', 1)", Some(Postgres), &[]));
+        assert!(!is_read_only("select [setval]('s', 1)", Some(MsSql), &[]));
+        assert!(!is_read_only("select 'x', `load_extension`('y')", Some(Sqlite), &[]));
+        assert!(is_read_only("select [a] from t where b = '['", Some(MsSql), &[]));
+        // PG somente leitura: aspas dentro de string não escondem o resto
+        assert!(pg_ro_violation("select '\"' as a; set transaction_read_only = off; select '\"'").is_some());
+        assert!(pg_ro_violation("select '\"', set_config('a', 'b', false), '\"'").is_some());
+        assert_eq!(pg_ro_violation("select 'a\"b', \"c\" from t"), None);
+    }
+
+    #[test]
+    fn pg_read_only_copy_and_notify() {
+        // B3
+        let v = |s: &str| pg_ro_violation(s);
+        for s in [
+            "copy (select 'r4') to program 'touch /tmp/x'", "COPY t TO '/tmp/x.csv'", "copy t to E'/tmp/x'", "copy t from program 'id'",
+            "copy t (a, b) to $$/tmp/x$$ with (format csv)", "select 1; copy t to '/tmp/x'", "notify canal, 'x'", "NOTIFY canal",
+            "select pg_notify('canal', 'x')", "select \"pg_notify\"('c', 'x')",
+        ] {
+            assert!(v(s).is_some(), "{s}");
+        }
+        for s in ["copy t to stdout", "copy (select * from t where a = 'to') to stdout with (format csv)", "COPY (SELECT 'program') TO STDOUT",
+            "select 'notify' from t", "listen canal"] {
+            assert_eq!(v(s), None, "{s}");
+        }
+    }
+
+    #[test]
+    fn pg_unclosed_paren_does_not_swallow_script() {
+        // B15
+        let s = "create table t (a int;\nselect 1;\nselect 2;";
+        assert_eq!(st(s, Some(Postgres)), ["create table t (a int", "select 1", "select 2"]);
+        assert_eq!(smart(s, Some(Postgres)).len(), 3);
+        let s = "create index i on t (a;\n\ninsert into u values (1);";
+        assert_eq!(st(s, Some(Postgres)).len(), 2);
+        // RULE: ação entre parênteses com `;` continua inteira, também em várias linhas
+        let rule = "create or replace rule r as on update to t do also (\n  insert into a values (1);\n  delete from b\n);\nselect 1;";
+        assert_eq!(st(rule, Some(Postgres)).len(), 2, "{:?}", st(rule, Some(Postgres)));
+        assert_eq!(smart(rule, Some(Postgres)).len(), 2);
+        // RULE sem fechar: a linha em branco depois do `;` separa
+        let bad = "create rule r as on update to t do also (insert into a values (1);\n\nselect 1;\nselect 2";
+        assert_eq!(st(bad, Some(Postgres)).len(), 3, "{:?}", st(bad, Some(Postgres)));
+    }
+
+    #[test]
+    fn missing_where_detection() {
+        for d in ALL {
+            let mw = |s: &str| missing_where(s, d);
+            for s in ["update t set a=1", "delete from t", "DELETE FROM t -- where x", "select 1; update t set a = 'where'",
+                "with x as (select 1) delete from t", "update t set a = (select b from u where u.id = t.id)",
+                "delete from t where id = 1;\ndelete from u", "with x as (delete from t returning *) select * from x"] {
+                assert!(mw(s), "{d:?} {s}");
+            }
+            for s in ["delete from t where id = 1", "UPDATE t SET a = 1 WHERE b = 2", "select * from t", "truncate table t",
+                "select * from t for update", "insert into t values (1)", "select 'delete from t'", "", "-- update t set a=1",
+                "with x as (select 1) delete from t where id in (select * from x)",
+                "create trigger tr after delete on t for each row begin update u set n = n - 1; end",
+                "alter table t add constraint f foreign key (a) references u (a) on delete cascade on update cascade",
+                "grant select, update, delete on t to r"] {
+                assert!(!mw(s), "{d:?} {s}");
+            }
+        }
+        assert!(missing_where("delete from t order by id limit 10", Some(MySql)));
+        assert!(!missing_where("insert into t values (1) on duplicate key update a = 1", Some(MySql)));
+        assert!(!missing_where("insert into t values (1) on conflict (id) do update set a = 1", Some(Postgres)));
+        assert!(!missing_where("UPDATE t SET a = u.b FROM t JOIN u ON u.id = t.id WHERE u.x = 1", Some(MsSql)));
+        assert!(missing_where("select 1 delete from t", Some(MsSql)));
+        assert!(missing_where("delete top (10) from t", Some(MsSql)));
+        assert!(!missing_where("if update(a) select 1", Some(MsSql)));
+        assert!(!missing_where("update statistics t", Some(MsSql)));
+        assert!(!missing_where("merge into t using u on t.id = u.id when matched then update set a = 1 when not matched then delete", Some(MsSql)));
+        assert!(missing_where("update t set a = 1\nselect * from u where b = 2", Some(MsSql)));
+        assert!(!missing_where("select [where] from t; delete from t where 1=1", Some(MsSql)));
     }
 }

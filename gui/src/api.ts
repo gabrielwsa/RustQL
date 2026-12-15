@@ -127,6 +127,8 @@ export const api = {
   splitSql: (script: string, driver?: DriverKind | null) => invoke<Statement[]>("split_sql", { script, driver: driver ?? null }),
   /** só leitura no dialeto (mesma regra do perfil bloqueado no backend) */
   sqlReadOnly: (sqls: string[], driver?: DriverKind | null) => invoke<boolean>("sql_read_only", { sqls, driver: driver ?? null }),
+  /** alguma instrução é UPDATE/DELETE sem WHERE (afeta a tabela inteira)? */
+  sqlMissingWhere: (sqls: string[], driver?: DriverKind | null) => invoke<boolean>("sql_missing_where", { sqls, driver: driver ?? null }),
   /** `${var}` e `:param` de todas as instruções numa chamada só: [variáveis, parâmetros] */
   sqlPlaceholders: (sqls: string[]) => invoke<[string[], string[]]>("sql_placeholders", { sqls }),
   statementAt: (script: string, offset: number, driver?: DriverKind | null) =>

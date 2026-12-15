@@ -227,28 +227,43 @@ pub fn page_sql(sql: &str, n: usize, offset: usize) -> String {
     format!("{sql}\nLIMIT {} OFFSET {offset}", n.saturating_add(1))
 }
 
-/// Keyset pela chave primária de uma coluna: `cabeça WHERE (filtro) AND chave > última
-/// ORDER BY chave LIMIT n+1`. Linhas apagadas antes da posição não fazem a página pular
-/// linhas (M7) e o custo não cresce com a posição (M8, OFFSET de 1 M relê 1 M).
+/// Keyset pela chave primária (uma ou mais colunas): `cabeça WHERE (filtro) AND chave > última
+/// ORDER BY chave LIMIT n+1`; chave composta compara a linha inteira, `(a, b) > (x, y)`.
+/// Linhas apagadas antes da posição não fazem a página pular linhas (M7, B10) e o custo
+/// não cresce com a posição (M8, OFFSET de 1 M relê 1 M).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(dead_code)]
 pub struct KeyPage {
     /// `SELECT lista FROM tabela [alias]`
     pub head: String,
     pub filter: Option<String>,
+    /// colunas da chave, na ordem da chave
+    pub keys: Vec<KeyCol>,
+    /// todas na mesma direção (direções misturadas não viram keyset)
+    pub desc: bool,
+    /// literais da última chave lida, um por coluna (`None` = 1ª página)
+    pub after: Option<Vec<String>>,
+}
+
+/// Uma coluna da chave do keyset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub struct KeyCol {
     /// chave qualificada (`t`.`id`) para WHERE/ORDER BY
     pub keyq: String,
-    pub desc: bool,
-    /// nome da coluna da chave no resultado
+    /// nome da coluna no resultado
     pub col: String,
-    /// chave numérica (inteiro que chega como texto vai sem aspas)
+    /// numérica (inteiro que chega como texto vai sem aspas)
     pub numeric: bool,
-    /// literal da última chave lida (`None` = 1ª página)
-    pub after: Option<String>,
 }
 
 #[allow(dead_code)]
 impl KeyPage {
+    fn order_by(&self) -> String {
+        let dir = if self.desc { " DESC" } else { "" };
+        self.keys.iter().map(|k| format!("{}{dir}", k.keyq)).collect::<Vec<_>>().join(", ")
+    }
+
     /// SQL da página (n+1 linhas).
     pub fn sql(&self, n: usize) -> String {
         let mut conds: Vec<String> = Vec::new();
@@ -256,43 +271,80 @@ impl KeyPage {
             conds.push(format!("({f}\n)"));
         }
         if let Some(a) = &self.after {
-            conds.push(format!("{} {} {a}", self.keyq, if self.desc { "<" } else { ">" }));
+            let op = if self.desc { "<" } else { ">" };
+            if let ([k], [v]) = (self.keys.as_slice(), a.as_slice()) {
+                conds.push(format!("{} {op} {v}", k.keyq));
+            } else {
+                let ks: Vec<&str> = self.keys.iter().map(|k| k.keyq.as_str()).collect();
+                conds.push(format!("({}) {op} ({})", ks.join(", "), a.join(", ")));
+            }
         }
         let w = if conds.is_empty() { String::new() } else { format!(" WHERE {}", conds.join(" AND ")) };
-        format!("{}{w} ORDER BY {}{}\nLIMIT {}", self.head, self.keyq, if self.desc { " DESC" } else { "" }, n.saturating_add(1))
+        format!("{}{w} ORDER BY {}\nLIMIT {}", self.head, self.order_by(), n.saturating_add(1))
     }
 
     /// Mesma ordem, por OFFSET (quando a chave não dá para ler no resultado).
     pub fn offset_sql(&self) -> String {
         let w = self.filter.as_ref().map(|f| format!(" WHERE ({f}\n)")).unwrap_or_default();
-        format!("{}{w} ORDER BY {}{}", self.head, self.keyq, if self.desc { " DESC" } else { "" })
+        format!("{}{w} ORDER BY {}", self.head, self.order_by())
     }
+}
+
+/// Literal da chave na linha `r` (coluna `i`), se dá para escrever com segurança.
+fn key_literal(d: dbviwear_core::model::DriverKind, k: &KeyCol, v: Option<&dbviwear_core::model::Value>) -> Option<String> {
+    use dbviwear_core::model::Value;
+    match v {
+        Some(Value::Int(i)) if k.numeric => Some(i.to_string()),
+        Some(Value::Text(s)) if k.numeric && !s.is_empty() && s.strip_prefix('-').unwrap_or(s).bytes().all(|b| b.is_ascii_digit()) => Some(s.clone()),
+        Some(Value::Text(s)) if !k.numeric && !s.contains('\\') => Some(dbviwear_core::edit::literal(d, &Value::Text(s.clone()))),
+        _ => None,
+    }
+}
+
+/// A chave nova anda na direção da página em relação à anterior? Numérica: estritamente
+/// maior (menor no DESC), comparando a tupla; texto: pelo menos diferente (a ordem é a
+/// da collation, que daqui não dá para reproduzir). Sem isso uma coluna errada no lugar
+/// da chave (B5) devolve as mesmas linhas sem fim.
+fn key_advances(k: &KeyPage, new: &[String]) -> bool {
+    let Some(old) = &k.after else { return true };
+    if old.as_slice() == new {
+        return false;
+    }
+    if k.keys.iter().all(|c| c.numeric) {
+        let num = |v: &[String]| v.iter().map(|x| x.parse::<i128>().ok()).collect::<Option<Vec<i128>>>();
+        return match (num(old), num(new)) {
+            (Some(o), Some(n)) => if k.desc { n < o } else { n > o },
+            _ => false,
+        };
+    }
+    true
 }
 
 /// Próxima página depois de ler `rows` linhas (`page` era a atual). Keyset: guarda a
 /// última chave; se ela não está no resultado (nome repetido, NULL, texto com `\` no
-/// MySQL) segue por OFFSET na mesma ordem, sem repetir nem pular.
+/// MySQL) ou não andou (B5: alias com o nome da chave que escapou do teste), segue por
+/// OFFSET na mesma ordem: termina sempre.
 #[allow(dead_code)]
 pub fn next_page(d: dbviwear_core::model::DriverKind, page: Page, out: &dbviwear_core::model::QueryResult) -> Page {
-    use dbviwear_core::model::Value;
     let offset = page.offset + out.rows.len();
     let Some(mut k) = page.key else { return Page { offset, ..page } };
-    let idx: Vec<usize> = out.columns.iter().enumerate().filter(|(_, c)| c.name.eq_ignore_ascii_case(&k.col)).map(|(i, _)| i).collect();
-    let lit = match (idx.as_slice(), out.rows.last()) {
-        ([i], Some(r)) => match r.get(*i) {
-            Some(Value::Int(i)) if k.numeric => Some(i.to_string()),
-            Some(Value::Text(s)) if k.numeric && !s.is_empty() && s.trim_start_matches('-').bytes().all(|b| b.is_ascii_digit()) => Some(s.clone()),
-            Some(Value::Text(s)) if !k.numeric && !s.contains('\\') => Some(dbviwear_core::edit::literal(d, &Value::Text(s.clone()))),
-            _ => None,
-        },
-        _ => None,
-    };
-    match lit {
-        Some(l) => {
+    let lits: Option<Vec<String>> = k
+        .keys
+        .iter()
+        .map(|kc| {
+            let idx: Vec<usize> = out.columns.iter().enumerate().filter(|(_, c)| c.name.eq_ignore_ascii_case(&kc.col)).map(|(i, _)| i).collect();
+            match (idx.as_slice(), out.rows.last()) {
+                ([i], Some(r)) => key_literal(d, kc, r.get(*i)),
+                _ => None,
+            }
+        })
+        .collect();
+    match lits {
+        Some(l) if key_advances(&k, &l) => {
             k.after = Some(l);
             Page { sql: page.sql, offset, key: Some(k) }
         }
-        None => Page { sql: k.offset_sql(), offset, key: None },
+        _ => Page { sql: k.offset_sql(), offset, key: None },
     }
 }
 
@@ -435,7 +487,7 @@ pub struct SimpleSelect {
 fn unquote(s: &str) -> String {
     let b = s.as_bytes();
     match b.first() {
-        Some(&q @ (b'"' | b'`')) if s.len() >= 2 => s[1..s.len() - 1].replace(&format!("{}{}", q as char, q as char), &(q as char).to_string()),
+        Some(&q @ (b'"' | b'`' | b'\'')) if s.len() >= 2 => s[1..s.len() - 1].replace(&format!("{}{}", q as char, q as char), &(q as char).to_string()),
         Some(b'[') if s.len() >= 2 => s[1..s.len() - 1].to_string(),
         _ => s.to_string(),
     }
@@ -463,11 +515,16 @@ pub fn simple_select(sql: &str, d: PageDialect) -> Option<SimpleSelect> {
     let window = (1..from).any(|k| is_word(k, "OVER"));
     // alias na lista: depois de AS, ou nome logo depois de outra coisa que não `,`/`.`/SELECT
     let mut aliases = Vec::new();
-    for k in 2..from {
+    for k in 1..from {
         let name = matches!(t[k].0, Tok::Word | Tok::Quoted);
         let prev = t[k - 1].0;
         let next_dot = t.get(k + 1).is_some_and(|x| x.0 == Tok::Sym(b'.'));
-        if name && !next_dot && !matches!(prev, Tok::Sym(b',') | Tok::Sym(b'.')) && !(prev == Tok::Word && k - 1 == 0) {
+        // '...' e "..." contam sempre (B5): `g 'id'` é alias, e `select 'id' from t` dá uma
+        // coluna constante chamada id; a mais só tira o keyset, nunca erra a chave
+        let lit = matches!(t[k].0, Tok::Sym(b'\'')) || (t[k].0 == Tok::Quoted && txt(k).starts_with('"'));
+        if lit && !next_dot {
+            aliases.push(unquote(txt(k)));
+        } else if name && !next_dot && !matches!(prev, Tok::Sym(b',') | Tok::Sym(b'.')) && !(prev == Tok::Word && k - 1 == 0) {
             aliases.push(unquote(txt(k)));
         }
     }
@@ -554,10 +611,10 @@ pub enum KeyType {
 }
 
 /// Como paginar a consulta simples, sabendo a chave primária da tabela (nome e tipo,
-/// na ordem). Keyset quando é a ordem da chave (ou não há ORDER BY) e a
-/// chave é uma coluna só; senão OFFSET com a chave como desempate no fim do ORDER BY
-/// (M6: `ORDER BY g` com valores repetidos devolvia linhas repetidas e pulava outras).
-/// `None` = deixa a consulta como está.
+/// na ordem). Keyset quando não há ORDER BY ou ele é um prefixo da chave na mesma
+/// direção (chave composta compara a linha, B10); senão OFFSET com a chave como
+/// desempate no fim do ORDER BY (M6: `ORDER BY g` com valores repetidos devolvia
+/// linhas repetidas e pulava outras). `None` = deixa a consulta como está.
 #[allow(dead_code)]
 pub fn plan_page(s: &SimpleSelect, pk: &[(String, KeyType)], quote: impl Fn(&str) -> String) -> Option<Page> {
     if pk.is_empty() {
@@ -565,18 +622,20 @@ pub fn plan_page(s: &SimpleSelect, pk: &[(String, KeyType)], quote: impl Fn(&str
     }
     let keyq = |n: &str| format!("{}.{}", s.qual, quote(n));
     let aliased = |n: &str| s.aliases.iter().any(|a| a.eq_ignore_ascii_case(n));
-    if let [(name, kt)] = pk
-        && *kt != KeyType::Other
-        && !s.window
-        && !aliased(name)
-    {
-        let by_key = match s.order.as_slice() {
-            [] => Some(false),
-            [(_, Some(c), desc)] if c.eq_ignore_ascii_case(name) => Some(*desc),
-            _ => None,
+    if !s.window && pk.iter().all(|(n, kt)| *kt != KeyType::Other && !aliased(n)) {
+        let by_key = if s.order.is_empty() {
+            Some(false)
+        } else if s.order.len() <= pk.len()
+            && s.order.iter().zip(pk).all(|((_, c, _), (n, _))| c.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(n)))
+            && s.order.iter().all(|o| o.2 == s.order[0].2)
+        {
+            Some(s.order[0].2)
+        } else {
+            None
         };
         if let Some(desc) = by_key {
-            let key = KeyPage { head: s.head.clone(), filter: s.filter.clone(), keyq: keyq(name), desc, col: name.clone(), numeric: *kt == KeyType::Int, after: None };
+            let keys = pk.iter().map(|(n, kt)| KeyCol { keyq: keyq(n), col: n.clone(), numeric: *kt == KeyType::Int }).collect();
+            let key = KeyPage { head: s.head.clone(), filter: s.filter.clone(), keys, desc, after: None };
             return Some(Page { sql: key.offset_sql(), offset: 0, key: Some(key) });
         }
     }
@@ -722,7 +781,7 @@ mod tests {
             let k = p.key.clone().unwrap();
             assert_eq!(k.sql(200), "select id, nome from t WHERE ((a > 1)\n) ORDER BY t.`id`\nLIMIT 201");
             let mut k2 = k.clone();
-            k2.after = Some("50".into());
+            k2.after = Some(vec!["50".into()]);
             assert_eq!(k2.sql(5), "select id, nome from t WHERE ((a > 1)\n) AND t.`id` > 50 ORDER BY t.`id`\nLIMIT 6");
             let s = simple_select("select * from t order by id desc", d).unwrap();
             let k = plan_page(&s, &[("id".into(), K::Int)], q).unwrap().key.unwrap();
@@ -731,9 +790,33 @@ mod tests {
             let s = simple_select("select * from t where a = 1 order by g", d).unwrap();
             let p = plan_page(&s, &[("id".into(), K::Int)], q).unwrap();
             assert_eq!((p.sql.as_str(), p.key.is_none()), ("select * from t where a = 1 ORDER BY g, t.`id`", true));
-            // chave composta sem ORDER BY: OFFSET pela chave
+            // chave composta sem ORDER BY (ou com prefixo dela): keyset pela linha (B10)
+            let ab = [("a".into(), K::Int), ("b".into(), K::Text)];
             let s = simple_select("select * from t", d).unwrap();
-            assert_eq!(plan_page(&s, &[("a".into(), K::Int), ("b".into(), K::Int)], q).unwrap().sql, "select * from t ORDER BY t.`a`, t.`b`");
+            let mut k = plan_page(&s, &ab, q).unwrap().key.unwrap();
+            assert_eq!(k.offset_sql(), "select * from t ORDER BY t.`a`, t.`b`");
+            k.after = Some(vec!["3".into(), "'x'".into()]);
+            assert_eq!(k.sql(5), "select * from t WHERE (t.`a`, t.`b`) > (3, 'x') ORDER BY t.`a`, t.`b`\nLIMIT 6");
+            let s = simple_select("select * from t order by a desc", d).unwrap();
+            let k = plan_page(&s, &ab, q).unwrap().key.unwrap();
+            assert!(k.desc && k.offset_sql().ends_with("ORDER BY t.`a` DESC, t.`b` DESC"));
+            // direções misturadas ou ordem fora da chave: OFFSET com desempate
+            let s = simple_select("select * from t order by a, b desc", d).unwrap();
+            assert!(plan_page(&s, &ab, q).is_none());
+            let s = simple_select("select * from t order by b", d).unwrap();
+            assert_eq!(plan_page(&s, &ab, q).unwrap().sql, "select * from t ORDER BY b, t.`a`");
+            // parte da chave sem keyset: OFFSET
+            let s = simple_select("select * from t", d).unwrap();
+            assert!(plan_page(&s, &[("a".into(), K::Int), ("e".into(), K::Other)], q).unwrap().key.is_none());
+            // B5: alias entre aspas simples/duplas com o nome da chave
+            for sql in ["select g 'id', id as real_id from t", "select g as 'id', id x from t", "select g \"id\", id x from t", "select 'id' from t"] {
+                let s = simple_select(sql, d).unwrap();
+                assert!(s.aliases.iter().any(|a| a == "id"), "{sql}: {:?}", s.aliases);
+                assert!(plan_page(&s, &[("id".into(), K::Int)], q).unwrap().key.is_none(), "{sql}");
+            }
+            // identificador entre crases como coluna continua keyset
+            let s = simple_select("select `id`, nome from t", d).unwrap();
+            assert!(plan_page(&s, &[("id".into(), K::Int)], q).unwrap().key.is_some());
             // já desempatado: nada muda; sem chave: nada muda
             let s = simple_select("select * from t order by g, id", d).unwrap();
             assert!(plan_page(&s, &[("id".into(), K::Int)], q).is_none());
@@ -759,12 +842,27 @@ mod tests {
         let col = |n: &str| Column { name: n.into(), type_name: String::new() };
         let out = QueryResult { columns: vec![col("ID"), col("v")], rows: vec![vec![Value::Int(1), Value::Null], vec![Value::Int(7), Value::Null]], ..Default::default() };
         let n = super::next_page(DriverKind::MySql, p.clone(), &out);
-        assert_eq!((n.offset, n.key.as_ref().unwrap().after.as_deref()), (2, Some("7")));
+        assert_eq!((n.offset, n.key.as_ref().unwrap().after.clone()), (2, Some(vec!["7".to_string()])));
         assert!(super::page_text(&n, 10).contains("t.`id` > 7"));
         // chave fora do resultado: OFFSET na mesma ordem
         let out = QueryResult { columns: vec![col("v")], rows: vec![vec![Value::Null]], ..Default::default() };
-        let n = super::next_page(DriverKind::MySql, p, &out);
+        let n = super::next_page(DriverKind::MySql, p.clone(), &out);
         assert!(n.key.is_none());
         assert_eq!(super::page_text(&n, 10), "select * from t ORDER BY t.`id`\nLIMIT 11 OFFSET 1");
+        // B5: a chave não andou (mesma última chave, ou voltou): OFFSET, sem laço
+        let out = |v: i64| QueryResult { columns: vec![col("id")], rows: vec![vec![Value::Int(v)]], ..Default::default() };
+        let n1 = super::next_page(DriverKind::MySql, p.clone(), &out(7));
+        assert!(n1.key.is_some());
+        let same = super::next_page(DriverKind::MySql, n1.clone(), &out(7));
+        assert!(same.key.is_none() && same.offset == 2, "{same:?}");
+        let back = super::next_page(DriverKind::MySql, n1.clone(), &out(3));
+        assert!(back.key.is_none());
+        assert!(super::next_page(DriverKind::MySql, n1, &out(8)).key.is_some());
+        // chave composta: última linha vira a tupla
+        let s = simple_select("select * from t", D::MySql).unwrap();
+        let p = plan_page(&s, &[("a".into(), K::Int), ("b".into(), K::Text)], |n| format!("`{n}`")).unwrap();
+        let out = QueryResult { columns: vec![col("a"), col("b")], rows: vec![vec![Value::Int(2), Value::Text("o'k".into())]], ..Default::default() };
+        let n = super::next_page(DriverKind::MySql, p, &out);
+        assert_eq!(n.key.as_ref().unwrap().after, Some(vec!["2".to_string(), "'o''k'".to_string()]));
     }
 }

@@ -321,6 +321,12 @@ export default function SettingsDialog({ onClose, conns = [], onConnsChanged }: 
               {t.setInfinite}
             </label>
           </F>
+          <F>
+            <label className="check">
+              <input type="checkbox" checked={s.confirmNoWhere} onChange={(e) => set({ confirmNoWhere: e.target.checked })} />
+              {t.setNoWhere}
+            </label>
+          </F>
               </div>
             )}
             {tab === "format" && (

@@ -200,7 +200,8 @@ export default function DataTab({ conn, path, isConnected, where, orderBy, onFil
   const clear = () => { setW(""); setO(""); run("", ""); whereInput.current?.focus(); };
   const key = (e: { key: string; preventDefault(): void }) => {
     if (e.key === "Enter") { e.preventDefault(); apply(); }
-    else if (e.key === "Escape" && (w || o)) { e.preventDefault(); clear(); }
+    // Esc desfaz o que foi digitado e não aplicado (não apaga o filtro aplicado; para isso há o X)
+    else if (e.key === "Escape" && (w !== where || o !== orderBy)) { e.preventDefault(); setW(where); setO(orderBy); }
   };
   const dirty = w !== where || o !== orderBy || held;
 

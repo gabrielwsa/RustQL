@@ -6,19 +6,23 @@ import { TYPE_COLORS } from "../settings";
 import { ColorField } from "./ProfileEditor";
 
 /** criar ou editar pasta. `taken`: nomes já usados (não pode repetir) */
-export function FolderDialog({ initial, taken, onSave, onClose }: {
+export function FolderDialog({ initial, taken, nested, onSave, onClose }: {
   initial: { name: string; color: string } | null;
+  /** "/" cria subpasta (conexões); nos scripts a pasta é um nível só */
+  nested?: boolean;
   taken: string[];
   onSave(name: string, color: string): void;
   onClose(): void;
 }) {
   const [name, setName] = useState(initial?.name ?? "");
   const [color, setColor] = useState(initial?.color ?? TYPE_COLORS[0]);
-  const n = name.trim();
+  // "a / b " vira "a/b"; nome só com espaços não vale
+  const n = nested ? name.split("/").map((x) => x.trim()).filter(Boolean).join("/") : name.trim();
   const dup = !!n && n !== initial?.name && taken.includes(n);
+  const [tried, setTried] = useState(false);
   return (
     <div className="overlay" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <form className="dialog narrow" onSubmit={(e) => { e.preventDefault(); if (n && !dup) onSave(n, color); }}
+      <form className="dialog narrow" onSubmit={(e) => { e.preventDefault(); setTried(true); if (n && !dup) onSave(n, color); }}
         onKeyDown={(e) => e.key === "Escape" && onClose()}>
         <h3>{initial ? t.fldEdit : t.fldNew}</h3>
         <label>
@@ -26,6 +30,8 @@ export function FolderDialog({ initial, taken, onSave, onClose }: {
           <input autoFocus value={name} spellCheck={false} onChange={(e) => setName(e.target.value)} />
         </label>
         {dup && <span className="err small">{t.fldExists}</span>}
+        {!n && (tried || name.length > 0) && <span className="err small">{t.fldBlank}</span>}
+        {nested && <span className="muted small">{t.fldSlashHint}</span>}
         <span className="fld-cap">{t.profColor}</span>
         <div className="fld-colors">
           <span className="swatches">
@@ -38,7 +44,7 @@ export function FolderDialog({ initial, taken, onSave, onClose }: {
         </div>
         <div className="buttons">
           <button type="button" onClick={onClose}>{t.cancel}</button>
-          <button type="submit" className="primary" disabled={!n || dup}>{t.save}</button>
+          <button type="submit" className="primary" disabled={dup}>{t.save}</button>
         </div>
       </form>
     </div>

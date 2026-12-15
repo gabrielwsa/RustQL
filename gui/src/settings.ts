@@ -26,6 +26,7 @@ export interface Settings {
   keys: Record<string, string>; // atalhos alterados (keymap.ts); "" = sem atalho
   restoreSession: boolean; // reabrir abas, textos e conexões de onde parou
   infiniteScroll: boolean; // grid busca a próxima página ao chegar no fim
+  confirmNoWhere: boolean; // editor pergunta antes de UPDATE/DELETE sem WHERE (R5)
   typeColors: boolean; // dados do grid coloridos pelo tipo (número, booleano, data...)
   cursorStyle: CursorStyle; // cursor do editor SQL e dos campos WHERE/ORDER BY
 }
@@ -50,6 +51,7 @@ export const DEFAULTS: Settings = {
   keys: {},
   restoreSession: true,
   infiniteScroll: true,
+  confirmNoWhere: true,
   typeColors: true,
   cursorStyle: "block",
 };

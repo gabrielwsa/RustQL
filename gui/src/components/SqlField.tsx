@@ -3,7 +3,7 @@ import { EditorState, Prec } from "@codemirror/state";
 import { EditorView, drawSelection, keymap, placeholder as cmPlaceholder } from "@codemirror/view";
 import { defaultKeymap, history, historyKeymap, redo } from "@codemirror/commands";
 import { bracketMatching, syntaxHighlighting } from "@codemirror/language";
-import { autocompletion, closeBrackets, completionStatus, type Completion, type CompletionContext } from "@codemirror/autocomplete";
+import { acceptCompletion, autocompletion, closeBrackets, completionStatus, selectedCompletion, type Completion, type CompletionContext } from "@codemirror/autocomplete";
 import { sql } from "@codemirror/lang-sql";
 import type { DriverKind } from "../api";
 import { cmDialect } from "../editor/dialects";
@@ -75,7 +75,13 @@ const SqlField = forwardRef<SqlFieldHandle, Props>(function SqlField(p, ref) {
       return inOrder(w.from, w.text, opts);
     };
     const send = (key: string) => (v: EditorView) => {
-      if (completionStatus(v.state)) return false; // a lista de sugestões usa a tecla
+      if (completionStatus(v.state)) {
+        // Enter com a palavra já completa ("desc" e a sugestão DESC): aceita e aplica de uma vez
+        const sel = selectedCompletion(v.state);
+        const word = v.state.sliceDoc(v.state.wordAt(v.state.selection.main.head)?.from ?? 0, v.state.selection.main.head);
+        if (key !== "Enter" || !sel || !word || sel.label.toLowerCase() !== word.toLowerCase()) return false; // a lista usa a tecla
+        acceptCompletion(v);
+      }
       let prevented = false;
       cb.current.onKeyDown?.({ key, preventDefault: () => { prevented = true; } });
       return prevented || key === "Enter"; // Enter nunca quebra a linha

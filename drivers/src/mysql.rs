@@ -1,6 +1,7 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use dbviwear_core::driver::{CancelHandle, Driver, Session};
@@ -76,7 +77,10 @@ impl Driver for MyDriver {
             conn.query_drop("SET SESSION TRANSACTION READ ONLY").await.map_err(my_err)?;
         }
         let cancel = Arc::new(MyCancel { opts, id: conn.id(), requested: AtomicBool::new(false) });
-        Ok(Box::new(MySession { conn: Some(conn), cancel, read_only: cfg.read_only, pagers: Pagers::default() }))
+        // MariaDB 10+/11+; o MySQL está em 5.x/8.x/9.x (só decide se vale buscar tipos
+        // UUID/INET/JSON no catálogo, B16)
+        let mariadb = conn.server_version().0 >= 10;
+        Ok(Box::new(MySession { conn: Some(conn), cancel, read_only: cfg.read_only, pagers: Pagers::default(), meta: HashMap::new(), mariadb, origins: Vec::new() }))
     }
 }
 
@@ -116,6 +120,33 @@ pub struct MySession {
     /// "buscar mais" por LIMIT/OFFSET: o mysql_async não deixa o resultado aberto
     /// entre chamadas (e largar o resultado no meio baixa o resto inteiro)
     pagers: Pagers,
+    /// colunas e chave primária por (schema como escrito, tabela), lidas com SHOW COLUMNS /
+    /// SHOW KEYS (resolvem a tabela TEMPORARY que esconde a base, B7). Cache para a 1ª
+    /// página não pagar o catálogo a cada execute (B8); zera com qualquer instrução que
+    /// não seja um SELECT simples (DDL, USE, CREATE TEMPORARY, CALL...) e expira em
+    /// [`META_TTL`] (DDL de outra sessão)
+    meta: HashMap<(Option<String>, String), (Instant, Option<TableInfo>)>,
+    mariadb: bool,
+    /// colunas texto do último resultado com origem numa tabela: (índice, schema,
+    /// tabela, coluna), para corrigir o nome do tipo no MariaDB (B16)
+    origins: Vec<(usize, String, String, String)>,
+}
+
+/// Colunas (nome, tipo como no SHOW COLUMNS, minúsculo) e chave primária na ordem.
+#[derive(Clone, Debug)]
+struct TableInfo {
+    cols: Vec<(String, String)>,
+    pk: Vec<String>,
+    /// colunas JSON do MariaDB (LONGTEXT com CHECK json_valid); `None` = ainda não lido
+    json: Option<Vec<String>>,
+}
+
+const META_TTL: Duration = Duration::from_secs(60);
+const META_MAX: usize = 256;
+
+/// Tipo base (`int(11) unsigned` -> `int`).
+fn base_type(t: &str) -> &str {
+    t.split(['(', ' ']).next().unwrap_or(t)
 }
 
 impl MySession {
@@ -134,28 +165,105 @@ impl MySession {
     async fn page_plan(&mut self, q: &str) -> Result<Page> {
         let plain = Page { sql: q.to_string(), offset: 0, key: None };
         let Some(s) = simple_select(q, PageDialect::MySql) else { return Ok(plain) };
-        let rows: Vec<(Option<String>, Option<String>)> = match self
-            .c()?
-            .exec(PK_SQL, (s.schema.clone(), s.table.clone()))
-            .await
-            .map_err(my_err)
-        {
-            Ok(r) => r,
-            Err(e) if e.is_connection_lost() => return Err(e),
-            Err(_) => return Ok(plain),
-        };
-        let pk: Vec<(String, KeyType)> = rows
-            .into_iter()
-            .filter_map(|(n, t)| {
-                let kt = match t.unwrap_or_default().to_ascii_lowercase().as_str() {
+        let Some(info) = self.table_info(s.schema.clone(), s.table.clone()).await? else { return Ok(plain) };
+        let pk: Option<Vec<(String, KeyType)>> = info
+            .pk
+            .iter()
+            .map(|n| {
+                let t = info.cols.iter().find(|(c, _)| c.eq_ignore_ascii_case(n))?;
+                let kt = match base_type(&t.1) {
                     "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "bigint" => KeyType::Int,
                     "char" | "varchar" => KeyType::Text,
                     _ => KeyType::Other,
                 };
-                Some((n?, kt))
+                Some((n.clone(), kt))
             })
             .collect();
+        // coluna da chave que o SHOW COLUMNS não mostrou: na dúvida, OFFSET
+        let Some(pk) = pk else { return Ok(plain) };
         Ok(plan_page(&s, &pk, quote).unwrap_or(plain))
+    }
+
+    /// Colunas e chave primária da tabela como o servidor a resolve agora (TEMPORARY de
+    /// mesmo nome primeiro, B7), com cache (B8). `None` = não deu para ler (view sem
+    /// chave dá colunas e chave vazia; tabela inexistente/derivada dá `None`).
+    async fn table_info(&mut self, schema: Option<String>, table: String) -> Result<Option<TableInfo>> {
+        let key = (schema, table);
+        if let Some((at, v)) = self.meta.get(&key)
+            && at.elapsed() < META_TTL
+        {
+            return Ok(v.clone());
+        }
+        let name = match &key.0 {
+            Some(sc) => format!("{}.{}", quote(sc), quote(&key.1)),
+            None => quote(&key.1),
+        };
+        let info = match self.texts(&format!("SHOW COLUMNS FROM {name}"), Vec::new()).await {
+            Err(e) if e.is_connection_lost() => return Err(e),
+            Err(_) => None,
+            Ok(rows) => {
+                let cols: Vec<(String, String)> = rows.iter().map(|r| (col(r, 0), col(r, 1).to_ascii_lowercase())).collect();
+                // Key_name (2), Seq_in_index (3), Column_name (4)
+                let mut pk: Vec<(u32, String)> = match self.texts(&format!("SHOW KEYS FROM {name} WHERE Key_name = 'PRIMARY'"), Vec::new()).await {
+                    Err(e) if e.is_connection_lost() => return Err(e),
+                    Err(_) => Vec::new(),
+                    Ok(k) => k.iter().map(|r| (col(r, 3).parse().unwrap_or(0), col(r, 4))).collect(),
+                };
+                pk.sort();
+                Some(TableInfo { cols, pk: pk.into_iter().map(|(_, n)| n).collect(), json: None })
+            }
+        };
+        if self.meta.len() >= META_MAX {
+            self.meta.clear();
+        }
+        self.meta.insert(key, (Instant::now(), info.clone()));
+        Ok(info)
+    }
+
+    /// MariaDB: o protocolo manda UUID/INET6/INET4 como CHAR e JSON como LONGTEXT (o tipo
+    /// real só vem nos metadados estendidos, que o mysql_async não pede). Corrige o nome
+    /// pelo catálogo da tabela de origem de cada coluna (B16). Falha aqui não é erro.
+    async fn fix_types(&mut self, out: &mut QueryResult) -> Result<()> {
+        let origins = std::mem::take(&mut self.origins);
+        for (i, schema, table, name) in origins {
+            let Some(mut info) = self.table_info(Some(schema.clone()), table.clone()).await? else { continue };
+            let Some(t) = info.cols.iter().find(|(c, _)| c.eq_ignore_ascii_case(&name)).map(|c| c.1.clone()) else { continue };
+            let real = match base_type(&t) {
+                b @ ("uuid" | "inet6" | "inet4") => Some(b.to_ascii_uppercase()),
+                "longtext" => {
+                    if info.json.is_none() {
+                        info.json = Some(self.json_cols(&schema, &table, &info).await?);
+                        if let Some(e) = self.meta.get_mut(&(Some(schema.clone()), table.clone())) {
+                            e.1 = Some(info.clone());
+                        }
+                    }
+                    info.json.as_ref().is_some_and(|j| j.iter().any(|c| c.eq_ignore_ascii_case(&name))).then(|| "JSON".to_string())
+                }
+                _ => None,
+            };
+            if let (Some(r), Some(c)) = (real, out.columns.get_mut(i)) {
+                c.type_name = r;
+            }
+        }
+        Ok(())
+    }
+
+    /// Colunas LONGTEXT com `CHECK (json_valid(col))` (o JSON do MariaDB), pelo SHOW CREATE
+    /// TABLE (rápido e também vê a TEMPORARY).
+    async fn json_cols(&mut self, schema: &str, table: &str, info: &TableInfo) -> Result<Vec<String>> {
+        let sql = format!("SHOW CREATE TABLE {}.{}", quote(schema), quote(table));
+        let ddl = match self.texts(&sql, Vec::new()).await {
+            Ok(r) => r.first().map(|r| col(r, 1)).unwrap_or_default(),
+            Err(e) if e.is_connection_lost() => return Err(e),
+            Err(_) => String::new(),
+        };
+        let ddl = ddl.to_ascii_lowercase();
+        Ok(info
+            .cols
+            .iter()
+            .filter(|(c, t)| base_type(t) == "longtext" && ddl.contains(&format!("json_valid({})", quote(c).to_ascii_lowercase())))
+            .map(|(c, _)| c.clone())
+            .collect())
     }
 
     /// Linhas como texto (NULL = None), para o catálogo.
@@ -192,7 +300,9 @@ impl MySession {
         let mut out = QueryResult::default();
         let mut shown = false;
         let (mut extra, mut affected, mut first, mut killed) = (0usize, 0u64, true, false);
-        let c = self.c()?;
+        let mut origins = Vec::new();
+        let mariadb = self.mariadb;
+        let c = self.conn.as_mut().ok_or_else(|| Error::NotConnected("mysql".into()))?;
         let mut res = c.query_iter(sql).await.map_err(my_err)?;
         loop {
             let cols = match res.columns() {
@@ -211,6 +321,19 @@ impl MySession {
             } else {
                 shown = true;
                 out.columns = cols.iter().map(|c| Column { name: c.name_str().into_owned(), type_name: type_name(c) }).collect();
+                if mariadb {
+                    origins = cols
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, c)| {
+                            matches!(c.column_type(), CT::MYSQL_TYPE_STRING | CT::MYSQL_TYPE_BLOB | CT::MYSQL_TYPE_LONG_BLOB)
+                                && !c.org_table_ref().is_empty()
+                                && !c.schema_ref().is_empty()
+                                && !c.org_name_ref().is_empty()
+                        })
+                        .map(|(i, c)| (i, c.schema_str().into_owned(), c.org_table_str().into_owned(), c.org_name_str().into_owned()))
+                        .collect();
+                }
                 while let Some(row) = res.next().await.map_err(my_err)? {
                     out.rows.push(row.unwrap().into_iter().zip(cols.iter()).map(|(v, c)| convert(v, c)).collect());
                     if wants_more(out.rows.len(), fetch_size) {
@@ -244,6 +367,7 @@ impl MySession {
             // se o KILL chegou depois do fim da consulta, não pode valer para a próxima
             let _ = self.c()?.query_drop("DO 0").await;
         }
+        self.origins = origins;
         if shown {
             if cancel.requested.load(Ordering::SeqCst) {
                 // SLEEP() interrompido devolve 1 sem erro
@@ -262,11 +386,6 @@ impl MySession {
 fn quote(s: &str) -> String {
     format!("`{}`", s.replace('`', "``"))
 }
-
-/// Chave primária (nome, tipo) da tabela; sem schema, a do banco atual.
-const PK_SQL: &str = "SELECT CAST(k.column_name AS CHAR), CAST(c.data_type AS CHAR) FROM information_schema.key_column_usage k \
-     JOIN information_schema.columns c ON c.table_schema = k.table_schema AND c.table_name = k.table_name AND c.column_name = k.column_name \
-     WHERE k.table_schema = COALESCE(?, DATABASE()) AND k.table_name = ? AND k.constraint_name = 'PRIMARY' ORDER BY k.ordinal_position";
 
 const TABLES_SQL: &str = "SELECT CAST(table_name AS CHAR), CAST(table_rows AS CHAR) FROM information_schema.tables \
      WHERE table_schema = ? AND table_type = ? ORDER BY 1";
@@ -302,6 +421,10 @@ impl MySession {
         {
             return Err(Error::Database(format!("conexão somente leitura: {w} não é permitido")));
         }
+        if pageable_sql(sql, PageDialect::MySql).is_none() {
+            // DDL, USE, CREATE TEMPORARY, CALL...: colunas/chave em cache podem ter mudado (B8)
+            self.meta.clear();
+        }
         self.cancel.requested.store(false, Ordering::SeqCst);
         let cancel = self.cancel.clone();
         // limite 0 = 1 linha (como "buscar mais"): página vazia com cursor faria a tela
@@ -335,15 +458,26 @@ impl MySession {
         {
             out.cursor = Some(self.pagers.add(next_page(self.lit_kind(), p, &out)));
         }
-        if self.read_only && touches_session(sql) {
-            // CALL/SET podem ter mexido no modo da sessão por caminhos que o texto não mostra
-            let ro: Option<i64> = self.c()?.query_first("SELECT @@session.transaction_read_only").await.map_err(my_err)?;
-            if ro != Some(1) {
-                self.c()?.query_drop("SET SESSION TRANSACTION READ ONLY").await.map_err(my_err)?;
-                out.notices.push("a sessão voltou a somente leitura".into());
-            }
-        }
+        self.fix_types(&mut out).await?;
         Ok(out)
+    }
+
+    /// Somente leitura: uma função chamada no SELECT pode rodar `SET SESSION TRANSACTION
+    /// READ WRITE` (o texto não mostra). Confere depois de TODO execute/fetch_more, com
+    /// ou sem erro, e volta para READ ONLY antes da próxima instrução.
+    async fn ro_restore<T: WithNotices>(&mut self, r: Result<T>) -> Result<T> {
+        if !self.read_only || r.as_ref().is_err_and(|e| e.is_connection_lost()) {
+            return r;
+        }
+        let ro: Option<i64> = self.c()?.query_first("SELECT @@session.transaction_read_only").await.map_err(my_err)?;
+        if ro == Some(1) {
+            return r;
+        }
+        self.c()?.query_drop("SET SESSION TRANSACTION READ ONLY").await.map_err(my_err)?;
+        r.map(|mut v| {
+            v.notice("a sessão voltou a somente leitura".into());
+            v
+        })
     }
 
     /// Próxima página: keyset pela chave primária (`chave > última`) ou a mesma consulta
@@ -358,6 +492,7 @@ impl MySession {
         if out.has_more {
             out.cursor = Some(self.pagers.add(next_page(self.lit_kind(), page, &out)));
         }
+        self.fix_types(&mut out).await?;
         Ok(Some(out))
     }
 
@@ -376,12 +511,14 @@ impl Session for MySession {
 
     async fn execute(&mut self, sql: &str, fetch_size: Option<usize>) -> Result<QueryResult> {
         let r = self.execute_inner(sql, fetch_size).await;
-        self.check_lost(r).await
+        let r = self.check_lost(r).await;
+        self.ro_restore(r).await
     }
 
     async fn fetch_more(&mut self, cursor: u64, n: usize) -> Result<Option<QueryResult>> {
         let r = self.fetch_more_inner(cursor, n).await;
-        self.check_lost(r).await
+        let r = self.check_lost(r).await;
+        self.ro_restore(r).await
     }
 
     async fn close_cursor(&mut self, cursor: u64) -> Result<()> {
@@ -527,6 +664,7 @@ impl Session for MySession {
 
     async fn close(&mut self) -> Result<()> {
         self.pagers = Pagers::default();
+        self.meta.clear();
         if let Some(c) = self.conn.take() {
             c.disconnect().await.map_err(my_err)?;
         }
@@ -641,17 +779,48 @@ fn type_name(c: &mysql_async::Column) -> String {
     }
 }
 
-/// Palavras do texto fora de strings, comentários e `identificadores`. O conteúdo
-/// de `/*! ... */` (comentário executável do MySQL) conta como código.
-fn words(sql: &str) -> Vec<String> {
+/// Resultado que leva avisos (QueryResult e o Option do fetch_more).
+trait WithNotices {
+    fn notice(&mut self, n: String);
+}
+
+impl WithNotices for QueryResult {
+    fn notice(&mut self, n: String) {
+        self.notices.push(n);
+    }
+}
+
+impl WithNotices for Option<QueryResult> {
+    fn notice(&mut self, n: String) {
+        if let Some(r) = self {
+            r.notices.push(n);
+        }
+    }
+}
+
+/// Leituras possíveis do texto: `\` escapa ou não dentro de '...' e de "..."
+/// (NO_BACKSLASH_ESCAPES; com ANSI_QUOTES "..." é identificador, sem escape). O servidor
+/// lê de um desses jeitos conforme o sql_mode, que o cliente não controla: as regras do
+/// somente leitura valem em todos (B2).
+const READINGS: [(bool, bool); 4] = [(true, true), (false, false), (true, false), (false, true)];
+
+/// Palavras do texto fora de strings, comentários e `identificadores`, com `;` entre
+/// instruções. O conteúdo de `/*! ... */` (MySQL), `/*M! ... */` (MariaDB) e `/*+ ... */`
+/// conta como código. `sq_bs`/`dq_bs`: `\` escapa em '...'/"...".
+fn words_in(sql: &str, sq_bs: bool, dq_bs: bool) -> Vec<String> {
     let b: Vec<char> = sql.chars().collect();
     let (mut i, mut out) = (0, Vec::new());
     while i < b.len() {
         let c = b[i];
         if c == '\'' || c == '"' || c == '`' {
+            let bs = match c {
+                '\'' => sq_bs,
+                '"' => dq_bs,
+                _ => false,
+            };
             i += 1;
             while i < b.len() {
-                if b[i] == '\\' && c != '`' {
+                if b[i] == '\\' && bs {
                     i += 2;
                     continue;
                 }
@@ -665,14 +834,20 @@ fn words(sql: &str) -> Vec<String> {
                 i += 1;
             }
             i += 1;
-        } else if c == '#' || (c == '-' && b.get(i + 1) == Some(&'-') && b.get(i + 2).is_none_or(|x| x.is_whitespace())) {
-            while i < b.len() && b[i] != '\n' {
+        } else if c == '#' || (c == '-' && b.get(i + 1) == Some(&'-') && b.get(i + 2).is_none_or(|x| x.is_ascii_whitespace() || x.is_ascii_control())) {
+            // fim no \n (servidor) ou no \r (a mais: só mostra mais palavras)
+            while i < b.len() && b[i] != '\n' && b[i] != '\r' {
                 i += 1;
             }
         } else if c == '/' && b.get(i + 1) == Some(&'*') {
-            if matches!(b.get(i + 2), Some('!') | Some('+')) {
+            let exec = match (b.get(i + 2), b.get(i + 3)) {
+                (Some('!') | Some('+'), _) => Some(3),
+                (Some('M') | Some('m'), Some('!')) => Some(4),
+                _ => None,
+            };
+            if let Some(skip) = exec {
                 // executável: pula o marcador e a versão, o resto é código
-                i += 3;
+                i += skip;
                 while i < b.len() && b[i].is_ascii_digit() {
                     i += 1;
                 }
@@ -683,6 +858,9 @@ fn words(sql: &str) -> Vec<String> {
                 }
                 i += 2;
             }
+        } else if c == ';' {
+            out.push(";".to_string());
+            i += 1;
         } else if c.is_alphanumeric() || c == '_' || c == '$' {
             let st = i;
             while i < b.len() && (b[i].is_alphanumeric() || b[i] == '_' || b[i] == '$') {
@@ -696,35 +874,63 @@ fn words(sql: &str) -> Vec<String> {
     out
 }
 
+/// Palavras na leitura padrão (`\` escapa), sem os `;`.
+#[cfg(test)]
+fn words(sql: &str) -> Vec<String> {
+    words_in(sql, true, true).into_iter().filter(|w| w != ";").collect()
+}
+
+/// Primeiras palavras aceitas numa instrução que vem num lote com outras: leitura,
+/// SET (já filtrado) e controle de transação. Num lote, uma função chamada antes pode
+/// ter trocado a sessão para READ WRITE e a escrita seguinte passaria antes da conferência.
+const BATCH_OK: &[&str] = &[
+    "SELECT", "WITH", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "ANALYZE", "TABLE", "VALUES", "HELP", "USE", "SET", "DO",
+    "BEGIN", "START", "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE", "CHECKSUM",
+];
+
 /// Somente leitura é a sessão `TRANSACTION READ ONLY`; recusa o que a desfaz
 /// (`SET SESSION TRANSACTION READ WRITE`, `START TRANSACTION READ WRITE`,
-/// `transaction_read_only`/`tx_read_only`) e SQL dinâmico (PREPARE) que esconderia isso.
+/// `transaction_read_only`/`tx_read_only`, `sql_mode`, CALL de procedure), SQL dinâmico
+/// (PREPARE) que esconderia isso e escrita depois de outra instrução no mesmo lote.
+/// Vale em todas as leituras de [`READINGS`].
 fn read_only_check(sql: &str) -> std::result::Result<(), String> {
-    let w = words(sql);
-    let set = w.iter().any(|x| x == "SET");
-    for (i, x) in w.iter().enumerate() {
-        let next = w.get(i + 1).map_or("", String::as_str);
-        match x.as_str() {
-            // ler a variável é permitido; atribuir não
-            "TRANSACTION_READ_ONLY" | "TX_READ_ONLY" if set => return Err(x.clone()),
-            "PREPARE" => return Err(x.clone()),
-            // variável global/persistente (o READ ONLY é só da sessão)
-            "GLOBAL" | "PERSIST" | "PERSIST_ONLY" if set => return Err(format!("SET {x}")),
-            // administração que o READ ONLY da transação não barra
-            "FLUSH" | "OPTIMIZE" | "REPAIR" | "KILL" | "PURGE" | "INSTALL" | "UNINSTALL" | "SHUTDOWN" | "RESTART" | "BINLOG"
-            | "GET_LOCK" | "RELEASE_LOCK" | "RELEASE_ALL_LOCKS" => return Err(x.clone()),
-            "ANALYZE" if matches!(next, "TABLE" | "NO_WRITE_TO_BINLOG" | "LOCAL") => return Err("ANALYZE TABLE".into()),
-            "RESET" if i == 0 || matches!(next, "MASTER" | "REPLICA" | "SLAVE" | "PERSIST" | "QUERY" | "BINARY") => return Err(x.clone()),
-            "READ" if w.get(i + 1).is_some_and(|n| n == "WRITE") => return Err("READ WRITE".into()),
-            _ => {}
+    READINGS.iter().try_for_each(|&(sq, dq)| check_words(&words_in(sql, sq, dq)))
+}
+
+fn check_words(all: &[String]) -> std::result::Result<(), String> {
+    let stmts: Vec<&[String]> = all.split(|w| w == ";").filter(|s| !s.is_empty()).collect();
+    for w in &stmts {
+        if stmts.len() > 1
+            && let Some(first) = w.first()
+            && !BATCH_OK.contains(&first.as_str())
+        {
+            return Err(format!("{first} num lote com outras instruções"));
+        }
+        // SET_VAR: dica do otimizador que atribui variável
+        let set = w.iter().any(|x| x == "SET" || x == "SET_VAR");
+        for (i, x) in w.iter().enumerate() {
+            let next = w.get(i + 1).map_or("", String::as_str);
+            match x.as_str() {
+                // ler a variável é permitido; atribuir não
+                "TRANSACTION_READ_ONLY" | "TX_READ_ONLY" if set => return Err(x.clone()),
+                // NO_BACKSLASH_ESCAPES/ANSI_QUOTES mudam a leitura das próximas instruções (B2)
+                "SQL_MODE" if set => return Err("SET sql_mode".into()),
+                "PREPARE" => return Err(x.clone()),
+                // a procedure pode trocar a sessão para READ WRITE e gravar no meio (B4)
+                "CALL" => return Err(x.clone()),
+                // variável global/persistente (o READ ONLY é só da sessão)
+                "GLOBAL" | "PERSIST" | "PERSIST_ONLY" if set => return Err(format!("SET {x}")),
+                // administração que o READ ONLY da transação não barra
+                "FLUSH" | "OPTIMIZE" | "REPAIR" | "KILL" | "PURGE" | "INSTALL" | "UNINSTALL" | "SHUTDOWN" | "RESTART" | "BINLOG"
+                | "GET_LOCK" | "RELEASE_LOCK" | "RELEASE_ALL_LOCKS" => return Err(x.clone()),
+                "ANALYZE" if matches!(next, "TABLE" | "NO_WRITE_TO_BINLOG" | "LOCAL") => return Err("ANALYZE TABLE".into()),
+                "RESET" if i == 0 || matches!(next, "MASTER" | "REPLICA" | "SLAVE" | "PERSIST" | "QUERY" | "BINARY") => return Err(x.clone()),
+                "READ" if next == "WRITE" => return Err("READ WRITE".into()),
+                _ => {}
+            }
         }
     }
     Ok(())
-}
-
-/// CALL/SET/EXECUTE: depois deles a sessão somente leitura é conferida.
-fn touches_session(sql: &str) -> bool {
-    words(sql).iter().any(|x| matches!(x.as_str(), "CALL" | "SET" | "EXECUTE"))
 }
 
 /// O protocolo texto devolve tudo como bytes; o tipo da coluna decide.
@@ -769,6 +975,8 @@ mod tests {
     fn words_skip_literals() {
         assert_eq!(words("select 'a\\' read write', `x``read write` # read write\n -- read write\n/* read write */ 1"), ["SELECT", "1"]);
         assert_eq!(words("/*!50000 set tx_read_only=0 */"), ["SET", "TX_READ_ONLY", "0"]);
+        // sem escape (NO_BACKSLASH_ESCAPES): a string termina no \\
+        assert_eq!(words_in("select 'a\\' x '", false, false), ["SELECT", "X"]);
         assert_eq!(words("select 1--1"), ["SELECT", "1", "1"]);
     }
 
@@ -795,5 +1003,38 @@ mod tests {
         assert!(read_only_check("select @@global.max_connections").is_ok());
         assert!(read_only_check("explain analyze select 1").is_ok());
         assert!(read_only_check("select 'flush tables'").is_ok());
+    }
+
+    #[test]
+    fn read_only_b2_b4() {
+        let no = |s: &str| assert!(read_only_check(s).is_err(), "deveria recusar: {s}");
+        let ok = |s: &str| assert!(read_only_check(s).is_ok(), "deveria aceitar: {s}");
+        // B2: NO_BACKSLASH_ESCAPES e ANSI_QUOTES escondiam a 2ª instrução
+        no("select 'a\\' , 1; set session transaction read write; #'");
+        no("select 1 as \"a\\\", 1; set session transaction read write; #\"");
+        // MariaDB: comentário executável /*M!
+        no("select 1; /*M! set session transaction read write */");
+        no("select 1 /*M!100000 ; set session transaction read write */");
+        // sql_mode não muda no somente leitura
+        no("set sql_mode='NO_BACKSLASH_ESCAPES'");
+        no("SET @@session.sql_mode = 'ANSI_QUOTES'");
+        no("set session sql_mode = ''");
+        no("SET STATEMENT sql_mode='' FOR select 1");
+        ok("select @@sql_mode");
+        ok("select @@session.sql_mode, 'set sql_mode' as x");
+        // B4: CALL
+        no("call evil()");
+        no("CALL db.p(1)");
+        ok("select 'call evil()'");
+        // escrita depois de outra instrução no mesmo lote (função pode ter trocado a sessão)
+        no("select f(); delete from t where id = 1");
+        no("select 1; insert into t values (1)");
+        ok("select 1; select 2");
+        ok("set @a = 1; select @a");
+        ok("select 1;");
+        // cada instrução tem o seu SET
+        ok("set @a = 1; select @@sql_mode");
+        assert_eq!(words("/*M!100500 set x */"), ["SET", "X"]);
+        assert_eq!(words_in("a; b", true, true), ["A", ";", "B"]);
     }
 }

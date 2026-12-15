@@ -469,7 +469,18 @@ pub fn where_clause(filter: &str) -> String {
 /// Parênteses do código (fora de strings, identificadores entre aspas e comentários)
 /// abrem e fecham na ordem. Só depois de [`crate::sql::is_single_fragment`] (que já
 /// recusa string/comentário sem fechar).
+/// PG: `E'...'` sempre tem `\` como escape (B14); o `'...'` comum só com
+/// `standard_conforming_strings=off`, que não sabemos daqui: as duas leituras têm de
+/// fechar os parênteses (na dúvida, recusa).
 fn parens_balanced(src: DriverKind, w: &str) -> bool {
+    match src {
+        DriverKind::Postgres => parens_scan(src, w, false) && parens_scan(src, w, true),
+        _ => parens_scan(src, w, false),
+    }
+}
+
+/// `pg_bs`: no PG, ler `\` como escape também nas strings `'...'` comuns.
+fn parens_scan(src: DriverKind, w: &str, pg_bs: bool) -> bool {
     let my = matches!(src, DriverKind::MySql | DriverKind::MariaDb);
     let pg = src == DriverKind::Postgres;
     let nested = matches!(src, DriverKind::Postgres | DriverKind::MsSql);
@@ -487,7 +498,9 @@ fn parens_balanced(src: DriverKind, w: &str) -> bool {
         let c = b[i];
         match c {
             b'\'' | b'"' | b'`' => {
-                let escapes = my && c != b'`';
+                // E'...' do PG: o E vem solto (não é fim de um identificador como `nome'`)
+                let e_str = pg && c == b'\'' && i > 0 && matches!(b[i - 1], b'E' | b'e') && (i < 2 || !(b[i - 2].is_ascii_alphanumeric() || b[i - 2] == b'_' || b[i - 2] == b'$'));
+                let escapes = (my && c != b'`') || e_str || (pg_bs && c == b'\'');
                 i += 1;
                 while i < b.len() {
                     if escapes && b[i] == b'\\' {
@@ -869,8 +882,19 @@ pub fn enum_members(type_text: &str) -> Option<(bool, Vec<String>)> {
 
 /// Valor numérico do ENUM (posição, 1 = primeiro; '' inválido = 0) ou do SET (bits).
 /// `None` se o texto não é membro (comparação como texto).
+/// O servidor devolve o membro com a grafia do tipo: compara exato. Sem igual exato,
+/// aceita a caixa diferente só se um único membro bate (`enum('a','A')` em collation
+/// `_bin` tem dois: escolher o errado relia/pulava linhas no keyset, B6).
 fn member_index(set: bool, members: &[String], v: &str) -> Option<u64> {
-    let pos = |x: &str| members.iter().position(|m| m.eq_ignore_ascii_case(x));
+    let pos = |x: &str| {
+        members.iter().position(|m| m == x).or_else(|| {
+            let mut it = members.iter().enumerate().filter(|(_, m)| m.eq_ignore_ascii_case(x));
+            match (it.next(), it.next()) {
+                (Some((p, _)), None) => Some(p),
+                _ => None,
+            }
+        })
+    };
     if !set {
         return if v.is_empty() { Some(0) } else { pos(v).map(|p| p as u64 + 1) };
     }
@@ -1078,6 +1102,20 @@ mod tests {
         assert!(check_filter(DriverKind::MySql, Some("a = 'it''s )'")).is_ok());
         assert!(check_filter(DriverKind::Postgres, Some("a = $$ ) $$")).is_ok());
         assert!(check_filter(DriverKind::Postgres, Some("a = $x$ ) $x$ or (b = 1")).is_err());
+        // B14: E'\'' fecha só no segundo ', e o \' da string seguinte esconderia o resto
+        assert_eq!(
+            check_filter(DriverKind::Postgres, Some("id < 60 or v = E'\\'' ) or (1=1 or v = 'a\\' --'")).unwrap_err().to_string(),
+            FILTER_PARENS
+        );
+        assert_eq!(check_filter(DriverKind::Postgres, Some("v = e'\\'' ) or (1=1")).unwrap_err().to_string(), FILTER_PARENS);
+        assert!(check_filter(DriverKind::Postgres, Some("v = E'it\\'s )' and (a = 1)")).is_ok());
+        assert!(check_filter(DriverKind::Postgres, Some("v = E'a''b (' or v = ')'")).is_ok());
+        // nome terminado em e antes da aspa não é E-string
+        assert!(check_filter(DriverKind::Postgres, Some("nome = '(' or tipe = 'x'")).is_ok());
+        // standard_conforming_strings=off: '\'' esconderia o ) numa das leituras
+        assert!(check_filter(DriverKind::Postgres, Some("v = 'a\\'' ) or (1=1 --'")).is_err());
+        // no MySQL `E'` não é nada especial (e o \ já é escape)
+        assert!(check_filter(DriverKind::MySql, Some("v = E'x' and (a = 1)")).is_ok());
         // comentário de linha no fim: o ) do keyset fica na linha de baixo
         let q = keyset_sql(DriverKind::MySql, "t", &["id".into()], Some("id > 3 -- só os novos"), &["id".into()], Some(&["10".into()]), 5);
         assert_eq!(q, "SELECT `id` FROM t WHERE (id > 3 -- só os novos\n) AND `id` > 10 ORDER BY `id` LIMIT 5");
@@ -1094,6 +1132,19 @@ mod tests {
         assert_eq!(member_index(false, &["z".into(), "a".into()], ""), Some(0));
         assert_eq!(member_index(true, &["x".into(), "y".into()], "x,y"), Some(3));
         assert_eq!(member_index(false, &["z".into()], "q"), None);
+        // B6: membros que só diferem na caixa (utf8mb4_bin): posição exata de cada um
+        let m: Vec<String> = vec!["a".into(), "A".into(), "b".into()];
+        assert_eq!(member_index(false, &m, "a"), Some(1));
+        assert_eq!(member_index(false, &m, "A"), Some(2));
+        assert_eq!(member_index(false, &m, "b"), Some(3));
+        assert_eq!(member_index(true, &m, "A,b"), Some(6));
+        // caixa diferente: só quando um único membro bate
+        assert_eq!(member_index(false, &m, "B"), Some(3));
+        assert_eq!(member_index(false, &["X".into(), "y".into()], "x"), Some(1));
+        let keys = vec![("e".to_string(), "enum('a','A','b')".to_string()), ("id".to_string(), "int".to_string())];
+        let mut r = Reader::new(DriverKind::MySql, "t", &["e".into(), "id".into()], None, &keys, 2, ReadMode::Keyset).unwrap();
+        r.remember(&[vec![Value::Text("A".into()), Value::Int(9)]]);
+        assert!(r.keyset().contains("(`e` > 2 OR `e` = 2 AND `id` > 9)"), "{}", r.keyset());
         let keys = vec![("e".to_string(), "enum('z','a')".to_string()), ("id".to_string(), "int".to_string())];
         let mut r = Reader::new(DriverKind::MySql, "t", &["e".into(), "id".into()], None, &keys, 2, ReadMode::Keyset).unwrap();
         r.remember(&[vec![Value::Text("z".into()), Value::Int(7)]]);
