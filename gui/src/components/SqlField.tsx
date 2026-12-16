@@ -3,7 +3,7 @@ import { EditorState, Prec } from "@codemirror/state";
 import { EditorView, drawSelection, keymap, placeholder as cmPlaceholder } from "@codemirror/view";
 import { defaultKeymap, history, historyKeymap, redo } from "@codemirror/commands";
 import { bracketMatching, syntaxHighlighting } from "@codemirror/language";
-import { acceptCompletion, autocompletion, closeBrackets, completionStatus, selectedCompletion, type Completion, type CompletionContext } from "@codemirror/autocomplete";
+import { acceptCompletion, autocompletion, closeBrackets, closeBracketsKeymap, completionStatus, selectedCompletion, type Completion, type CompletionContext } from "@codemirror/autocomplete";
 import { sql } from "@codemirror/lang-sql";
 import type { DriverKind } from "../api";
 import { cmDialect } from "../editor/dialects";
@@ -61,7 +61,15 @@ const SqlField = forwardRef<SqlFieldHandle, Props>(function SqlField(p, ref) {
   const cb = useRef(p);
   cb.current = p;
 
-  useImperativeHandle(ref, () => ({ focus: () => view.current?.focus() }), []);
+  // foca com o cursor no fim do texto (Ctrl+L continua de onde parou de digitar)
+  useImperativeHandle(ref, () => ({
+    focus: () => {
+      const v = view.current;
+      if (!v) return;
+      v.dispatch({ selection: { anchor: v.state.doc.length }, scrollIntoView: true });
+      v.focus();
+    },
+  }), []);
 
   useEffect(() => {
     const source = (cx: CompletionContext) => {
@@ -102,7 +110,8 @@ const SqlField = forwardRef<SqlFieldHandle, Props>(function SqlField(p, ref) {
           syntaxHighlighting(colors),
           autocompletion({ icons: false, override: [source] }),
           Prec.high(keymap.of([{ key: "Enter", run: send("Enter") }, { key: "Escape", run: send("Escape") }, { key: "Mod-y", run: redo }])),
-          keymap.of([...historyKeymap, ...defaultKeymap]),
+          // Backspace entre um par vazio ('' () ...) apaga os dois
+          keymap.of([...closeBracketsKeymap, ...historyKeymap, ...defaultKeymap]),
           cmPlaceholder(p.placeholder ?? ""),
           theme,
           EditorView.domEventHandlers({

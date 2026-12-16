@@ -6,6 +6,26 @@ Uma seção por versão, a mais nova em cima: "## X.Y.Z - AAAA-MM-DD", depois "#
 Ver novidades) e o release do GitHub usa a seção da versão como notas.
 -->
 
+## 0.1.46 - 2026-12-16
+
+### pt
+#### Melhorias no editor e nos filtros
+- apagar uma aspa ou parêntese recém-aberto apaga também o par fechado, inclusive no WHERE e no ORDER BY
+- Ctrl+L de novo dentro do WHERE volta o foco para o grid
+- Ctrl+L leva o cursor para o fim do texto do WHERE
+
+### es
+#### Mejoras en el editor y en los filtros
+- borrar una comilla o paréntesis recién abierto borra también el par cerrado, incluso en WHERE y ORDER BY
+- Ctrl+L otra vez dentro del WHERE devuelve el foco a la grilla
+- Ctrl+L lleva el cursor al final del texto del WHERE
+
+### en
+#### Editor and filter improvements
+- deleting a just-opened quote or parenthesis also deletes its closing pair, including in WHERE and ORDER BY
+- Ctrl+L again inside WHERE moves focus back to the grid
+- Ctrl+L puts the cursor at the end of the WHERE text
+
 ## 0.1.45 - 2026-12-16
 
 ### pt

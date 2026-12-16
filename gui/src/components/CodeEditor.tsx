@@ -4,7 +4,7 @@ import { basicSetup } from "codemirror";
 import { Decoration, EditorView, keymap, type DecorationSet } from "@codemirror/view";
 import { Compartment, EditorState, Prec, StateEffect, StateField } from "@codemirror/state";
 import { deleteLine, indentWithTab, toggleComment } from "@codemirror/commands";
-import { autocompletion, startCompletion, type CompletionSource } from "@codemirror/autocomplete";
+import { autocompletion, closeBracketsKeymap, startCompletion, type CompletionSource } from "@codemirror/autocomplete";
 import { openSearchPanel, selectNextOccurrence } from "@codemirror/search";
 import type { Command, KeyBinding } from "@codemirror/view";
 import { ACTIONS, binding, normalize, toCodeMirror, useKeymap } from "../keymap";
@@ -221,6 +221,8 @@ export default function CodeEditor(p: Props) {
           sqlCheck(() => cb.current.completion),
           autocompletion({ icons: false, override: [source, keywords, templateSource(() => cb.current.dialect)] }),
           keymap.of([indentWithTab]),
+          // Backspace entre um par vazio ('' () ...) apaga os dois, antes de qualquer outro Backspace
+          Prec.high(keymap.of(closeBracketsKeymap)),
           keysCmp.current.of(cmKeymap(keys)),
           lang.current.of(langFor(p.dialect)),
           theme,

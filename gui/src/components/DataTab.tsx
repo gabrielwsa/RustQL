@@ -183,16 +183,19 @@ export default function DataTab({ conn, path, isConnected, where, orderBy, onFil
   useEffect(() => { run(where, orderBy, settings().pageSize, true); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [conn.id, name, isConnected]);
 
   const apply = () => run(w, o);
-  // Ctrl+L: vai para o WHERE (só a aba de dados visível)
+  // Ctrl+L: vai para o WHERE; de novo dentro do WHERE/ORDER BY, volta ao grid (só a aba de dados visível)
   const boxRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const k = (e: KeyboardEvent) => {
       if (!match(e, "data.where")) return;
       const box = boxRef.current;
-      if (!box || !box.offsetParent || (document.activeElement as HTMLElement | null)?.closest(".overlay")) return;
+      const act = document.activeElement as HTMLElement | null;
+      if (!box || !box.offsetParent || act?.closest(".overlay")) return;
       e.preventDefault();
       e.stopPropagation();
-      whereInput.current?.focus();
+      const grid = box.querySelector<HTMLElement>(".grid-wrap");
+      if (grid && act && box.contains(act) && act.closest(".data-filter .sql-field")) grid.focus();
+      else whereInput.current?.focus();
     };
     window.addEventListener("keydown", k, true);
     return () => window.removeEventListener("keydown", k, true);
