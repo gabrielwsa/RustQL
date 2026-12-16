@@ -73,6 +73,12 @@ impl Driver for MyDriver {
             .client_found_rows(true)
             .into();
         let mut conn = Conn::new(opts.clone()).await.map_err(my_err)?;
+        // o mysql_async conecta com utf8mb4_general_ci; o servidor (e o DBeaver) usam a
+        // collation padrão do utf8mb4 (MySQL 8: utf8mb4_0900_ai_ci). Com a diferente, um
+        // literal comparado com coluna de view dá ERRO 1267 (Illegal mix of collations)
+        if conn.server_version() >= (5, 5, 3) {
+            conn.query_drop("SET NAMES utf8mb4").await.ok();
+        }
         if cfg.read_only {
             conn.query_drop("SET SESSION TRANSACTION READ ONLY").await.map_err(my_err)?;
         }

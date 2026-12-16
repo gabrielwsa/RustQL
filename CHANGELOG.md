@@ -6,6 +6,20 @@ Uma seção por versão, a mais nova em cima: "## X.Y.Z - AAAA-MM-DD", depois "#
 Ver novidades) e o release do GitHub usa a seção da versão como notas.
 -->
 
+## 0.1.43 - 2026-12-16
+
+### pt
+#### Correção no MySQL
+- comparar texto com colunas de views (LIKE, =) não dá mais "Illegal mix of collations": a conexão usa a collation padrão do servidor, como o DBeaver
+
+### es
+#### Corrección en MySQL
+- comparar texto con columnas de vistas (LIKE, =) ya no da "Illegal mix of collations": la conexión usa la collation por defecto del servidor, como DBeaver
+
+### en
+#### MySQL fix
+- comparing text with view columns (LIKE, =) no longer fails with "Illegal mix of collations": the connection uses the server's default collation, like DBeaver
+
 ## 0.1.42 - 2026-12-16
 
 ### pt

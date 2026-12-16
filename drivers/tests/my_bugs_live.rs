@@ -255,3 +255,16 @@ async fn my_em_transacao_e_entidade() {
     assert_eq!(c("inv").generation_expr, None);
     run(&mut s, "drop table bug_ent").await;
 }
+
+/// A sessão usa a collation padrão do utf8mb4 do servidor (como o DBeaver), não a
+/// utf8mb4_general_ci do handshake do mysql_async: senão `coluna_de_view LIKE '%x%'` dá
+/// ERRO 1267 (Illegal mix of collations) em views criadas com a padrão.
+#[tokio::test]
+async fn sessao_usa_collation_padrao_do_servidor() {
+    let Some((mut s, _)) = open(false).await else { return };
+    if is_mariadb(&mut s).await {
+        return;
+    }
+    let r = run(&mut s, "SELECT @@collation_connection = @@default_collation_for_utf8mb4, @@collation_connection").await;
+    assert_eq!(r.rows[0][0], Value::Int(1), "{:?}", r.rows[0][1]);
+}
