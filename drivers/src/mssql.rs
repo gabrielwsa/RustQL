@@ -454,6 +454,8 @@ enum Job<'a> {
     Open(&'a str, usize),
     /// próximas linhas de um cursor aberto
     Fetch(Opened, usize),
+    /// (BT4) conta as linhas do 1º resultado sem guardá-las
+    Count(&'a str),
 }
 
 async fn run_job(c: &mut Conn, job: Job<'_>, log: &Mutex<tds_log::Log>, stop: &AtomicBool) -> Result<Ran> {
@@ -461,7 +463,36 @@ async fn run_job(c: &mut Conn, job: Job<'_>, log: &Mutex<tds_log::Log>, stop: &A
         Job::Run(sql, fetch) => run(c, sql, fetch, log, stop).await,
         Job::Open(sql, fetch) => open_cursor(c, sql, fetch, log, stop).await,
         Job::Fetch(o, n) => fetch_cursor(c, o, n, log, stop).await,
+        Job::Count(sql) => count_run(c, sql, log, stop).await,
     }
+}
+
+/// (BT4) "Contar linhas" sem o embrulho em subconsulta: roda o lote e conta as linhas
+/// do 1º resultado conforme chegam (nada fica na memória); total em `res.affected`.
+/// O cancelamento é visto entre um item e outro, como em [`run`].
+async fn count_run(c: &mut Conn, sql: &str, log: &Mutex<tds_log::Log>, stop: &AtomicBool) -> Result<Ran> {
+    *log.lock().unwrap_or_else(|e| e.into_inner()) = tds_log::Log::default();
+    let mut stream = c.simple_query(sql).await.map_err(ms_err)?;
+    let (mut sets, mut n, mut finished) = (0u32, 0u64, false);
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        let Some(item) = stream.try_next().await.map_err(ms_err)? else {
+            finished = true;
+            break;
+        };
+        match item {
+            QueryItem::Metadata(_) => sets = sets.saturating_add(1),
+            QueryItem::Row(_) if sets == 1 => n += 1,
+            QueryItem::Row(_) => {}
+        }
+    }
+    drop(stream);
+    let broken = !finished && !attention(c).await;
+    let lg = std::mem::take(&mut *log.lock().unwrap_or_else(|e| e.into_inner()));
+    let res = QueryResult { affected: Some(n), notices: lg.info, ..QueryResult::default() };
+    Ok(Ran::new(res, broken, !finished))
 }
 
 /// Executa o lote. Com limite, um SELECT simples recebe `TOP (limite + 1)` (o servidor
@@ -876,6 +907,21 @@ impl Session for MsSession {
             }
         }
         Ok(self.guarded(Job::Run(sql, fetch_size)).await?.res)
+    }
+
+    /// (BT4) CTE (`WITH ...`) não entra em subconsulta no T-SQL: conta direto.
+    fn count_wrap_ok(&self, sql: &str) -> bool {
+        words(sql).first().map(String::as_str) != Some("WITH")
+    }
+
+    /// (BT4) Lê o resultado em streaming e só conta (sem cursor de API nem memória).
+    async fn count_scan(&mut self, sql: &str) -> Result<u64> {
+        if self.read_only
+            && let Err(w) = read_only_check(sql)
+        {
+            return Err(Error::Database(format!("conexão somente leitura: {w} não é permitido (só SELECT/WITH)")));
+        }
+        Ok(self.guarded(Job::Count(sql)).await?.res.affected.unwrap_or(0))
     }
 
     async fn fetch_more(&mut self, cursor: u64, n: usize) -> Result<Option<QueryResult>> {
@@ -1713,7 +1759,12 @@ mod tests {
         assert!(read_only_check("WITH c AS (SELECT 1 a) SELECT a FROM c").is_ok());
         assert_eq!(read_only_check("select 1 drop table t"), Err("DROP".into()));
         assert_eq!(read_only_check("select * into t2 from t"), Err("INTO".into()));
-        assert_eq!(read_only_check("exec sp_who"), Err("EXEC".into()));
+        assert_eq!(read_only_check("exec sp_configure 'x', 1"), Err("EXEC".into()));
+        // (BT6c) EXEC de sp_help*/sp_who e DECLARE de variável liberados; o resto não
+        assert!(read_only_check("exec sp_who").is_ok());
+        assert!(read_only_check("declare @p int = 1; select @p").is_ok());
+        assert_eq!(read_only_check("EXEC sp_helptext; DROP TABLE t"), Err("DROP".into()));
+        assert_eq!(read_only_check("EXEC sp_executesql N'delete from t'"), Err("EXEC".into()));
         assert_eq!(read_only_check("sp_who"), Err("SP_WHO".into()));
         assert_eq!(read_only_check("with c as (select 1 a) delete from t"), Err("DELETE".into()));
         assert_eq!(read_only_check("select 1 disable trigger tr on t"), Err("DISABLE".into()));

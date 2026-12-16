@@ -509,6 +509,36 @@ async fn execute(
     Ok(r)
 }
 
+/// (BT4) "Contar linhas" do grid: COUNT(*) em volta da consulta e, se o banco recusar
+/// o embrulho, conta lendo o resultado (`Session::count`). Mesmo guarda do perfil do
+/// `execute` (a tela já pediu a confirmação); a consulta em si só roda para contar se
+/// for de leitura.
+#[tauri::command]
+async fn count_rows(app: tauri::AppHandle, state: tauri::State<'_, AppState>, id: Uuid, sql: String) -> Result<u64> {
+    let driver = state.store.lock().await.get(id)?.driver;
+    state.policy_guard(id, &sql).await?;
+    let scan = profile::read_only_stmt(&sql, Some(driver));
+    let sess = state.session(id).await?;
+    let mut s = connwait::lock(id, &sess).await;
+    let t0 = Instant::now();
+    let res = s.count(&sql, scan).await;
+    if res.as_ref().err().is_some_and(|e| e.is_connection_lost()) {
+        drop(s);
+        if let Some(open) = state.sessions.lock().await.remove(&id) {
+            open.session.lock().await.close().await.ok();
+        }
+        applog::line("count_rows: conexão caiu; sessão fechada (reconecta só pelo botão Conectar)");
+        {
+            use tauri::Emitter;
+            let _ = app.emit("conn-lost", id.to_string());
+        }
+        let msg = res.as_ref().err().map(|e| e.to_string()).unwrap_or_default();
+        return Err(Error::Database(format!("a conexão caiu: {msg}")));
+    }
+    applog::result("count_rows", t0, &res, |n| *n as usize);
+    res
+}
+
 /// Cursor sem "buscar mais" por um tempo: fecha no servidor. No PostgreSQL ele segura
 /// uma transação aberta ("idle in transaction": o AccessShareLock trava ALTER TABLE de
 /// outra sessão, e as leituras que chegam depois ficam na fila atrás do ALTER), então
@@ -666,6 +696,7 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            count_rows,
             profiles::profiles_init, profiles::save_profile, profiles::delete_profile,
             search::search_objects,
             search::find_table,

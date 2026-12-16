@@ -53,6 +53,17 @@ export function tokenize(s: string, opt: LexOptions = {}): Tok[] {
       push("comment", i, to); i = to; continue;
     }
     if (c === "'") { const to = skipQuoted(s, i, c); push("string", i, to); i = to; continue; }
+    // E'...' do PG: \' não fecha a string (BT6a)
+    if ((c === "E" || c === "e") && s[i + 1] === "'" && !(i > 0 && /[\w$]/.test(s[i - 1]))) {
+      let j = i + 2;
+      while (j < s.length) {
+        if (s[j] === "\\") { j += 2; continue; }
+        if (s[j] === "'") { if (s[j + 1] === "'") { j += 2; continue; } j++; break; }
+        j++;
+      }
+      const to = Math.min(j, s.length);
+      push("string", i, to); i = to; continue;
+    }
     if (c === '"' || c === "`") { const to = skipQuoted(s, i, c); push("quoted", i, to); i = to; continue; }
     if (c === "$") {
       const v = /^\$\{([A-Za-z_\u00C0-\uFFFF][\w.\u00C0-\uFFFF]*)\}/.exec(s.slice(i, i + 200));

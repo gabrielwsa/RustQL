@@ -116,6 +116,8 @@ export const api = {
   /** `fragments`: WHERE/ORDER BY da aba de dados, conferidos no backend (um pedaço só cada) */
   execute: (id: string, sql: string, fetchSize: number | null, fragments?: string[], confirmed?: boolean) =>
     tracked(id, () => invoke<QueryResult>("execute", { id, sql, fetchSize, fragments: fragments ?? null, confirmed: confirmed ?? null })),
+  // (BT4) total de linhas da consulta: COUNT(*) por fora ou, se o banco recusar, lendo o resultado
+  countRows: (id: string, sql: string) => tracked(id, () => invoke<number>("count_rows", { id, sql })),
   /** próximas `n` linhas do cursor; null = cursor fechado (refazer a consulta com limite maior) */
   fetchMore: (id: string, cursor: number, n: number) => tracked(id, () => invoke<QueryResult | null>("fetch_more", { id, cursor, n })),
   cancel: (id: string) => invoke<void>("cancel", { id }),

@@ -3,3 +3,7 @@ gui/node_modules
 gui/dist
 gui/src-tauri/gen
 docs/dbeaver-catalog.json
+AGENTS.md
+BUGS-TESTE.md
+bugteste-*.md
+IDEA.md

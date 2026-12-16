@@ -268,6 +268,15 @@ mod tests {
         assert!(!blocked("describe t; desc t; show databases", DriverKind::MySql));
         assert!(!blocked("with c as (select 1) select * from c", DriverKind::Postgres));
         assert!(!blocked("select replace(nome, 'a', 'b') from t", DriverKind::MySql));
+        // (BT6c) perfil bloqueado no SQL Server: variáveis e sp_help* passam, escrita não
+        assert!(!blocked("DECLARE @p int = 1; SELECT * FROM t WHERE id = @p", DriverKind::MsSql));
+        assert!(!blocked("EXEC sp_helptext 'dbo.v'", DriverKind::MsSql));
+        assert!(!blocked("exec sp_columns clientes", DriverKind::MsSql));
+        assert!(blocked("DECLARE @x int; DELETE FROM t", DriverKind::MsSql));
+        assert!(blocked("EXEC('delete from t')", DriverKind::MsSql));
+        assert!(blocked("EXEC sp_executesql N'delete from t'", DriverKind::MsSql));
+        assert!(blocked("EXEC sp_helptext; DROP TABLE t", DriverKind::MsSql));
+        assert!(blocked("SELECT id INTO #temp FROM t", DriverKind::MsSql));
     }
 
     #[test]

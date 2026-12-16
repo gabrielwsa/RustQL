@@ -7,7 +7,7 @@ import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } fro
 import { TabIdContext } from "../tabctx";
 import { api, DriverKind, QueryResult, Value } from "../api";
 import { t, pl } from "../i18n";
-import { cellText, CopyFormat, countSql, formatRows, isQuerySql, plain, searchText, sourceTable } from "../grid/format";
+import { cellText, CopyFormat, formatRows, isQuerySql, plain, searchText, sourceTable } from "../grid/format";
 import {
   buildView, FilterOp, inRects, norm, parseTsv, readClipboard, Rect, selectionAxes, Sort, SortDir, ValueFilter, writeClipboard,
 } from "../grid/view";
@@ -1311,16 +1311,15 @@ export default function ResultGrid(props: Props) {
     if (policyOf(meta?.conn) === "block") return true;
     return confirmWriteFilter(meta?.conn);
   };
-  // COUNT(*) sobre a instrução original, na mesma conexão
+  // (BT4) total da instrução original, na mesma conexão: o backend tenta COUNT(*) por fora
+  // e, se o banco recusar (JOIN com nomes repetidos, CTE no SQL Server...), conta lendo
   const doCount = async () => {
     if (!queryOk || !sql || !connId) return;
-    if (!(await writeOk(countSql(sql)))) return;
+    if (!(await writeOk(sql))) return;
     setCount({ busy: true, text: t.gridCounting, err: false });
     try {
-      const res = await api.execute(connId, countSql(sql), null);
-      const v = res.rows[0]?.[0];
-      const n = v ? Number(cellText(v)) : NaN;
-      setCount({ busy: false, text: `${t.gridTotal}: ${Number.isFinite(n) ? n.toLocaleString() : v ? cellText(v) : "?"} ${t.rows}`, err: !v, n: Number.isFinite(n) ? n : undefined });
+      const n = await api.countRows(connId, sql);
+      setCount({ busy: false, text: `${t.gridTotal}: ${n.toLocaleString()} ${t.rows}`, err: false, n });
     } catch (e) {
       setCount({ busy: false, text: String(e), err: true });
     }

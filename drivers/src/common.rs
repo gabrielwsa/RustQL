@@ -74,6 +74,8 @@ pub fn pageable_sql(sql: &str, d: PageDialect) -> Option<&str> {
     let b = sql.as_bytes();
     let (mut i, mut depth, mut end) = (0usize, 0i32, 0usize);
     let mut words: Vec<String> = Vec::new();
+    // (BT6) MySQL `(SELECT ...) UNION (SELECT ...)`: palavras de dentro dos parênteses
+    let (mut inner, mut paren_first) = (Vec::<String>::new(), None::<bool>);
     // `;` no nível de cima: depois dele só pode haver espaço e comentário
     let mut ended = false;
     while i < b.len() {
@@ -131,6 +133,7 @@ pub fn pageable_sql(sql: &str, d: PageDialect) -> Option<&str> {
                 continue;
             }
             b'(' => {
+                paren_first.get_or_insert(true);
                 depth += 1;
                 i += 1;
             }
@@ -151,11 +154,14 @@ pub fn pageable_sql(sql: &str, d: PageDialect) -> Option<&str> {
                 continue;
             }
             _ if c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80 => {
+                paren_first.get_or_insert(false);
                 while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'$' || b[i] >= 0x80) {
                     i += 1;
                 }
                 if depth == 0 {
                     words.push(sql[code_start..i].to_ascii_uppercase());
+                } else {
+                    inner.push(sql[code_start..i].to_ascii_uppercase());
                 }
             }
             _ => i += 1,
@@ -168,11 +174,62 @@ pub fn pageable_sql(sql: &str, d: PageDialect) -> Option<&str> {
     if depth != 0 {
         return None;
     }
+    if words.iter().any(|w| NO_PAGE_WORDS.contains(&w.as_str())) {
+        return None;
+    }
+    if my && paren_first == Some(true) {
+        // (BT6) começa por `(`: o LIMIT do fim vale para a união inteira. Mais estrito que o
+        // SELECT comum: INTO/FOR/LOCK/DML em qualquer profundidade = não pagina
+        let sel = inner.first().is_some_and(|w| w == "SELECT" || w == "WITH");
+        let bad = |w: &String| matches!(w.as_str(), "INTO" | "FOR" | "LOCK" | "PROCEDURE" | "UPDATE" | "DELETE" | "INSERT" | "REPLACE");
+        return (sel && !inner.iter().any(bad)).then_some(&sql[..end]);
+    }
     let first = words.first()?;
-    if !(first == "SELECT" || first == "WITH") || words.iter().any(|w| NO_PAGE_WORDS.contains(&w.as_str())) {
+    if !(first == "SELECT" || first == "WITH") {
         return None;
     }
     Some(&sql[..end])
+}
+
+/// (BT3) A consulta (já aceita por [`pageable_sql`]) termina num `ORDER BY` do nível de cima?
+#[allow(dead_code)]
+pub fn top_order_by(sql: &str, d: PageDialect) -> bool {
+    let Some(t) = top_tokens(sql, d) else { return false };
+    let w = |k: usize, s: &str| t[k].0 == Tok::Word && sql[t[k].1..t[k].2].eq_ignore_ascii_case(s);
+    // depois do último ORDER BY só itens de ordenação (LIMIT/FOR/INTO já foram recusados)
+    (0..t.len().saturating_sub(2)).rev().find(|&k| w(k, "ORDER") && w(k + 1, "BY")).is_some_and(|k| !(k + 2..t.len()).any(|j| w(j, "UNION") || w(j, "EXCEPT") || w(j, "INTERSECT") || w(j, "WINDOW")))
+}
+
+/// (BT3) Desempate total por posição: `ORDER BY x` vira `ORDER BY x, 1, 2, ..., n`. Sem chave
+/// conhecida (view, JOIN, união), um ORDER BY com valores repetidos deixa o servidor
+/// devolver os empates em outra ordem a cada LIMIT/OFFSET (o MySQL 8.4 troca de plano
+/// conforme o LIMIT): páginas repetiam e perdiam linhas. Linhas idênticas continuam
+/// empatadas, mas são indistinguíveis.
+#[allow(dead_code)]
+pub fn tie_break(sql: &str, ncols: usize) -> String {
+    let pos: Vec<String> = (1..=ncols).map(|i| i.to_string()).collect();
+    format!("{sql}, {}", pos.join(", "))
+}
+
+/// (BT6) `TABLE t [ORDER BY ...]` do MySQL 8.0.19+ como `SELECT * FROM t [ORDER BY ...]`
+/// (mesmo resultado), para paginar como os outros SELECTs (keyset pela chave).
+#[allow(dead_code)]
+pub fn table_as_select(sql: &str) -> Option<String> {
+    let t = top_tokens(sql, PageDialect::MySql)?;
+    let w = |k: usize, s: &str| t.get(k).is_some_and(|x| x.0 == Tok::Word && sql[x.1..x.2].eq_ignore_ascii_case(s));
+    let ident = |k: usize| t.get(k).is_some_and(|x| matches!(x.0, Tok::Word | Tok::Quoted) && !sql[x.1..x.2].starts_with('"'));
+    if !w(0, "TABLE") || !ident(1) {
+        return None;
+    }
+    let mut k = 2;
+    if t.get(k).is_some_and(|x| x.0 == Tok::Sym(b'.')) && ident(k + 1) {
+        k += 2;
+    }
+    // depois do nome: o fim, `;` ou ORDER BY (LIMIT etc. caem no pageable_sql)
+    if !(k == t.len() || t[k].0 == Tok::Sym(b';') || (w(k, "ORDER") && w(k + 1, "BY"))) {
+        return None;
+    }
+    Some(format!("SELECT * FROM {}", &sql[t[1].1..]))
 }
 
 /// Consultas paginadas por LIMIT/OFFSET (MySQL, SQLite): a biblioteca não deixa o
@@ -718,7 +775,6 @@ mod tests {
             no("insert into t values (1)");
             no("show tables");
             no("explain select * from t");
-            no("(select 1) union (select 2)");
             no("select 'sem fim");
             no("select (1");
             no("select 1)");
@@ -726,6 +782,21 @@ mod tests {
             no("-- só comentário");
             no("call p()");
             no("select a from t where x = 1 limit");
+        }
+        // (BT6) `(SELECT) UNION (SELECT)`: só no MySQL, e sem trava/INTO em nenhum nível
+        assert_eq!(pageable_sql("(select 1) union (select 2)", D::Sqlite), None);
+        assert_eq!(pageable_sql("(select 1) union (select 2) order by 1;", D::MySql), Some("(select 1) union (select 2) order by 1"));
+        assert!(pageable_sql("((select a from t)) union all (with c as (select 1) select * from c)", D::MySql).is_some());
+        for no in [
+            "(select a from t for update) union (select 2)",
+            "(select a into @x from t)",
+            "(select a from t lock in share mode) union (select 1)",
+            "(select 1) union (select 2) limit 5",
+            "(select 1) union (select 2) for update",
+            "(update t set a = 1)",
+            "(1)",
+        ] {
+            assert_eq!(pageable_sql(no, D::MySql), None, "{no}");
         }
         // `values (1) LIMIT 1` é erro de sintaxe no SQLite
         assert_eq!(pageable_sql("values (1)", D::MySql), None);
@@ -735,6 +806,34 @@ mod tests {
         assert_eq!(pageable_sql("select [a] from t", D::MySql), None);
         // backslash não escapa no SQLite: a string termina antes
         assert_eq!(pageable_sql("select 'a\\' limit 1 --'", D::Sqlite), None);
+    }
+
+    #[test]
+    fn bt3_desempate_por_posicao() {
+        use super::{tie_break, top_order_by};
+        for (sql, yes) in [
+            ("select * from v order by estado", true),
+            ("select r.id, c.nome from r join c on c.id = r.c order by c.nome desc", true),
+            ("select a from t union all select b from u order by 1", true),
+            ("(select a from t) union (select b from u) order by a", true),
+            ("select a from t", false),
+            ("select row_number() over (order by a) from t", false),
+            ("select a from (select a from t order by a) x", false),
+            ("(select a from t order by a) union (select b from u)", false),
+        ] {
+            assert_eq!(top_order_by(sql, D::MySql), yes, "{sql}");
+        }
+        assert_eq!(tie_break("select * from v order by estado", 3), "select * from v order by estado, 1, 2, 3");
+    }
+
+    #[test]
+    fn bt6_table_vira_select() {
+        use super::table_as_select as t;
+        assert_eq!(t("TABLE t").as_deref(), Some("SELECT * FROM t"));
+        assert_eq!(t("table db.`x y` order by a;").as_deref(), Some("SELECT * FROM db.`x y` order by a;"));
+        for no in ["table t limit 1", "table t union table u", "select * from t", "table", "table 'x'", "table t x"] {
+            assert_eq!(t(no), None, "{no}");
+        }
     }
 
     #[test]

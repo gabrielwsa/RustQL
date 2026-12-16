@@ -46,6 +46,8 @@ struct Dialect {
     cr: bool,
     /// PG: `;` dentro de parênteses de um CREATE não separa (`create rule ... do also (a; b)`)
     parens: bool,
+    /// (BT6a) E'...' com `\` como escape também fora do PG (params sem driver)
+    estr: bool,
 }
 
 impl Dialect {
@@ -59,7 +61,7 @@ impl Dialect {
             _ => Fam::Generic,
         };
         let mysql = f == Fam::MySql;
-        Self { f, backslash: mysql, dq_backslash: mysql, cr: matches!(f, Fam::Postgres | Fam::MsSql), parens: f == Fam::Postgres }
+        Self { f, backslash: mysql, dq_backslash: mysql, cr: matches!(f, Fam::Postgres | Fam::MsSql), parens: f == Fam::Postgres, estr: false }
     }
     fn mysql(self) -> bool {
         self.f == Fam::MySql
@@ -261,7 +263,7 @@ fn scan(script: &str, d: Dialect) -> Scan {
         let next = b.get(i + 1).copied();
         let skipped: Option<(usize, u8, bool)> = match c {
             b'\'' => {
-                let esc = d.backslash || (d.f == Fam::Postgres && e_prefix(b, i));
+                let esc = d.backslash || ((d.f == Fam::Postgres || d.estr) && e_prefix(b, i));
                 let (e, ok) = skip_quoted(b, i, c, esc);
                 Some((e, QUOTED, ok))
             }
@@ -875,8 +877,10 @@ fn named_params(script: &str, d: Dialect) -> Vec<(usize, usize, &str)> {
 
 /// Nomes dos parâmetros `:nome`, sem repetição, na ordem em que aparecem.
 pub fn params(script: &str) -> Vec<String> {
+    // (BT6a) sem o driver aqui: a leitura genérica também entende E'...' com `\'`
+    // (senão `E'it\'s :nao'` pede `:nao`)
     let mut out: Vec<String> = Vec::new();
-    for (_, _, n) in named_params(script, Dialect::default()) {
+    for (_, _, n) in named_params(script, Dialect { estr: true, ..Dialect::default() }) {
         if !out.iter().any(|x| x == n) {
             out.push(n.to_string());
         }
@@ -1089,6 +1093,101 @@ fn quoted_end(k: &[u8], a: usize) -> usize {
     i
 }
 
+/// (BT6c) Procedures de sistema do SQL Server que só consultam catálogo/sessões.
+/// sp_spaceused só com um argumento e sem @updateusage (esse roda DBCC UPDATEUSAGE).
+const TSQL_SAFE_PROCS: &[&str] = &[
+    "sp_help", "sp_helptext", "sp_helpindex", "sp_helpconstraint", "sp_helptrigger", "sp_helpdb", "sp_columns",
+    "sp_tables", "sp_pkeys", "sp_fkeys", "sp_stored_procedures", "sp_sproc_columns", "sp_statistics",
+    "sp_special_columns", "sp_databases", "sp_depends", "sp_who", "sp_who2", "sp_spaceused",
+];
+
+/// (BT6c) Logo depois de `z` vem uma variável `@x` (não `@@x`).
+fn at_var(b: &[u8], k: &[u8], z: usize) -> bool {
+    let mut i = z;
+    while i < b.len() && (k[i] & KIND == COMMENT || (k[i] & KIND == CODE && b[i].is_ascii_whitespace())) {
+        i += 1;
+    }
+    i + 1 < b.len() && k[i] & KIND == CODE && b[i] == b'@' && k[i + 1] & KIND == CODE && is_word_byte(b[i + 1]) && b[i + 1] != b'$'
+}
+
+/// (BT6c) `DECLARE @x tipo [= expr], ...`: só variável escalar (sem TABLE/CURSOR).
+fn tsql_declare_ok(b: &[u8], k: &[u8], words: &[(String, usize, usize)], wi: usize, end: usize) -> bool {
+    at_var(b, k, words[wi].2) && !words[wi..].iter().take_while(|w| w.1 < end).any(|w| matches!(w.0.as_str(), "table" | "cursor"))
+}
+
+/// (BT6c) Fichas de código em a..z: palavra minúscula, `'` (string), `id` ([x]/"x") ou o byte.
+fn code_toks(sql: &str, k: &[u8], a: usize, z: usize) -> Vec<String> {
+    let b = sql.as_bytes();
+    let mut out = Vec::new();
+    let mut i = a;
+    while i < z {
+        match k[i] & KIND {
+            QUOTED => {
+                out.push(if b[i] == b'\'' { "'".into() } else { "id".into() });
+                i = quoted_end(k, i);
+            }
+            CODE if is_word_byte(b[i]) => {
+                let s = i;
+                while i < z && k[i] & KIND == CODE && is_word_byte(b[i]) {
+                    i += 1;
+                }
+                out.push(sql[s..i].to_lowercase());
+            }
+            CODE if !b[i].is_ascii_whitespace() => {
+                out.push((b[i] as char).to_string());
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    out
+}
+
+/// (BT6c) Fichas depois do EXEC: `[sys.]sp_x [[@p =] valor [OUTPUT]] [, ...]` e nada mais
+/// (valor = string, N'...', número, @var, nome ou [nome]). EXEC('...'), sp_executesql,
+/// xp_*, `@rc = proc` e qualquer coisa a mais na instrução: não.
+fn tsql_exec_ok(t: &[String]) -> bool {
+    let tk = |i: usize| t.get(i).map_or("", String::as_str);
+    let mut i = 0;
+    if tk(0) == "sys" && tk(1) == "." {
+        i = 2;
+    }
+    let name = tk(i);
+    if !TSQL_SAFE_PROCS.contains(&name) {
+        return false;
+    }
+    if name == "sp_spaceused" && t.iter().any(|x| x == "," || x == "updateusage") {
+        return false;
+    }
+    i += 1;
+    let word = |s: &str| s.bytes().next().is_some_and(is_word_byte);
+    while i < t.len() {
+        if tk(i) == "@" && tk(i + 2) == "=" {
+            if !word(tk(i + 1)) {
+                return false;
+            }
+            i += 3;
+        }
+        match tk(i) {
+            "'" | "id" => i += 1,
+            "n" if tk(i + 1) == "'" => i += 2,
+            "@" if word(tk(i + 1)) => i += 2,
+            "-" | "+" if tk(i + 1).starts_with(|c: char| c.is_ascii_digit()) => i += 2,
+            w if word(w) => i += 1,
+            _ => return false,
+        }
+        if matches!(tk(i), "output" | "out") {
+            i += 1;
+        }
+        match tk(i) {
+            "" => return true,
+            "," => i += 1,
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// Primeira violação de somente leitura (palavra em maiúsculas), ou None.
 fn write_with(sql: &str, d: Dialect, first_ok: &[&str]) -> Option<String> {
     let sc = scan(sql, d);
@@ -1127,6 +1226,8 @@ fn write_with(sql: &str, d: Dialect, first_ok: &[&str]) -> Option<String> {
     // cada instrução começa com uma palavra de leitura (instruções e palavras em ordem:
     // um cursor só, linear)
     let mut wi = 0;
+    // (BT6c) EXEC de procedure de sistema só de consulta: esse EXEC não conta como escrita
+    let mut exec_ok: Vec<usize> = Vec::new();
     for st in statements(sql, &sc) {
         while wi < words.len() && words[wi].1 < st.start {
             wi += 1;
@@ -1134,6 +1235,11 @@ fn write_with(sql: &str, d: Dialect, first_ok: &[&str]) -> Option<String> {
         let first = words.get(wi).filter(|w| w.1 < st.end).map(|w| w.0.as_str());
         match first {
             Some(f) if first_ok.contains(&f) => {}
+            // (BT6c) T-SQL: DECLARE de variável escalar, SET @var e EXEC sp_help* liberados;
+            // o resto do texto continua passando pela busca de palavras de escrita abaixo
+            Some("declare") if tsql && tsql_declare_ok(b, k, &words, wi, st.end) => {}
+            Some("set") if tsql && at_var(b, k, words[wi].2) => {}
+            Some("exec" | "execute") if tsql && tsql_exec_ok(&code_toks(sql, k, words[wi].2, st.end)) => exec_ok.push(wi),
             Some(f) => return Some(f.to_uppercase()),
             None => return Some(st.text.chars().take(20).collect::<String>().to_uppercase()),
         }
@@ -1141,6 +1247,10 @@ fn write_with(sql: &str, d: Dialect, first_ok: &[&str]) -> Option<String> {
     let word = |n: usize| words.get(n).map_or("", |x| x.0.as_str());
     for (n, (w, _, z)) in words.iter().enumerate() {
         let prev = n.checked_sub(1).map(|p| words[p].0.as_str());
+        // (BT6c) EXEC já validado; `SET @var = ...` só muda variável
+        if exec_ok.contains(&n) || (tsql && w == "set" && at_var(b, k, *z)) {
+            continue;
+        }
         let hit = if glued(sql, &words, n) {
             WRITE_WORDS.iter().chain(ON_WORDS).chain(if tsql { TSQL_WRITE } else { &[] }).any(|x| w.contains(x))
                 || (tsql && (w.contains("begin") || w.contains("save")))
@@ -1780,6 +1890,18 @@ mod tests {
         assert_eq!(params("select :ção, (:_x)"), ["ção", "_x"]);
     }
 
+    // (BT6a) E'' do PG com `\'`: o `:nao` está dentro da string
+    #[test]
+    fn params_skip_pg_e_strings() {
+        assert!(params(r"SELECT E'it\'s :nao'").is_empty());
+        assert!(params(r"select e'a\'b :x', 1").is_empty());
+        assert_eq!(params(r"SELECT E'it\'s' AS a, :sim"), ["sim"]);
+        assert_eq!(params(r"select E'\\' , :sim"), ["sim"]);
+        // fora do E, `\` não escapa: 'C:\' fecha e :id é parâmetro
+        assert_eq!(params(r"select 'C:\' as p where id = :id"), ["id"]);
+        assert_eq!(params(r"select name'x\', :id"), ["id"]);
+    }
+
     #[test]
     fn bind_params_by_mode_and_dialect() {
         let mut v = HashMap::new();
@@ -1982,6 +2104,70 @@ mod tests {
         let v = split_smart(&s, None);
         assert_eq!(v.len(), 1);
         assert!(t0.elapsed().as_secs() < 5, "{:?}", t0.elapsed());
+    }
+
+    // (BT6c) SQL Server: DECLARE/SET de variável e EXEC sp_help* são leitura; escrita segue recusada
+    #[test]
+    fn tsql_read_only_declare_and_safe_procs() {
+        let ro = |s: &str| is_read_only(s, Some(MsSql), &[]);
+        for s in [
+            "DECLARE @p int = 5; SELECT * FROM t WHERE id = @p",
+            "declare @p int = 5\nselect * from t where id = @p",
+            "declare @a varchar(10) = N'x', @b int; set @b = 2; select @a, @b",
+            "declare @n int = (select count(*) from t) select @n",
+            "EXEC sp_helptext 'dbo.v'",
+            "exec sp_helptext N'dbo.v';",
+            "EXEC sp_columns @table_name = N'clientes', @table_owner = 'dbo'",
+            "execute sys.sp_help [dbo.t]",
+            "exec sp_who2 'active'",
+            "exec sp_who; select 1",
+            "exec sp_spaceused 'dbo.t'",
+            "exec sp_helpindex @objname = @x",
+            "exec sp_pkeys t\nGO\nexec sp_fkeys @pktable_name = t",
+            "exec sp_tables /* lista */ @table_type = \"'TABLE'\"",
+        ] {
+            assert!(ro(s), "{s}");
+        }
+        for s in [
+            "DECLARE @x int; DELETE FROM t",
+            "declare @x int delete from t",
+            "declare @x int = 1 update t set a = @x",
+            "DECLARE @s nvarchar(100) = 'drop table t'; EXEC(@s)",
+            "declare @s nvarchar(100) = 'drop table t' exec (@s)",
+            "EXEC('delete from t')",
+            "exec ('sp_help')",
+            "EXEC sp_executesql N'delete from t'",
+            "exec sys.sp_executesql N'select 1'",
+            "EXEC sp_helptext; DROP TABLE t",
+            "EXEC sp_helptext 'x' DROP TABLE t",
+            "exec sp_help 'x' exec sp_executesql N'delete from t'",
+            "exec sp_help 'x' xp_cmdshell 'dir'",
+            "exec sp_help 'x', 'y' select 1 into #t from t",
+            "EXEC xp_cmdshell 'dir'",
+            "exec master..xp_cmdshell 'dir'",
+            "exec dbo.sp_help 'x'",
+            "exec @rc = sp_help 'x'",
+            "exec sp_configure 'show advanced options', 1",
+            "exec sp_spaceused 'dbo.t', 'true'",
+            "exec sp_spaceused @updateusage = 'true'",
+            "exec sp_help 'x' with recompile",
+            "exec sp_who\nGO\nsp_configure 'x', 1",
+            "declare c cursor for select 1",
+            "declare @c cursor",
+            "declare @t table (id int); insert into @t values (1)",
+            "SELECT id INTO #temp FROM t",
+            "select * into #t from t",
+            "set nocount on; select 1",
+            "set implicit_transactions on",
+            "set @@x = 1",
+            "declare @x int = next value for s",
+            "select 1 exec sp_help",
+        ] {
+            assert!(!ro(s), "{s}");
+        }
+        // fora do SQL Server nada muda
+        assert!(!is_read_only("declare @x int; select @x", Some(MySql), &[]));
+        assert!(!is_read_only("exec sp_help", None, &[]));
     }
 
     #[test]

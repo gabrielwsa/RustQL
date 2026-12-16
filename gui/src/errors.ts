@@ -3,7 +3,12 @@
 // números do MySQL e textos do SQLite.
 import { t } from "./i18n";
 
-const RULES: [RegExp, () => string][] = [
+const RULES: [RegExp, (msg: string) => string][] = [
+  // MySQL 1267/1270/1271: collations diferentes; sugere o COLLATE com as do próprio erro (BT1)
+  [/\b127[01]\b|\b1267\b|Illegal mix of collations/i, (msg) => {
+    const c = [...new Set([...msg.matchAll(/\(([a-z0-9_]+),[A-Z]+\)/g)].map((m) => m[1]))];
+    return t.errCollation.replace("{0}", c.join(t.errCollationOr) || "utf8mb4_general_ci");
+  }],
   [/SQL0?798\b|SQLCODE -798\b|428C9|cannot insert a non-DEFAULT value into column|cannot insert into column .* generated always|value .* generated column|3105\b/i, () => t.errGenerated],
   [/SQL0?803\b|SQLCODE -803\b|\b23505\b|\b1062\b|duplicate key|UNIQUE constraint failed/i, () => t.errDuplicate],
   [/SQL0?530\b|SQLCODE -530\b|\b1452\b|is not present in table|FOREIGN KEY constraint failed/i, () => t.errFkMissing],
@@ -23,7 +28,7 @@ const RULES: [RegExp, () => string][] = [
 /** "Frase curta - texto original"; sem regra conhecida, o texto como veio. */
 export function friendlyError(msg: string): string {
   const hit = RULES.find(([re]) => re.test(msg));
-  return hit ? `${hit[1]()} - ${msg}` : msg;
+  return hit ? `${hit[1](msg)} - ${msg}` : msg;
 }
 
 /** `UNREACHABLE|host:porta|detalhe` em texto legível; diz quando quem falhou foi o túnel SSH */

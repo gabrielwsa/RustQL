@@ -12,7 +12,10 @@ use mysql_async::consts::ColumnType as CT;
 use mysql_async::prelude::*;
 use mysql_async::{Conn, Opts, OptsBuilder};
 
-use crate::common::{KeyType, Page, PageDialect, Pagers, base64, folder, folders, next_page, obj, page_size, page_text, pageable_sql, plan_page, simple_select, wants_more};
+use crate::common::{
+    KeyType, Page, PageDialect, Pagers, base64, folder, folders, next_page, obj, page_size, page_text, pageable_sql, plan_page, simple_select, table_as_select,
+    tie_break, top_order_by, wants_more,
+};
 
 /// MySQL e MariaDB falam o mesmo protocolo; só muda o rótulo.
 pub struct MyDriver(DriverKind);
@@ -85,8 +88,25 @@ impl Driver for MyDriver {
         let cancel = Arc::new(MyCancel { opts, id: conn.id(), requested: AtomicBool::new(false) });
         // MariaDB 10+/11+; o MySQL está em 5.x/8.x/9.x (só decide se vale buscar tipos
         // UUID/INET/JSON no catálogo, B16)
-        let mariadb = conn.server_version().0 >= 10;
-        Ok(Box::new(MySession { conn: Some(conn), cancel, read_only: cfg.read_only, pagers: Pagers::default(), meta: HashMap::new(), mariadb, origins: Vec::new() }))
+        let ver = conn.server_version();
+        let mariadb = ver.0 >= 10;
+        // (BT2) `transaction_read_only` só existe no MariaDB 11.1+ e no MySQL 5.7.20+; antes
+        // é `tx_read_only` (removida no MySQL 8.0)
+        let new_name = if mariadb { ver >= (11, 1, 0) } else { ver >= (5, 7, 20) };
+        let ro_var = if new_name { RO_VARS[0] } else { RO_VARS[1] };
+        // (BT6) `TABLE t` existe a partir do MySQL 8.0.19 (MariaDB não tem)
+        let table_stmt = !mariadb && ver >= (8, 0, 19);
+        Ok(Box::new(MySession {
+            conn: Some(conn),
+            cancel,
+            read_only: cfg.read_only,
+            pagers: Pagers::default(),
+            meta: HashMap::new(),
+            mariadb,
+            origins: Vec::new(),
+            ro_var,
+            table_stmt,
+        }))
     }
 }
 
@@ -136,7 +156,14 @@ pub struct MySession {
     /// colunas texto do último resultado com origem numa tabela: (índice, schema,
     /// tabela, coluna), para corrigir o nome do tipo no MariaDB (B16)
     origins: Vec<(usize, String, String, String)>,
+    /// (BT2) variável do modo somente leitura neste servidor (ver [`RO_VARS`])
+    ro_var: &'static str,
+    /// (BT6) o servidor aceita `TABLE t` (MySQL 8.0.19+)
+    table_stmt: bool,
 }
+
+/// (BT2) Nome novo e antigo da variável de somente leitura da sessão.
+const RO_VARS: [&str; 2] = ["transaction_read_only", "tx_read_only"];
 
 /// Colunas (nome, tipo como no SHOW COLUMNS, minúsculo) e chave primária na ordem.
 #[derive(Clone, Debug)]
@@ -170,8 +197,8 @@ impl MySession {
     /// Catálogo sem resposta: OFFSET como antes.
     async fn page_plan(&mut self, q: &str) -> Result<Page> {
         let plain = Page { sql: q.to_string(), offset: 0, key: None };
-        let Some(s) = simple_select(q, PageDialect::MySql) else { return Ok(plain) };
-        let Some(info) = self.table_info(s.schema.clone(), s.table.clone()).await? else { return Ok(plain) };
+        let Some(s) = simple_select(q, PageDialect::MySql) else { return self.tie_plan(q).await };
+        let Some(info) = self.table_info(s.schema.clone(), s.table.clone()).await? else { return self.tie_plan(q).await };
         let pk: Option<Vec<(String, KeyType)>> = info
             .pk
             .iter()
@@ -185,9 +212,36 @@ impl MySession {
                 Some((n.clone(), kt))
             })
             .collect();
-        // coluna da chave que o SHOW COLUMNS não mostrou: na dúvida, OFFSET
-        let Some(pk) = pk else { return Ok(plain) };
+        // coluna da chave que o SHOW COLUMNS não mostrou ou sem chave (view): desempate total
+        let Some(pk) = pk.filter(|k| !k.is_empty()) else { return self.tie_plan(q).await };
+        // `None` com chave = o ORDER BY já tem a chave: único
         Ok(plan_page(&s, &pk, quote).unwrap_or(plain))
+    }
+
+    /// (BT3) Sem chave conhecida (view, JOIN, união...) e com ORDER BY: desempata por todas as
+    /// colunas do resultado (`, 1, 2, ..., n`), senão o MySQL 8.4 devolve os empates em outra
+    /// ordem a cada LIMIT/OFFSET e as páginas repetem e perdem linhas. O número de colunas
+    /// vem do PREPARE (não executa a consulta); sem ORDER BY fica como está (ordenar tudo a
+    /// cada página custaria caro e o plano sem ordem não muda com o LIMIT).
+    async fn tie_plan(&mut self, q: &str) -> Result<Page> {
+        let mut page = Page { sql: q.to_string(), offset: 0, key: None };
+        if !top_order_by(q, PageDialect::MySql) {
+            return Ok(page);
+        }
+        let c = self.c()?;
+        let n = match c.prep(q).await.map_err(my_err) {
+            Ok(st) => {
+                let n = st.columns().len();
+                c.close(st).await.map_err(my_err)?;
+                n
+            }
+            Err(e) if e.is_connection_lost() => return Err(e),
+            Err(_) => 0,
+        };
+        if n > 0 {
+            page.sql = tie_break(q, n);
+        }
+        Ok(page)
     }
 
     /// Colunas e chave primária da tabela como o servidor a resolve agora (TEMPORARY de
@@ -427,7 +481,10 @@ impl MySession {
         {
             return Err(Error::Database(format!("conexão somente leitura: {w} não é permitido")));
         }
-        if pageable_sql(sql, PageDialect::MySql).is_none() {
+        // (BT6) `TABLE t [ORDER BY c]` pagina como `SELECT * FROM t ...`
+        let tsel = if self.table_stmt { table_as_select(sql) } else { None };
+        let src = tsel.as_deref().unwrap_or(sql);
+        if pageable_sql(src, PageDialect::MySql).is_none() {
             // DDL, USE, CREATE TEMPORARY, CALL...: colunas/chave em cache podem ter mudado (B8)
             self.meta.clear();
         }
@@ -438,10 +495,10 @@ impl MySession {
         let fetch_size = fetch_size.map(page_size);
         // SELECT simples com limite: LIMIT fetch+1 no servidor. Sem isso o resto do
         // resultado viria pela rede (ou custaria um KILL QUERY) a cada página
-        let mut page = match fetch_size.and_then(|f| pageable_sql(sql, PageDialect::MySql).map(|q| (q, f))) {
+        let mut page = match fetch_size.and_then(|f| pageable_sql(src, PageDialect::MySql).map(|q| (q, f))) {
             Some((q, f)) => {
                 let p = self.page_plan(q).await?;
-                let rewritten = p.key.is_some() || p.sql != q;
+                let rewritten = p.key.is_some() || p.sql != q || tsel.is_some();
                 Some((p, f, rewritten))
             }
             None => None,
@@ -475,7 +532,7 @@ impl MySession {
         if !self.read_only || r.as_ref().is_err_and(|e| e.is_connection_lost()) {
             return r;
         }
-        let ro: Option<i64> = self.c()?.query_first("SELECT @@session.transaction_read_only").await.map_err(my_err)?;
+        let ro = self.read_only_now().await?;
         if ro == Some(1) {
             return r;
         }
@@ -484,6 +541,21 @@ impl MySession {
             v.notice("a sessão voltou a somente leitura".into());
             v
         })
+    }
+
+    /// (BT2) Valor da variável de somente leitura; se o nome escolhido pela versão não existir
+    /// (1193: servidor com versão anunciada diferente), troca para o outro e guarda.
+    async fn read_only_now(&mut self) -> Result<Option<i64>> {
+        for _ in 0..2 {
+            let q = format!("SELECT @@session.{}", self.ro_var);
+            match self.c()?.query_first(q).await.map_err(my_err) {
+                Err(Error::Database(m)) if m.starts_with("ERRO 1193 ") => {
+                    self.ro_var = if self.ro_var == RO_VARS[0] { RO_VARS[1] } else { RO_VARS[0] };
+                }
+                r => return r,
+            }
+        }
+        Err(Error::Database(format!("ERRO 1193 variável {} não existe", self.ro_var)))
     }
 
     /// Próxima página: keyset pela chave primária (`chave > última`) ou a mesma consulta

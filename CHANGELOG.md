@@ -6,6 +6,41 @@ Uma seção por versão, a mais nova em cima: "## X.Y.Z - AAAA-MM-DD", depois "#
 Ver novidades) e o release do GitHub usa a seção da versão como notas.
 -->
 
+## 0.1.44 - 2026-12-16
+
+### pt
+#### Ajustes de segurança
+- regras do modo somente leitura revisadas no SQL Server
+#### Melhorias e correções
+- MariaDB 10.x com "Somente leitura" volta a executar consultas
+- "Buscar mais" em views e JOINs do MySQL não repete nem perde linhas
+- "Contar linhas" funciona com JOIN de colunas repetidas, CTE e colunas sem nome
+- o verificador do editor não marca mais COLLATE, N'texto', unidades de data, colunas de sistema e afins como coluna inexistente
+- SQL Server em somente leitura aceita DECLARE e procedimentos de consulta (sp_help, sp_helptext, sp_columns...)
+- erro de collation do MySQL mostra uma dica de como resolver
+
+### es
+#### Ajustes de seguridad
+- reglas del modo solo lectura revisadas en SQL Server
+#### Mejoras y correcciones
+- MariaDB 10.x con "Solo lectura" vuelve a ejecutar consultas
+- "Buscar más" en vistas y JOINs de MySQL no repite ni pierde filas
+- "Contar filas" funciona con JOIN de columnas repetidas, CTE y columnas sin nombre
+- el verificador del editor ya no marca COLLATE, N'texto', unidades de fecha, columnas de sistema y similares como columna inexistente
+- SQL Server en solo lectura acepta DECLARE y procedimientos de consulta (sp_help, sp_helptext, sp_columns...)
+- el error de collation de MySQL muestra una pista de cómo resolverlo
+
+### en
+#### Security fixes
+- read-only rules revised for SQL Server
+#### Improvements and fixes
+- MariaDB 10.x with "Read-only" runs queries again
+- "Fetch more" on MySQL views and JOINs no longer repeats or misses rows
+- "Count rows" works with JOINs with repeated column names, CTEs and unnamed columns
+- the editor checker no longer flags COLLATE, N'text', date units, system columns and similar as missing columns
+- read-only SQL Server accepts DECLARE and lookup procedures (sp_help, sp_helptext, sp_columns...)
+- MySQL collation errors show a hint on how to fix them
+
 ## 0.1.43 - 2026-12-16
 
 ### pt

@@ -90,7 +90,11 @@ async fn my_somente_leitura_nao_se_desfaz() {
     // string com o texto proibido é só leitura
     run(&mut s, "select 'set session transaction read write' as x").await;
     assert!(s.execute("insert into bug_ro values (1)", None).await.is_err());
-    let ro = run(&mut s, "select @@session.transaction_read_only").await;
+    // (BT2) MariaDB < 11.1 só tem tx_read_only
+    let ro = match s.execute("select @@session.transaction_read_only", None).await {
+        Ok(r) => r,
+        Err(_) => run(&mut s, "select @@session.tx_read_only").await,
+    };
     assert_eq!(ro.rows, vec![vec![Value::Int(1)]]);
     run(&mut w, "drop table bug_ro").await;
 }

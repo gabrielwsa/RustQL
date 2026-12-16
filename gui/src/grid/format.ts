@@ -156,15 +156,6 @@ export function isQuerySql(sql: string): boolean {
   return /^with\b/.test(s) && !/\b(insert|update|delete|merge)\b/.test(s);
 }
 
-/** SELECT COUNT(*) sobre a instrução original; quebra de linha protege comentário no fim */
-export function countSql(sql: string): string {
-  let inner = sql.trim().replace(/;+\s*$/, "").trimEnd();
-  // ORDER BY final não muda a contagem e o SQL Server o recusa em subconsulta (aba de dados
-  // ordena pela PK); com TOP/LIMIT/OFFSET/FETCH ele limita as linhas, então fica
-  if (!/\b(top|limit|offset|fetch)\b/i.test(inner)) inner = inner.replace(/\s+order\s+by\s+[^()';]*$/i, "");
-  return `SELECT COUNT(*) FROM (\n${inner}\n) t`;
-}
-
 /** tabela de um SELECT simples (um FROM, sem JOIN/UNION/subconsulta); senão null */
 export function sourceTable(sql: string): string | null {
   const s = stripComments(sql).replace(/'(?:[^']|'')*'/g, "''").trim().replace(/;+\s*$/, "");

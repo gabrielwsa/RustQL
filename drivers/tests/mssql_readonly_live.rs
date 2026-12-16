@@ -59,6 +59,38 @@ async fn ms_literal_colado_nao_escreve() {
     run(&mut w, "drop table dbo.rq_k1").await;
 }
 
+// (BT6c) somente leitura aceita DECLARE de variável e sp_help*/sp_columns de verdade;
+// escrita disfarçada segue recusada e não chega ao servidor
+#[tokio::test]
+async fn ms_ro_declare_e_procs_de_consulta() {
+    let Some(mut w) = open(false).await else { return eprintln!("DBVIWEAR_TEST_MS ausente, pulando") };
+    let mut ro = open(true).await.unwrap();
+    run(&mut w, "IF OBJECT_ID('dbo.rq_bt6c') IS NOT NULL DROP TABLE dbo.rq_bt6c").await;
+    run(&mut w, "create table dbo.rq_bt6c (id int)").await;
+    run(&mut w, "insert into dbo.rq_bt6c values (1), (2)").await;
+    let r = run(&mut ro, "DECLARE @p int = 2; SELECT id FROM dbo.rq_bt6c WHERE id = @p").await;
+    assert_eq!(r.rows, vec![vec![Value::Int(2)]]);
+    let r = run(&mut ro, "declare @n int\nset @n = (select count(*) from dbo.rq_bt6c)\nselect @n as n").await;
+    assert_eq!(r.rows, vec![vec![Value::Int(2)]]);
+    assert!(!run(&mut ro, "EXEC sp_columns @table_name = N'rq_bt6c', @table_owner = 'dbo'").await.rows.is_empty());
+    assert!(!run(&mut ro, "exec sp_helptext N'sys.sp_tables'").await.rows.is_empty());
+    run(&mut ro, "exec sp_help 'dbo.rq_bt6c'").await;
+    run(&mut ro, "exec sp_who2").await;
+    for q in [
+        "DECLARE @x int; DELETE FROM dbo.rq_bt6c",
+        "EXEC('delete from dbo.rq_bt6c')",
+        "EXEC sp_executesql N'delete from dbo.rq_bt6c'",
+        "EXEC sp_helptext 'sys.sp_tables'; DROP TABLE dbo.rq_bt6c",
+        "exec sp_help 'x' exec sp_executesql N'delete from dbo.rq_bt6c'",
+        "SELECT id INTO #tmp_bt6c FROM dbo.rq_bt6c",
+    ] {
+        let e = ro.execute(q, None).await.unwrap_err();
+        assert!(e.to_string().contains("somente leitura"), "{q}: {e}");
+    }
+    assert_eq!(count(&mut w, "dbo.rq_bt6c").await, 2, "nada foi apagado");
+    run(&mut w, "drop table dbo.rq_bt6c").await;
+}
+
 #[tokio::test]
 async fn ms_go_n_repete_o_lote() {
     let Some(mut w) = open(false).await else { return eprintln!("DBVIWEAR_TEST_MS ausente, pulando") };

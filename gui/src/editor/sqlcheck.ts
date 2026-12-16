@@ -17,7 +17,17 @@ import { t } from "../i18n";
 const EXTRA = new Set(`null true false unknown current day days month months year years hour hours minute minutes second
   seconds microsecond microseconds ur cs rs rr nc rows row only first next dual rownum sysdate systimestamp level
   asc desc nulls last localtime localtimestamp current_date current_time current_timestamp current_user session_user
-  user default excluded new old inserted deleted`.split(/\s+/));
+  user default excluded new old inserted deleted
+  unbounded preceding following ties auto raw path skip locked share nowait partition nocase rtrim explicit
+  elements base64 root include_null_values without_array_wrapper absent ordinality nested exists error empty
+  groups range exclude others`.split(/\s+/)); // (BT5) palavras que faltam na lista de alguns dialetos
+// (BT5) colunas de sistema (PG, SQLite): existem sem aparecer no catálogo
+const SYS_COLS = new Set(["rowid", "_rowid_", "oid", "xmin", "xmax", "cmin", "cmax", "ctid", "tableoid"]);
+// (BT5) a palavra depois destas é collation, charset ou janela, não coluna
+const NAME_AFTER = new Set(["collate", "using", "over", "window"]);
+// (BT5) 1º argumento é unidade de data (dd, yy, mi...), não coluna
+const DATE_FNS = new Set(["dateadd", "datediff", "datediff_big", "datepart", "datename", "datetrunc", "date_bucket",
+  "timestampadd", "timestampdiff", "extract"]);
 // depois destas, uma vírgula está sobrando
 const AFTER_COMMA_BAD = new Set(["from", "where", "group", "order", "having", "union", "limit", "into"]);
 // quantas tabelas novas busca no banco por passada (o resto vem nas próximas, já em cache)
@@ -245,11 +255,34 @@ async function semantic(env: CompletionEnv, m: Meta, stmt: Tok[], words: Set<str
   let all = tabs.flatMap((f) => f.cols!);
   // alias de coluna definidos na instrução (AS x, ou `expr x`)
   const aliases = new Set<string>();
+  // (BT5) nomes de coluna declarados: `AS j(k, v)`, `) j(k, v)`, JSON_TABLE `COLUMNS (...)`,
+  // OPENJSON `WITH (...)` e janelas `w AS (...)`
+  const declared = (open: number) => {
+    for (let k = open + 1, depth = 1; k < stmt.length && depth > 0; k++) {
+      const x = stmt[k];
+      if (x.text === "(") depth++;
+      else if (x.text === ")") depth--;
+      else if (depth === 1 && isName(x) && (stmt[k - 1].text === "(" || stmt[k - 1].text === ",")) aliases.add(unquote(x.text).toLowerCase());
+    }
+  };
+  for (let i = 0; i + 1 < stmt.length; i++) {
+    const x = stmt[i], n = stmt[i + 1], p = stmt[i - 1];
+    if (x.k === "word" && n.text === "(" && ["columns", "with"].includes(lower(x))) declared(i + 1);
+    else if (isName(x) && n.text === "(" && p && ((p.k === "word" && lower(p) === "as") || p.text === ")") && !words.has(lower(x))) declared(i + 1);
+    else if (isName(x) && n.k === "word" && lower(n) === "as" && stmt[i + 2]?.text === "(") aliases.add(unquote(x.text).toLowerCase());
+  }
   const isColName = (i: number): boolean => {
     const x = stmt[i];
     if (!isName(x) || x.k !== "word" || x.text.startsWith("@")) return false;
     const w = lower(x), p = stmt[i - 1], n = stmt[i + 1];
     if (words.has(w) || EXTRA.has(w) || refNames.has(w)) return false;
+    // (BT5) prefixo de literal: N'..', E'..', B'..', X'..', _utf8mb4'..', U&'..'
+    if (n && ((n.k === "string" && (n.from === x.to || w.startsWith("_"))) || (n.text === "&" && n.from === x.to && w === "u"))) return false;
+    // (BT5) collation, charset do CONVERT(.. USING x), nome de janela, índice do INDEXED BY
+    if (p?.k === "word" && (NAME_AFTER.has(lower(p)) || (lower(p) === "by" && stmt[i - 2] && lower(stmt[i - 2]) === "indexed"))) return false;
+    // (BT5) unidade de data no 1º argumento: DATEADD(dd, ..), EXTRACT(dow FROM ..)
+    if (p?.text === "(" && stmt[i - 2]?.k === "word" && DATE_FNS.has(lower(stmt[i - 2])) && (n?.text === "," || (n?.k === "word" && lower(n) === "from"))) return false;
+    if (SYS_COLS.has(w)) return false;
     if (p && (sep(p, sys) || p.text === ":" || (p.k === "word" && lower(p) === "as"))) { if (p.k === "word") aliases.add(w); return false; }
     if (n && (sep(n, sys) || n.text === "(")) return false;
     // logo depois de um valor/nome/")" sem vírgula: é alias implícito
