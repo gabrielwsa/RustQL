@@ -248,7 +248,17 @@ export function cursorContext(text: string, pos: number, opt: LexOptions & { sys
   return ctx;
 }
 
+/** E'...' do PG (com o prefixo) fechada: `\x` e `''` não fecham (BT6a) */
+export function eClosed(q: string): boolean {
+  for (let j = 2; j < q.length; j++) {
+    if (q[j] === "\\") { j++; continue; }
+    if (q[j] === "'") { if (q[j + 1] === "'") { j++; continue; } return j === q.length - 1; }
+  }
+  return false;
+}
+
 function closed(q: string): boolean {
+  if (/^[Ee]'/.test(q)) return eClosed(q);
   if (q.startsWith("/*")) return q.length >= 4 && q.endsWith("*/");
   if (q.startsWith("$")) { const tag = /^\$[A-Za-z0-9_]*\$/.exec(q)?.[0] ?? "$$"; return q.length >= tag.length * 2 && q.endsWith(tag); }
   return q.length >= 2 && q.endsWith(q[0]) && skipQuoted(q, 0, q[0]) === q.length;

@@ -10,7 +10,7 @@ import { StateEffect } from "@codemirror/state";
 import { ViewPlugin, type EditorView } from "@codemirror/view";
 import { cmDialect } from "./dialects";
 import { columns, ensureMeta, find, load, markStale, needsVerify, norm, type CompletionEnv, type Meta } from "./completion";
-import { tableRefs, tokenize, unquote, type NamePart, type TableRef, type Tok } from "./sqlparse";
+import { eClosed, tableRefs, tokenize, unquote, type NamePart, type TableRef, type Tok } from "./sqlparse";
 import { t } from "../i18n";
 
 // palavras que não são colunas, além das do dialeto
@@ -104,7 +104,8 @@ function syntax(stmt: Tok[], out: Diagnostic[]) {
     const x = stmt[i];
     if ((x.k === "string" || x.k === "quoted")) {
       const q = x.text[0];
-      if (x.text.length < 2 || !x.text.endsWith(q)) out.push({ from: x.from, to: x.to, severity: "error", message: t.lintUnclosed });
+      const bad = x.k === "string" && /^[Ee]'/.test(x.text) ? !eClosed(x.text) : x.text.length < 2 || !x.text.endsWith(q);
+      if (bad) out.push({ from: x.from, to: x.to, severity: "error", message: t.lintUnclosed });
       continue;
     }
     if (x.k !== "punct") continue;

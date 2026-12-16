@@ -1143,6 +1143,25 @@ fn code_toks(sql: &str, k: &[u8], a: usize, z: usize) -> Vec<String> {
     out
 }
 
+/// (BT6c) Opções de sessão do T-SQL que só mudam o comportamento da conexão.
+const TSQL_SAFE_SET: &[&str] = &[
+    "nocount", "ansi_nulls", "ansi_warnings", "ansi_padding", "ansi_null_dflt_on", "quoted_identifier", "arithabort",
+    "arithignore", "concat_null_yields_null", "numeric_roundabort", "xact_abort", "datefirst", "dateformat",
+    "language", "textsize", "lock_timeout", "deadlock_priority", "statistics", "showplan_text", "showplan_all",
+    "showplan_xml", "fmtonly", "noexec", "parseonly", "transaction",
+];
+
+/// (BT6c) `SET <opção de sessão> valor`: opção da lista e só palavras, números e strings
+/// depois (`SET TRANSACTION` só com ISOLATION LEVEL). As palavras seguintes continuam
+/// passando pela busca de escrita.
+fn tsql_set_ok(t: &[String]) -> bool {
+    let tk = |i: usize| t.get(i).map_or("", String::as_str);
+    if !TSQL_SAFE_SET.contains(&tk(0)) || (tk(0) == "transaction" && (tk(1), tk(2)) != ("isolation", "level")) {
+        return false;
+    }
+    t[1..].iter().all(|x| x == "'" || x == "," || x == "-" || x.bytes().next().is_some_and(is_word_byte))
+}
+
 /// (BT6c) Fichas depois do EXEC: `[sys.]sp_x [[@p =] valor [OUTPUT]] [, ...]` e nada mais
 /// (valor = string, N'...', número, @var, nome ou [nome]). EXEC('...'), sp_executesql,
 /// xp_*, `@rc = proc` e qualquer coisa a mais na instrução: não.
@@ -1228,6 +1247,8 @@ fn write_with(sql: &str, d: Dialect, first_ok: &[&str]) -> Option<String> {
     let mut wi = 0;
     // (BT6c) EXEC de procedure de sistema só de consulta: esse EXEC não conta como escrita
     let mut exec_ok: Vec<usize> = Vec::new();
+    // (BT6c) SET de opção de sessão (NOCOUNT, ANSI_WARNINGS, ...) validado
+    let mut set_ok: Vec<usize> = Vec::new();
     for st in statements(sql, &sc) {
         while wi < words.len() && words[wi].1 < st.start {
             wi += 1;
@@ -1239,6 +1260,7 @@ fn write_with(sql: &str, d: Dialect, first_ok: &[&str]) -> Option<String> {
             // o resto do texto continua passando pela busca de palavras de escrita abaixo
             Some("declare") if tsql && tsql_declare_ok(b, k, &words, wi, st.end) => {}
             Some("set") if tsql && at_var(b, k, words[wi].2) => {}
+            Some("set") if tsql && tsql_set_ok(&code_toks(sql, k, words[wi].2, st.end)) => set_ok.push(wi),
             Some("exec" | "execute") if tsql && tsql_exec_ok(&code_toks(sql, k, words[wi].2, st.end)) => exec_ok.push(wi),
             Some(f) => return Some(f.to_uppercase()),
             None => return Some(st.text.chars().take(20).collect::<String>().to_uppercase()),
@@ -1248,7 +1270,7 @@ fn write_with(sql: &str, d: Dialect, first_ok: &[&str]) -> Option<String> {
     for (n, (w, _, z)) in words.iter().enumerate() {
         let prev = n.checked_sub(1).map(|p| words[p].0.as_str());
         // (BT6c) EXEC já validado; `SET @var = ...` só muda variável
-        if exec_ok.contains(&n) || (tsql && w == "set" && at_var(b, k, *z)) {
+        if exec_ok.contains(&n) || set_ok.contains(&n) || (tsql && w == "set" && at_var(b, k, *z)) {
             continue;
         }
         let hit = if glued(sql, &words, n) {
@@ -2125,11 +2147,25 @@ mod tests {
             "exec sp_helpindex @objname = @x",
             "exec sp_pkeys t\nGO\nexec sp_fkeys @pktable_name = t",
             "exec sp_tables /* lista */ @table_type = \"'TABLE'\"",
+            "SET NOCOUNT ON; SELECT 1",
+            "set nocount on select 1",
+            "SET ANSI_WARNINGS OFF; SET ARITHABORT ON; SELECT 1",
+            "SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED; SELECT * FROM t",
+            "SET STATISTICS IO, TIME ON; SELECT 1",
+            "SET DATEFORMAT dmy; SET LANGUAGE 'Español'; SELECT 1",
         ] {
             assert!(ro(s), "{s}");
         }
         for s in [
             "DECLARE @x int; DELETE FROM t",
+            "SET NOCOUNT ON; DELETE FROM t",
+            "set nocount on delete from t",
+            "SET IDENTITY_INSERT t ON",
+            "SET IMPLICIT_TRANSACTIONS ON",
+            "SET ROWCOUNT 0",
+            "SET CONTEXT_INFO 0x01",
+            "SET TRANSACTION foo",
+            "SET NOCOUNT ON; EXEC('delete from t')",
             "declare @x int delete from t",
             "declare @x int = 1 update t set a = @x",
             "DECLARE @s nvarchar(100) = 'drop table t'; EXEC(@s)",
@@ -2157,7 +2193,6 @@ mod tests {
             "declare @t table (id int); insert into @t values (1)",
             "SELECT id INTO #temp FROM t",
             "select * into #t from t",
-            "set nocount on; select 1",
             "set implicit_transactions on",
             "set @@x = 1",
             "declare @x int = next value for s",
