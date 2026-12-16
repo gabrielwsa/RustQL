@@ -9,7 +9,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use super::ds::*;
-use super::types::{Field, RowBlock, decode_row, parse_format};
+use super::types::{Field, RowBlock, decode_lob, decode_row, locators, parse_format};
 use super::auth;
 use crate::common::wants_more;
 
@@ -20,6 +20,8 @@ pub const DEFAULT_PORT: u16 = 8471;
 
 /// Nome do statement/cursor fixo: a sessão executa uma instrução por vez.
 const RPB: u16 = 1;
+/// Máximo lido de cada LOB pelo localizador (bytes); o resto é marcado como cortado.
+const LOB_MAX: usize = 4 * 1024 * 1024;
 const STMT_NAME: &str = "STMT0001";
 const INTERFACE_LEVEL: &str = "1";
 const CURSOR_NAME: &str = "CRSR0001";
@@ -431,10 +433,12 @@ impl Conn {
             first = false;
             let mut end = (class == 1 && rc == 100) || (class == 2 && (rc == 700 || rc == 701));
             closed |= class == 2 && rc == 700;
+            let mut locs = Vec::new();
             match r.param(0x380E) {
                 Some(d) => {
                     let rb = RowBlock::parse(d).map_err(db_err)?;
                     for i in 0..rb.rows {
+                        locs.extend(locators(fields, &rb, i).into_iter().map(|(c, h)| (rows.len(), c, h)));
                         rows.push(decode_row(fields, &rb, i));
                     }
                     if rb.rows == 0 {
@@ -442,6 +446,21 @@ impl Conn {
                     }
                 }
                 None => end = true,
+            }
+            // LOB maior que o limite inline (32 KB): vem só o localizador; busca o conteúdo
+            // agora, com o cursor ainda aberto
+            for (row, col, handle) in locs {
+                let f = &fields[col];
+                let unit = if f.base_type() == 968 { 2 } else { 1 };
+                let req = retrieve_lob_request(RPB, handle, (LOB_MAX / unit) as u32, col as u32 + 1);
+                let r = self.request(req).await?;
+                if r.error_class != 0 && r.return_code < 0 {
+                    // localizador inválido (cursor já fechado pelo servidor...): fica "[LOB]"
+                    break;
+                }
+                if let Some((cc, b, total)) = r.lob_data(unit) {
+                    rows[row][col] = decode_lob(f, cc, b, total);
+                }
             }
             if end {
                 return Ok((true, closed));

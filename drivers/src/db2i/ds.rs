@@ -32,6 +32,19 @@ pub const FN_SEND_RESULTS_SET: u16 = 0x1F00;
 pub const FN_CREATE_RPB: u16 = 0x1D00;
 pub const FN_DELETE_RPB: u16 = 0x1D02;
 pub const FN_ADD_LIBRARY_LIST: u16 = 0x180C;
+pub const FN_RETRIEVE_LOB_DATA: u16 = 0x1816;
+
+/// Conteúdo de um LOB pelo localizador (JDLobLocator.retrieveData): sem compressão, com o
+/// comprimento atual na resposta. `column` é 1-based.
+pub fn retrieve_lob_request(rpb: u16, handle: u32, size: u32, column: u32) -> DbRequest {
+    DbRequest::sql(FN_RETRIEVE_LOB_DATA, rpb, ORS_RETURN_DATA | ORS_RESULT_DATA)
+        .int(0x3818, handle)
+        .int(0x3819, size)
+        .int(0x381A, 0)
+        .byte(0x381B, 0xF0)
+        .byte(0x3821, 0xF1)
+        .int(0x3828, column)
+}
 
 /// Pedido do servidor de banco: cabeçalho (20) + template (20) + parâmetros LL/CP.
 pub struct DbRequest {
@@ -287,6 +300,22 @@ impl DbReply {
         self.params.iter().find(|p| p.0 == cp && p.2 > p.1).map(|&(_, s, e)| (s, e))
     }
 
+    /// Dados do LOB (0x380F: CCSID, comprimento, bytes) e comprimento total (0x3810), como
+    /// o DBBaseReplyDS. O comprimento vem em caracteres no DBCLOB (`unit` = 2).
+    pub fn lob_data(&self, unit: usize) -> Option<(u16, &[u8], u64)> {
+        let d = self.param(0x380F)?;
+        if d.len() < 6 {
+            return None;
+        }
+        let n = (be32(d, 2) as usize).saturating_mul(unit).min(d.len() - 6);
+        let total = match self.param(0x3810) {
+            Some(t) if t.len() >= 10 && be16(t, 0) == 8 => u64::from_be_bytes(t[2..10].try_into().unwrap_or([0; 8])),
+            Some(t) if t.len() >= 6 && be16(t, 0) == 4 => be32(t, 2) as u64,
+            _ => (n / unit) as u64,
+        };
+        Some((be16(d, 0), &d[6..6 + n], total))
+    }
+
     pub fn sqlca(&self, conv: u16) -> Option<Sqlca> {
         Sqlca::parse(self.param(0x3807)?, conv)
     }
@@ -389,6 +418,8 @@ mod tests {
         assert_eq!(DbRequest::sql(FN_DELETE_RPB, 1, 0).finish(12), req("delete_rpb"));
         // transação (JDTransactionManager): autocommit off + *CHG, commit/rollback, volta a *NONE
         assert_eq!(autocommit_request(false).finish(13), req("autocommit_off_chg"));
+        // localizador de LOB (handle 0x01020304, 1 MB, coluna 2)
+        assert_eq!(retrieve_lob_request(1, 0x0102_0304, 1_048_576, 2).finish(7), req("retrieve_lob"));
         assert_eq!(autocommit_request(true).finish(14), req("autocommit_on"));
         assert_eq!(DbRequest::sql(FN_COMMIT, 0, ORS_RETURN_DATA | ORS_SQLCA).byte(0x380F, 1).finish(15), req("commit"));
         assert_eq!(DbRequest::sql(FN_ROLLBACK, 0, ORS_RETURN_DATA).byte(0x380F, 1).finish(16), req("rollback"));
@@ -412,6 +443,19 @@ mod tests {
         let a = r.server_attributes().unwrap();
         let (vrm, ccsid, fl, job) = REPLY_ATTRS_PARSED;
         assert_eq!((a.vrm, a.ccsid, a.functional_level.as_str(), a.job_id.as_str()), (vrm, ccsid, fl, job));
+    }
+
+    #[test]
+    fn lob_reply() {
+        // layout do DBBaseReplyDS: 0x380F = CCSID, comprimento, dados; 0x3810 = tamanho (4/8), valor
+        let mut b = vec![0u8; 40];
+        b[16..18].copy_from_slice(&20u16.to_be_bytes());
+        b.extend(unhex("0000000f380f04b800000003616263"));
+        b.extend(unhex("0000000c3810000400000063"));
+        let l = b.len() as u32;
+        b[0..4].copy_from_slice(&l.to_be_bytes());
+        let r = DbReply::parse(b).unwrap();
+        assert_eq!(r.lob_data(1), Some((1208, &b"abc"[..], 99)));
     }
 
     #[test]

@@ -137,6 +137,41 @@ impl<'a> RowBlock<'a> {
     }
 }
 
+/// Localizadores de LOB da linha: (coluna, handle), sem os nulos.
+pub fn locators(fields: &[Field], rb: &RowBlock, row: usize) -> Vec<(usize, u32)> {
+    let data = rb.row(row);
+    let mut off = 0usize;
+    let mut out = Vec::new();
+    for (i, f) in fields.iter().enumerate() {
+        let len = f.length as usize;
+        if matches!(f.base_type(), 960 | 964 | 968) && !rb.is_null(row, i) && len >= 4 && data.len() >= off + 4 {
+            out.push((i, be32(data, off)));
+        }
+        off += len;
+    }
+    out
+}
+
+/// Valor de um LOB lido pelo localizador. `total` (em caracteres no DBCLOB) maior que o
+/// lido: marca o corte.
+pub fn decode_lob(f: &Field, ccsid: u16, b: &[u8], total: u64) -> Value {
+    let unit = if f.base_type() == 968 { 2 } else { 1 };
+    let cut = total > (b.len() / unit) as u64;
+    let cc = if ccsid == 0 { f.ccsid } else { ccsid };
+    match f.base_type() {
+        960 => Value::Bytes(base64(b)),
+        964 if f.ccsid == 65535 => Value::Bytes(base64(b)),
+        964 | 968 => {
+            let mut s = if unit == 2 { graphic(cc, b) } else { text(cc, b) };
+            if cut {
+                s.push_str(&format!(" [... {total} no total]"));
+            }
+            Value::Text(s)
+        }
+        _ => Value::Text("[LOB]".into()),
+    }
+}
+
 /// Decodifica uma linha inteira (campos contíguos, cada um com o comprimento do formato).
 pub fn decode_row(fields: &[Field], rb: &RowBlock, row: usize) -> Vec<Value> {
     let data = rb.row(row);
@@ -445,6 +480,22 @@ mod tests {
         assert_eq!(decode_value(&f(412, 8, 0, 13488), &dbclob), Value::Text("€".into()));
         assert_eq!(decode_value(&f(404, 8, 0, 65535), &[0, 0, 0, 2, 7, 8, 0, 0]), Value::Bytes("Bwg=".into()));
         assert_eq!(decode_value(&f(964, 4, 0, 284), &[0, 0, 0, 1]), Value::Text("[LOB]".into()));
+        // localizadores: handle de 4 bytes na posição do campo; nulo fica de fora
+        let fields = [f(496, 4, 0, 0), f(964, 4, 0, 284), f(960, 4, 0, 65535)];
+        let mut b = vec![0u8; 20];
+        b[4..8].copy_from_slice(&2u32.to_be_bytes());
+        b[8..10].copy_from_slice(&3u16.to_be_bytes());
+        b[10..12].copy_from_slice(&2u16.to_be_bytes());
+        b[16..20].copy_from_slice(&12u32.to_be_bytes());
+        b.extend([0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0, 0]); // indicadores: linha 2, coluna 2 nula
+        b.extend([0, 0, 0, 1, 0, 0, 0, 7, 0, 0, 0, 9, 0, 0, 0, 2, 0, 0, 0, 8, 0, 0, 0, 0]);
+        let rb = RowBlock::parse(&b).unwrap();
+        assert_eq!(locators(&fields, &rb, 0), vec![(1, 7), (2, 9)]);
+        assert_eq!(locators(&fields, &rb, 1), vec![(2, 0)]);
+        // conteúdo: texto no CCSID da resposta, corte marcado; BLOB em base64
+        assert_eq!(decode_lob(&fields[1], 1208, b"{\"a\":1}", 7), Value::Text("{\"a\":1}".into()));
+        assert_eq!(decode_lob(&fields[1], 0, &ccsid::encode(284, "ab"), 5), Value::Text("ab [... 5 no total]".into()));
+        assert_eq!(decode_lob(&fields[2], 0, &[1, 2], 2), Value::Bytes(base64(&[1, 2])));
         assert_eq!(decode_value(&f(2436, 1, 0, 0), &[0xF1]), Value::Bool(true));
         assert_eq!(decode_value(&f(2436, 1, 0, 0), &[0xF0]), Value::Bool(false));
         assert_eq!(decode_value(&f(904, 42, 0, 65535), &[0, 1, 0xAB]), Value::Bytes("qw==".into()));
