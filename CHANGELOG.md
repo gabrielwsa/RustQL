@@ -6,6 +6,20 @@ Uma seção por versão, a mais nova em cima: "## X.Y.Z - AAAA-MM-DD", depois "#
 Ver novidades) e o release do GitHub usa a seção da versão como notas.
 -->
 
+## 0.1.49 - 2026-12-17
+
+### pt
+#### Painel de valor
+- botões separados para indentar e minificar o JSON da célula
+
+### es
+#### Panel de valor
+- botones separados para indentar y minificar el JSON de la celda
+
+### en
+#### Value panel
+- separate buttons to indent and minify the cell's JSON
+
 ## 0.1.48 - 2026-12-17
 
 ### pt

@@ -275,13 +275,13 @@ export default function ValuePanel({ name, type, value, edit }: Props) {
     edit.flush.current = () => commitWith(edit.apply);
     return () => { edit.flush.current = null; };
   });
-  // JSON válido: botão que grava na célula indentado ou numa linha (alterna)
+  // JSON válido: botões que gravam na célula indentado ou minificado (numa linha)
   const jsonText = canEdit && pretty ? compactJson(cur?.v ?? base) : null;
   const storedIndented = rawText.includes("\n");
-  const toggleIndent = () => {
+  const storeJson = (indent: boolean) => {
     if (!edit || jsonText === null) return;
     setDraft(null);
-    edit.apply(storedIndented ? jsonText : looseJson(jsonText));
+    edit.apply(indent ? looseJson(jsonText) : jsonText);
   };
 
   return (
@@ -312,9 +312,10 @@ export default function ValuePanel({ name, type, value, edit }: Props) {
               {isHtml && (
                 <button className={"icon" + (render ? " on" : "")} title={render ? t.vpSource : t.vpRender} onClick={toggleRender}>{render ? "\uf121" : "\uf06e"}</button>
               )}
-              {jsonText !== null && (
-                <button className={"icon" + (storedIndented ? " on" : "")} title={storedIndented ? t.vpJsonOneLine : t.vpJsonIndent} onClick={toggleIndent}>{"\uf03c"}</button>
-              )}
+              {jsonText !== null && <>
+                <button className="icon" title={t.vpJsonIndent} disabled={storedIndented && !cur} onClick={() => storeJson(true)}>{"\uf03c"}</button>
+                <button className="icon" title={t.vpJsonOneLine} disabled={!storedIndented && !cur} onClick={() => storeJson(false)}>{"\uf066"}</button>
+              </>}
               <button className={"icon" + (wrap ? " on" : "")} title={t.vpWrap} onClick={toggleWrap}>{"\uf035"}</button>
               <button className="icon" title={t.gridCopy} disabled={value.t === "null"} onClick={copy}>{copied ? "\uf00c" : "\uf0c5"}</button>
             </span>
