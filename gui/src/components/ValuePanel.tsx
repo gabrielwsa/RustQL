@@ -212,10 +212,10 @@ export default function ValuePanel({ name, type, value, edit }: Props) {
     const host = (e.currentTarget as HTMLElement).parentElement?.parentElement;
     const max = Math.max(VP_MIN, (host?.clientWidth ?? 1200) - 200); // deixa espaço para o grid
     let last = w0;
-    document.body.classList.add("resizing");
+    document.body.classList.add("resizing", "resizing-vp");
     const move = (ev: MouseEvent) => { last = Math.round(Math.min(max, Math.max(VP_MIN, w0 + x0 - ev.clientX))); setWidth(last); };
     const up = () => {
-      document.body.classList.remove("resizing");
+      document.body.classList.remove("resizing", "resizing-vp");
       localStorage.setItem("vpWidth", String(last));
       window.removeEventListener("mousemove", move);
       window.removeEventListener("mouseup", up);

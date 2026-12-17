@@ -6,6 +6,20 @@ Uma seção por versão, a mais nova em cima: "## X.Y.Z - AAAA-MM-DD", depois "#
 Ver novidades) e o release do GitHub usa a seção da versão como notas.
 -->
 
+## 0.1.50 - 2026-12-17
+
+### pt
+#### Correção
+- arrastar a borda do painel de valor ou a largura de uma coluna não acende mais a divisória da barra lateral
+
+### es
+#### Corrección
+- arrastrar el borde del panel de valor o el ancho de una columna ya no ilumina el divisor de la barra lateral
+
+### en
+#### Fix
+- dragging the value panel edge or a column width no longer highlights the sidebar divider
+
 ## 0.1.49 - 2026-12-17
 
 ### pt

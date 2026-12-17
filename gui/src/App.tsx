@@ -75,10 +75,11 @@ export default function App() {
   const startResize = (e: React.MouseEvent) => {
     e.preventDefault();
     const x0 = e.clientX, w0 = sideW;
-    document.body.classList.add("resizing");
+    // resizing-side: só a divisória lateral acende (o painel de valor e as colunas usam só "resizing")
+    document.body.classList.add("resizing", "resizing-side");
     const move = (ev: MouseEvent) => saveSideW(w0 + ev.clientX - x0);
     const up = () => {
-      document.body.classList.remove("resizing");
+      document.body.classList.remove("resizing", "resizing-side");
       window.removeEventListener("mousemove", move);
       window.removeEventListener("mouseup", up);
     };

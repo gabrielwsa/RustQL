@@ -69,7 +69,7 @@ option { background: var(--panel); color: var(--fg); }
 .sidebar { background: var(--panel); overflow: auto; }
 /* divisória arrastável entre navegador e editor (duplo clique volta ao padrão) */
 .splitter { width: 5px; margin: 0 -2px; z-index: 5; cursor: col-resize; background: linear-gradient(to right, transparent 2px, var(--line) 2px, var(--line) 3px, transparent 3px); }
-.splitter:hover, body.resizing .splitter { background: linear-gradient(to right, transparent 1px, var(--accent) 1px, var(--accent) 4px, transparent 4px); }
+.splitter:hover, body.resizing-side .splitter { background: linear-gradient(to right, transparent 1px, var(--accent) 1px, var(--accent) 4px, transparent 4px); }
 body.resizing { cursor: col-resize; user-select: none; -webkit-user-select: none; }
 .main { display: flex; flex-direction: column; min-width: 0; }
 

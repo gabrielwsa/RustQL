@@ -140,7 +140,7 @@
 /* alça de largura do painel de valor (borda esquerda) */
 .value-panel { position: relative; }
 .vp-resize { position: absolute; left: -3px; top: 0; bottom: 0; width: 7px; cursor: col-resize; z-index: 3; }
-.vp-resize:hover { background: linear-gradient(to right, transparent 3px, var(--accent) 3px, var(--accent) 4px, transparent 4px); }
+.vp-resize:hover, body.resizing-vp .vp-resize { background: linear-gradient(to right, transparent 3px, var(--accent) 3px, var(--accent) 4px, transparent 4px); }
 .grid th .th-ic.fk { color: var(--accent); }
 .grid th .th-ic.pk { color: #d0a640; }
 /* chave estrangeira: com Ctrl segurado a célula vira link */
