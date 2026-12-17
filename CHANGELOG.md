@@ -6,6 +6,29 @@ Uma seção por versão, a mais nova em cima: "## X.Y.Z - AAAA-MM-DD", depois "#
 Ver novidades) e o release do GitHub usa a seção da versão como notas.
 -->
 
+## 0.1.48 - 2026-12-17
+
+### pt
+#### Painel de valor
+- o valor pode ser editado direto no painel, com cores para JSON, HTML e XML; vai para a célula ao sair do painel, trocar de célula, Ctrl+Enter ou Ctrl+S
+- JSON aparece indentado para editar e é gravado do jeito que estava; um botão grava indentado ou numa linha só
+- trechos de HTML aparecem renderizados (sem scripts nem conteúdo externo), com botão para ver o código
+- valores de LOB cortados no IBM i não podem mais ser editados nem colados, para não gravar o texto pela metade
+
+### es
+#### Panel de valor
+- el valor se puede editar directo en el panel, con colores para JSON, HTML y XML; pasa a la celda al salir del panel, cambiar de celda, Ctrl+Enter o Ctrl+S
+- el JSON aparece indentado para editar y se guarda como estaba; un botón lo guarda indentado o en una sola línea
+- los fragmentos de HTML se muestran renderizados (sin scripts ni contenido externo), con botón para ver el código
+- los valores de LOB truncados en IBM i ya no se pueden editar ni pegar, para no guardar el texto a medias
+
+### en
+#### Value panel
+- the value can be edited right in the panel, with colors for JSON, HTML and XML; it goes to the cell when leaving the panel, switching cells, Ctrl+Enter or Ctrl+S
+- JSON shows indented for editing and is saved as it was; a button saves it indented or on a single line
+- HTML fragments are shown rendered (no scripts or external content), with a button to see the source
+- truncated LOB values on IBM i can no longer be edited or pasted, so half the text is never saved
+
 ## 0.1.47 - 2026-12-17
 
 ### pt

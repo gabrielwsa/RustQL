@@ -196,6 +196,9 @@ const INT_T = /int|serial|^bit$/i;
 const NUM_T = /float|double|real|numeric|decimal|number|money|^dec/i;
 const NUM_RE = /^[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?$/;
 
+/** marca de LOB cortado pelo driver (Db2 for i, acima de 4 MB): valor incompleto, não editável */
+export const TRUNC_RE = / \[\.\.\. \d+ no total\]$/;
+
 /** texto digitado -> valor, pelo tipo da coluna e pelo valor original */
 export function parseInput(text: string, typeName: string, orig: Value | null): Value {
   const s = text.trim();

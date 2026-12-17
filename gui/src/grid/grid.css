@@ -133,6 +133,10 @@
 .vp-json .j-bool { color: #c678dd; }
 .vp-json .j-null { color: var(--muted); font-style: italic; }
 .vp-json .j-pun { color: var(--muted); }
+/* painel de valor: editor (JSON/HTML/XML) e HTML renderizado */
+.vp-cm { flex: 1; min-width: 0; min-height: 0; display: flex; font-size: var(--grid-font, 14px); }
+.vp-cm .cm-editor { flex: 1; min-width: 0; height: 100%; }
+.vp-html { flex: 1; min-width: 0; border: 0; background: #fff; }
 /* alça de largura do painel de valor (borda esquerda) */
 .value-panel { position: relative; }
 .vp-resize { position: absolute; left: -3px; top: 0; bottom: 0; width: 7px; cursor: col-resize; z-index: 3; }

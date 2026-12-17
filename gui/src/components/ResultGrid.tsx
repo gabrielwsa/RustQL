@@ -13,7 +13,7 @@ import {
 } from "../grid/view";
 import {
   CellValue, EditMeta, editApi, type NeedKey, EditStatement, exprSql, isUuidType, loadEditMeta, newUuid, parseInput, RowChange, sameTyped,
-  scriptText, shown, temporalExpr,
+  scriptText, shown, temporalExpr, TRUNC_RE,
 } from "../grid/edit";
 import { condition, filterLabel, likeable } from "../grid/sqlfilter";
 import CtxMenu, { justClosedBy, MenuEntry } from "../grid/CtxMenu";
@@ -23,7 +23,7 @@ import { keyHint, match, matchArea, useKeymap, withKey } from "../keymap";
 import Spinner from "./Spinner";
 import { setGridPending } from "../Update";
 import RecordView from "./RecordView";
-import ValuePanel from "./ValuePanel";
+import ValuePanel, { type VpEdit } from "./ValuePanel";
 import ColumnJump from "./ColumnJump";
 import GridExport from "./GridExport";
 import "../grid/grid.css";
@@ -79,6 +79,8 @@ type Cell = { r: number; c: number };
 type Menu = { x: number; y: number } & ({ kind: "cell"; cell: Cell } | { kind: "head"; col: number });
 const PLAIN = { shiftKey: false, ctrlKey: false, metaKey: false };
 const NULLV: Value = { t: "null" };
+/** texto de LOB cortado pelo driver: não dá para editar sem perder o resto */
+const isTrunc = (v: CellValue | null | undefined) => v?.t === "text" && TRUNC_RE.test(v.v);
 
 /** valores novos por linha original: linha -> coluna -> valor */
 type Edits = Record<number, Record<number, CellValue>>;
@@ -233,6 +235,8 @@ export default function ResultGrid(props: Props) {
   // estado atual da célula em edição (o blur pode chegar depois do Enter/Escape)
   const editRef = useRef(editing);
   editRef.current = editing;
+  // rascunho do painel de valor (gravado antes de salvar)
+  const vpFlush = useRef<(() => boolean) | null>(null);
   // linha nova a selecionar quando aparecer na grade
   const focusNew = useRef<number | null>(null);
 
@@ -564,10 +568,11 @@ export default function ResultGrid(props: Props) {
     if (cell.r >= nRows || isDeleted(cell.r) || !editableCol(cell.c)) return;
     const v = valueAt(cell.r, cell.c);
     if (v?.t === "bytes") { flash(t.geBinNoEdit); return; }
+    if (isTrunc(v)) { flash(t.vpTruncNoEdit); return; }
     // várias células selecionadas (incluindo esta): o valor digitado vai para todas
     const sel = targetCells();
     const also = sel.length > 1 && sel.some((x) => x.r === cell.r && x.c === cell.c)
-      ? sel.filter((x) => !(x.r === cell.r && x.c === cell.c) && !isDeleted(x.r) && editableCol(x.c) && valueAt(x.r, x.c)?.t !== "bytes")
+      ? sel.filter((x) => !(x.r === cell.r && x.c === cell.c) && !isDeleted(x.r) && editableCol(x.c) && valueAt(x.r, x.c)?.t !== "bytes" && !isTrunc(valueAt(x.r, x.c)))
       : undefined;
     setEditing({ cell, also, text: typed ?? (v && v.t !== "default" && v.t !== "expr" ? plain(v) ?? "" : "") });
   };
@@ -669,7 +674,7 @@ export default function ResultGrid(props: Props) {
     const conv = (s: string, c: number, vr: number): CellValue =>
       s === "" && nullable(c) ? NULLV : parseInput(s, r.columns[c].type_name, vr >= 0 ? origAt(vr, c) : null);
     // binário só aceita NULL
-    const okCol = (c: number, vr: number) => editableCol(c) && (vr < 0 || origAt(vr, c)?.t !== "bytes");
+    const okCol = (c: number, vr: number) => editableCol(c) && (vr < 0 || (origAt(vr, c)?.t !== "bytes" && !isTrunc(origAt(vr, c))));
     const list: { cell: Cell; v: CellValue }[] = [];
     const targets = targetCells();
     let extraN = 0;
@@ -798,6 +803,11 @@ export default function ResultGrid(props: Props) {
   };
 
   const saveChanges = async () => {
+    // rascunho aberto no painel de valor: grava na célula e salva no próximo ciclo
+    if (vpFlush.current?.()) {
+      setTimeout(() => saveRef.current(), 0);
+      return;
+    }
     if (editRef.current) {
       // grava a célula aberta primeiro; salva no próximo ciclo, já com ela
       commitEdit();
@@ -1389,6 +1399,22 @@ export default function ResultGrid(props: Props) {
   const first = Math.max(0, Math.floor(top / ROW_H) - OVERSCAN);
   const last = Math.min(nRows, Math.ceil((top + height) / ROW_H) + OVERSCAN);
   const activeValue = active && active.r < nRows ? shownAt(active.r, active.c) : null;
+  // painel de valor: edita a célula ativa pelo mesmo caminho do editor do grid (setMany)
+  const vpCell = active && active.r < nRows ? active : null;
+  const vpRaw = vpCell ? valueAt(vpCell.r, vpCell.c) : undefined;
+  const vpReason = !vpCell ? undefined
+    : !meta ? roHint ?? t.geRoTable
+    : vpRaw?.t === "bytes" ? t.geBinNoEdit
+    : isTrunc(vpRaw) ? t.vpTruncNoEdit
+    : !editableCol(vpCell.c) ? t.vpRoGenerated
+    : undefined;
+  const vpEdit: VpEdit | undefined = vpCell && !isDeleted(vpCell.r) ? {
+    ok: !vpReason,
+    reason: vpReason,
+    cellKey: `${r.columns[vpCell.c].name}:${vpCell.r}:${vpCell.c}`,
+    apply: (txt) => setMany([{ cell: vpCell, v: txt === null ? NULLV : parseInput(txt, r.columns[vpCell.c].type_name, origAt(vpCell.r, vpCell.c)) }]),
+    flush: vpFlush,
+  } : undefined;
   const recordPos = Math.min(active?.r ?? 0, Math.max(0, nRows - 1));
   const CHECK = "\uf00c";
 
@@ -1710,7 +1736,7 @@ export default function ResultGrid(props: Props) {
         )}
         {showValue && (
           <ValuePanel name={active ? r.columns[active.c].name : null} type={active ? r.columns[active.c].type_name : null}
-            value={activeValue} />
+            value={activeValue} edit={vpEdit} />
         )}
       </div>
       {/* erro: faixa própria acima do rodapé (o rodapé não muda de altura) */}
