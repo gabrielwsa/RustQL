@@ -1,4 +1,4 @@
-import { ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { ReactNode, RefObject, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { t } from "../i18n";
 import { withKey } from "../keymap";
@@ -31,6 +31,8 @@ export default function TabStrip({ items, active, onPick, onClose, listReq, clos
   const [edge, setEdge] = useState({ left: false, right: false });
   const [list, setList] = useState(false);
   const [hist, setHist] = useState(false);
+  const listBtn = useRef<HTMLButtonElement>(null);
+  const histBtn = useRef<HTMLButtonElement>(null);
 
   const measure = () => {
     const el = box.current;
@@ -83,27 +85,41 @@ export default function TabStrip({ items, active, onPick, onClose, listReq, clos
       <div className="tabs-scroll" ref={box} onScroll={measure}>{children}</div>
       {overflow && <button className="icon tabs-arrow" disabled={!edge.right} onClick={() => page(1)}>{"\uf105"}</button>}
       {items.length > 0 && (
-        <button className={"icon tabs-list-btn" + (list ? " open" : "")} title={withKey(t.tabList, "app.tabList")} onClick={() => setList((v) => !v)}>
+        <button ref={listBtn} className={"icon tabs-list-btn" + (list ? " open" : "")} title={withKey(t.tabList, "app.tabList")} onClick={() => setList((v) => !v)}>
           {"\uf0c9"}{overflow && <span className="tabs-count">{items.length}</span>}
         </button>
       )}
       {closed.length > 0 && (
-        <button className={"icon tabs-list-btn" + (hist ? " open" : "")} title={withKey(t.tabReopen, "app.reopenTab")} onClick={() => setHist((v) => !v)}>
+        <button ref={histBtn} className={"icon tabs-list-btn" + (hist ? " open" : "")} title={withKey(t.tabReopen, "app.reopenTab")} onClick={() => setHist((v) => !v)}>
           {"\uf1da"}
         </button>
       )}
       {after}
-      {hist && closed.length > 0 && <TabList title={t.tabClosedList} items={closed} active={-1} onPick={(id) => { setHist(false); onReopen(id); }}
+      {hist && closed.length > 0 && <TabList anchor={histBtn} title={t.tabClosedList} items={closed} active={-1} onPick={(id) => { setHist(false); onReopen(id); }}
         onClose={(id) => onForget(id)} closeTitle={t.tabForget} onClear={() => { onForget(); setHist(false); }} onDone={() => setHist(false)} />}
-      {list && <TabList items={items} active={active} onPick={(id) => { setList(false); onPick(id); }} onClose={onClose} onDone={() => setList(false)} />}
+      {list && <TabList anchor={listBtn} items={items} active={active} onPick={(id) => { setList(false); onPick(id); }} onClose={onClose} onDone={() => setList(false)} />}
     </div>
   );
 }
 
-function TabList({ items, active, onPick, onClose, onDone, title, closeTitle, onClear }: {
+function TabList({ items, active, onPick, onClose, onDone, title, closeTitle, onClear, anchor }: {
   items: StripItem[]; active: number; onPick(id: number): void; onClose(id: number): void; onDone(): void;
-  title?: string; closeTitle?: string; onClear?(): void;
+  title?: string; closeTitle?: string; onClear?(): void; anchor: RefObject<HTMLButtonElement | null>;
 }) {
+  // abre logo abaixo do botão, alinhada à borda direita dele (sem passar da janela)
+  const box = useRef<HTMLDivElement>(null);
+  const [pos, setPos] = useState<{ left: number; top: number; maxH: number } | null>(null);
+  useLayoutEffect(() => {
+    const place = () => {
+      const b = anchor.current?.getBoundingClientRect(), el = box.current;
+      if (!b || !el) return;
+      const w = el.offsetWidth, top = b.bottom + 2;
+      setPos({ left: Math.max(4, Math.min(b.right - w, window.innerWidth - w - 4)), top, maxH: window.innerHeight - top - 8 });
+    };
+    place();
+    window.addEventListener("resize", place);
+    return () => window.removeEventListener("resize", place);
+  }, [anchor]);
   const [q, setQ] = useState("");
   const words = norm(q).split(/\s+/).filter(Boolean);
   const shown = items.filter((x) => words.every((w) => norm(x.label + " " + (x.hint ?? "")).includes(w)));
@@ -113,8 +129,8 @@ function TabList({ items, active, onPick, onClose, onDone, title, closeTitle, on
   useEffect(() => { ul.current?.querySelector(".tl-row.hi")?.scrollIntoView({ block: "nearest" }); }, [hi, q]);
 
   return createPortal(
-    <div className="overlay tl-overlay" onMouseDown={onDone}>
-      <div className="tl-box" onMouseDown={(e) => e.stopPropagation()}
+    <div className="overlay tl-overlay tl-anchored" onMouseDown={onDone}>
+      <div className="tl-box" ref={box} style={pos ? { left: pos.left, top: pos.top, maxHeight: pos.maxH } : { left: -9999, top: 0 }} onMouseDown={(e) => e.stopPropagation()}
         onKeyDown={(e) => {
           if (e.key === "Escape") { e.preventDefault(); onDone(); }
           else if (e.key === "ArrowDown") { e.preventDefault(); setHi((h) => Math.min(shown.length - 1, h + 1)); }

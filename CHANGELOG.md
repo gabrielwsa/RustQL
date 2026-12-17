@@ -6,6 +6,20 @@ Uma seção por versão, a mais nova em cima: "## X.Y.Z - AAAA-MM-DD", depois "#
 Ver novidades) e o release do GitHub usa a seção da versão como notas.
 -->
 
+## 0.1.47 - 2026-12-17
+
+### pt
+#### Lista de abas
+- a lista de abas e a de abas fechadas abrem logo abaixo do botão, como menu, e não mais no meio da tela
+
+### es
+#### Lista de pestañas
+- la lista de pestañas y la de pestañas cerradas se abren justo debajo del botón, como menú, y ya no en el centro de la pantalla
+
+### en
+#### Tab list
+- the tab list and the closed tabs list open right below their button, as a menu, instead of in the middle of the screen
+
 ## 0.1.46 - 2026-12-16
 
 ### pt
