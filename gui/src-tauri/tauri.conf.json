@@ -17,7 +17,9 @@
         "width": 1400,
         "height": 850,
         "minWidth": 800,
-        "minHeight": 480
+        "minHeight": 480,
+        "decorations": true,
+        "create": false
       }
     ],
     "security": { "csp": null }

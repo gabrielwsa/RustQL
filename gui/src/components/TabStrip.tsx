@@ -2,6 +2,7 @@ import { ReactNode, RefObject, useEffect, useLayoutEffect, useRef, useState } fr
 import { createPortal } from "react-dom";
 import { t } from "../i18n";
 import { withKey } from "../keymap";
+import { dragWindow } from "./WindowFrame";
 
 // Faixa de abas: rola sem barra visível (roda do mouse vai para o lado), setas nas pontas
 // só quando não cabe, e um botão com a lista de todas as abas (com busca).
@@ -80,7 +81,7 @@ export default function TabStrip({ items, active, onPick, onClose, listReq, clos
   const overflow = edge.left || edge.right;
 
   return (
-    <div className="tabs">
+    <div className="tabs" onMouseDown={dragWindow}>
       {overflow && <button className="icon tabs-arrow" disabled={!edge.left} onClick={() => page(-1)}>{"\uf104"}</button>}
       <div className="tabs-scroll" ref={box} onScroll={measure}>{children}</div>
       {overflow && <button className="icon tabs-arrow" disabled={!edge.right} onClick={() => page(1)}>{"\uf105"}</button>}

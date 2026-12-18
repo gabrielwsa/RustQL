@@ -1,5 +1,6 @@
 // Preferências do usuário (localStorage). Mudanças visuais valem na hora;
 // o idioma recarrega a janela.
+import { setSystemTitlebar } from "./windowChrome";
 
 export type Lang = "auto" | "pt" | "es" | "en";
 export type TableClick = "data" | "entity";
@@ -28,6 +29,7 @@ export interface Settings {
   infiniteScroll: boolean; // grid busca a próxima página ao chegar no fim
   confirmNoWhere: boolean; // editor pergunta antes de UPDATE/DELETE sem WHERE (R5)
   typeColors: boolean; // dados do grid coloridos pelo tipo (número, booleano, data...)
+  systemTitlebar: boolean; // barra de título do sistema (KDE/GNOME) em vez da própria do app
   cursorStyle: CursorStyle; // cursor do editor SQL e dos campos WHERE/ORDER BY
 }
 
@@ -53,6 +55,7 @@ export const DEFAULTS: Settings = {
   infiniteScroll: true,
   confirmNoWhere: true,
   typeColors: true,
+  systemTitlebar: true,
   cursorStyle: "block",
 };
 
@@ -143,6 +146,7 @@ export function apply(s: Settings = current) {
   r.setProperty("--tint-pct", s.tintOn && s.tintStyle === "fill" ? `${Math.min(60, Math.max(5, s.tintPct))}%` : "0%");
   document.documentElement.classList.toggle("tint-frame", s.tintOn && s.tintStyle === "frame");
   document.documentElement.classList.toggle("type-colors", s.typeColors);
+  setSystemTitlebar(s.systemTitlebar);
 }
 
 /** idioma efetivo (lido antes do i18n montar o dicionário) */

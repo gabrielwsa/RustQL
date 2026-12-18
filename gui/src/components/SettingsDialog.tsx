@@ -5,9 +5,14 @@ import { t } from "../i18n";
 import { ACCENTS, DEFAULTS, fontStack, save, settings, SUGGESTED_FONTS, type Settings } from "../settings";
 import type { ConnectionConfig, Profile } from "../api";
 import { deleteProfile, useProfiles } from "../profiles";
-import { policyLabel, ProfileForm } from "./ProfileEditor";
+import { policyLabel, ProfileChip, ProfileForm } from "./ProfileEditor";
 import { ask } from "./Confirm";
 import { AboutPane } from "../Update";
+import { formatSql } from "../editor/format";
+
+// exemplo da prévia de Formatação SQL (formatSql lê as configurações já aplicadas na pré-visualização)
+const FMT_SAMPLE = "select c.id, c.nome, count(p.id) as pedidos from clientes c left join pedidos p on p.cliente_id = c.id where c.ativo = 1 group by c.id, c.nome order by pedidos desc";
+import { systemTitlebarActive } from "../windowChrome";
 import { ACTIONS, binding, comboOf, conflicts, normalize, type KeyArea } from "../keymap";
 
 // linha do formulário (mesmo padrão do diálogo de conexão)
@@ -53,6 +58,32 @@ function Num({ value, min, max, step = 1, onChange }: { value: number; min: numb
   );
 }
 
+// linha das Configurações: nome (e frase curta) à esquerda, controle à direita
+function Row({ label, hint, children }: { label: string; hint?: string; children: React.ReactNode }) {
+  return (
+    <div className="set-row">
+      <span className="set-lbl">{label}{hint && <span className="muted small">{hint}</span>}</span>
+      <span className="set-ctl">{children}</span>
+    </div>
+  );
+}
+
+// liga/desliga
+function Switch({ on, onChange }: { on: boolean; onChange(v: boolean): void }) {
+  return <button type="button" role="switch" aria-checked={on} className={"switch" + (on ? " on" : "")} onClick={() => onChange(!on)} />;
+}
+
+// botões lado a lado (escolha única)
+function Seg<T extends string | number>({ value, opts, onChange }: { value: T; opts: [T, string][]; onChange(v: T): void }) {
+  return (
+    <span className="seg">
+      {opts.map(([v, l]) => (
+        <button key={String(v)} type="button" className={v === value ? "on" : ""} onClick={() => onChange(v)}>{l}</button>
+      ))}
+    </span>
+  );
+}
+
 /** Perfis de conexão: lista + edição inline (grava direto no backend). */
 function ProfilesPane({ conns, onConnsChanged }: { conns: ConnectionConfig[]; onConnsChanged?(): void }) {
   const list = useProfiles();
@@ -66,28 +97,39 @@ function ProfilesPane({ conns, onConnsChanged }: { conns: ConnectionConfig[]; on
     try { await deleteProfile(p.id); setErr(null); if (n) onConnsChanged?.(); } catch (e) { setErr(String(e)); }
   };
   return (
-    <div className="prof-list">
-      {list.length === 0 && edit !== "new" && <div className="muted prof-empty">{t.profNone}</div>}
-      {list.map((p) => (edit !== "new" && edit?.id === p.id ? (
-        <div key={p.id} className="prof-edit">
-          <ProfileForm auto initial={p} onDone={() => setEdit(null)} />
-        </div>
-      ) : (
-        <div key={p.id} className="prof-row clickable" title={t.edit} onClick={() => setEdit(p)}>
-          <span className="prof-sw" style={{ background: p.color || "transparent" }} />
-          <span className="prof-name">{p.name}</span>
-          <span className="muted prof-pol">{policyLabel(p.policy)}</span>
-          <span className="muted prof-used">{used(p.id)} {t.profConns}</span>
-          <button type="button" className="icon danger" title={t.remove} onClick={(e) => { e.stopPropagation(); remove(p); }}>{"\uf1f8"}</button>
-        </div>
-      )))}
-      {edit === "new"
-        ? <div className="prof-edit">
-              <ProfileForm auto initial={null} onDone={() => setEdit(null)} />
+    <>
+      <div className="set-grp set-grp-act">
+        <span>{t.profList}</span>
+        {edit !== "new" && <button type="button" onClick={() => setEdit("new")}>{"\uf067"} {t.profNew}</button>}
+      </div>
+      <div className="prof-list">
+        {list.length === 0 && edit !== "new" && <div className="muted prof-empty">{t.profNone}</div>}
+        {edit === "new" && (
+          <div className="prof-edit">
+            <ProfileForm auto initial={null} onDone={() => setEdit(null)} />
           </div>
-        : <div className="prof-add"><button type="button" onClick={() => setEdit("new")}>{"\uf067"} {t.profNew}</button></div>}
-      {err && <div className="err small">{err}</div>}
-    </div>
+        )}
+        {list.map((p) => (edit !== "new" && edit?.id === p.id ? (
+          <div key={p.id} className="prof-edit">
+            <ProfileForm auto initial={p} onDone={() => setEdit(null)} />
+          </div>
+        ) : (
+          <div key={p.id} className="prof-card" title={t.edit} onClick={() => setEdit(p)}>
+            <ProfileChip name={p.name} color={p.color} />
+            <span className="prof-main">
+              <span className="prof-name">{p.name}</span>
+              <span className="muted small">{used(p.id)} {t.profConns}</span>
+            </span>
+            <span className="prof-tag">{policyLabel(p.policy)}</span>
+            <span className="prof-acts">
+              <button type="button" className="icon" title={t.edit} onClick={(e) => { e.stopPropagation(); setEdit(p); }}>{"\uf040"}</button>
+              <button type="button" className="icon danger" title={t.remove} onClick={(e) => { e.stopPropagation(); remove(p); }}>{"\uf1f8"}</button>
+            </span>
+          </div>
+        )))}
+        {err && <div className="err small">{err}</div>}
+      </div>
+    </>
   );
 }
 
@@ -218,131 +260,128 @@ export default function SettingsDialog({ onClose, conns = [], onConnsChanged }: 
           </nav>
           <div className="set-pane">
             {tab === "appearance" && (
-              <div className="form labels-wide">
-                <div className="f-section">{t.setAppearance}</div>
-          <F label={t.setLang}>
-            <Select className="lang" value={s.lang} onChange={(e) => set({ lang: e.target.value as Settings["lang"] })}>
-              <option value="auto">{t.setLangAuto}</option>
-              <option value="pt">Português</option>
-              <option value="es">Español</option>
-              <option value="en">English</option>
-            </Select>
-            {s.lang !== original.lang && <span className="muted small">{t.setLangReload}</span>}
-          </F>
-          <F label={t.setUiFont}>
-            <span className="font-row">
-              <FontPick value={s.uiFamily} onChange={(v) => set({ uiFamily: v })} />
-              <Num value={s.uiFont} min={11} max={18} onChange={(v) => set({ uiFont: v })} />
-            </span>
-          </F>
-          <F label={t.setEditorFont}>
-            <span className="font-row">
-              <FontPick value={s.editorFamily} onChange={(v) => set({ editorFamily: v })} />
-              <Num value={s.editorFont} min={10} max={24} onChange={(v) => set({ editorFont: v })} />
-            </span>
-          </F>
-          <F label={t.setCursor}>
-            <Select value={s.cursorStyle} onChange={(e) => set({ cursorStyle: e.target.value as Settings["cursorStyle"] })}>
-              <option value="block">{t.setCursorBlock}</option>
-              <option value="line">{t.setCursorLine}</option>
-              <option value="underline">{t.setCursorUnderline}</option>
-            </Select>
-          </F>
-          <F label={t.setGridFont}><Num value={s.gridFont} min={10} max={18} onChange={(v) => set({ gridFont: v })} /></F>
-          <F>
-            <label className="check" title={t.setTypeColorsHint}>
-              <input type="checkbox" checked={s.typeColors} onChange={(e) => set({ typeColors: e.target.checked })} />
-              {t.setTypeColors}
-            </label>
-          </F>
-          <F label={t.setRadius}>
-            <Select className="type" value={s.radius} onChange={(e) => set({ radius: Number(e.target.value) })}>
-              <option value={0}>{t.setRadiusNone}</option>
-              <option value={4}>{t.setRadiusSmall}</option>
-              <option value={6}>{t.setRadiusMedium}</option>
-              <option value={10}>{t.setRadiusLarge}</option>
-            </Select>
-          </F>
-          <F label={t.setAccent}>
-            <span className="swatches">
-              {ACCENTS.map((c) => (
-                <button key={c} type="button" className={"swatch" + (s.accent === c ? " on" : "")}
-                  style={{ background: c }} title={c} onClick={() => set({ accent: c })} />
-              ))}
-            </span>
-          </F>
+              <div className="set-rows">
+                <div className="set-grp">{t.setGrpGeneral}</div>
+                <Row label={t.setLang} hint={s.lang !== original.lang ? t.setLangReload : undefined}>
+                  <Select className="lang" value={s.lang} onChange={(e) => set({ lang: e.target.value as Settings["lang"] })}>
+                    <option value="auto">{t.setLangAuto}</option>
+                    <option value="pt">Português</option>
+                    <option value="es">Español</option>
+                    <option value="en">English</option>
+                  </Select>
+                </Row>
+                <Row label={t.setAccent}>
+                  <span className="swatches">
+                    {ACCENTS.map((c) => (
+                      <button key={c} type="button" className={"swatch" + (s.accent === c ? " on" : "")}
+                        style={{ background: c }} title={c} onClick={() => set({ accent: c })} />
+                    ))}
+                  </span>
+                </Row>
+                <Row label={t.setRadius}>
+                  <Seg value={s.radius} onChange={(v) => set({ radius: v })}
+                    opts={[[0, t.setRadiusNone], [4, t.setRadiusSmall], [6, t.setRadiusMedium], [10, t.setRadiusLarge]]} />
+                </Row>
+
+                <div className="set-grp">{t.setGrpFonts}</div>
+                <Row label={t.setFontUi}>
+                  <FontPick value={s.uiFamily} onChange={(v) => set({ uiFamily: v })} />
+                  <Num value={s.uiFont} min={11} max={18} onChange={(v) => set({ uiFont: v })} />
+                </Row>
+                <Row label={t.setFontEditor}>
+                  <FontPick value={s.editorFamily} onChange={(v) => set({ editorFamily: v })} />
+                  <Num value={s.editorFont} min={10} max={24} onChange={(v) => set({ editorFont: v })} />
+                </Row>
+                <Row label={t.setFontGrid}>
+                  <Num value={s.gridFont} min={10} max={18} onChange={(v) => set({ gridFont: v })} />
+                </Row>
+
+                <div className="set-grp">{t.setGrpEditorGrid}</div>
+                <Row label={t.setCursor}>
+                  <Seg value={s.cursorStyle} onChange={(v) => set({ cursorStyle: v })}
+                    opts={[["block", t.setCursorBlock], ["line", t.setCursorLine], ["underline", t.setCursorUnderline]]} />
+                </Row>
+                <Row label={t.setTypeColorsShort} hint={t.setTypeColorsHint}>
+                  <Switch on={s.typeColors} onChange={(v) => set({ typeColors: v })} />
+                </Row>
+
+                <div className="set-grp">{t.setGrpWindow}</div>
+                <Row label={t.setSystemTitlebarShort} hint={t.setSystemTitlebarHint}>
+                  <Switch on={s.systemTitlebar} onChange={(v) => set({ systemTitlebar: v })} />
+                </Row>
+                {s.systemTitlebar !== systemTitlebarActive && (
+                  <div className="set-note-bar">
+                    <span>{t.winRestartNote}</span>
+                    <button type="button" onClick={() => window.dispatchEvent(new Event("rustql:restart-app"))}>{"\uf021"} {t.winRestartNow}</button>
+                  </div>
+                )}
               </div>
             )}
             {tab === "profiles" && (
-              <div className="form labels-wide">
-                <div className="f-section">{t.setProfiles}</div>
-          <F>
-            <label className="check">
-              <input type="checkbox" checked={s.tintOn} onChange={(e) => set({ tintOn: e.target.checked })} />
-              {t.setTintOn}
-            </label>
-          </F>
-          <F label={t.setTintStyle}>
-            <Select value={s.tintStyle} disabled={!s.tintOn} onChange={(e) => set({ tintStyle: e.target.value as Settings["tintStyle"] })}>
-              <option value="frame">{t.setTintFrame}</option>
-              <option value="fill">{t.setTintFill}</option>
-            </Select>
-          </F>
-          {s.tintStyle === "fill" && <F label={t.setTintStrength}>
-            <div className="tint-range">
-              <input type="range" min={5} max={60} step={1} value={s.tintPct} disabled={!s.tintOn}
-                onChange={(e) => set({ tintPct: Number(e.target.value) })} />
-              <span className="tint-val">{s.tintPct}%</span>
-              <span className="tint-sample" style={{ background: `color-mix(in srgb, #d05050 ${s.tintOn ? s.tintPct : 0}%, #1b1e23)` }} title={t.setTintSample}>Produção</span>
-            </div>
-          </F>}
-                <div className="f-section">{t.profList}</div>
-                <div className="prof-wrap"><ProfilesPane conns={conns} onConnsChanged={onConnsChanged} /></div>
+              <div className="set-rows">
+                <div className="set-grp">{t.setGrpTint}</div>
+                <Row label={t.setTintOnShort} hint={t.setTintOnHint}>
+                  <Switch on={s.tintOn} onChange={(v) => set({ tintOn: v })} />
+                </Row>
+                <Row label={t.setTintStyle}>
+                  <span className={s.tintOn ? "" : "set-off"}>
+                    <Seg value={s.tintStyle} onChange={(v) => set({ tintStyle: v })}
+                      opts={[["frame", t.setTintFrame], ["fill", t.setTintFill]]} />
+                  </span>
+                </Row>
+                {s.tintStyle === "fill" && (
+                  <Row label={t.setTintStrength}>
+                    <span className={"tint-range" + (s.tintOn ? "" : " set-off")}>
+                      <input type="range" min={5} max={60} step={1} value={s.tintPct} disabled={!s.tintOn}
+                        onChange={(e) => set({ tintPct: Number(e.target.value) })} />
+                      <span className="tint-val">{s.tintPct}%</span>
+                      <span className="tint-sample" style={{ background: `color-mix(in srgb, #d05050 ${s.tintOn ? s.tintPct : 0}%, #1b1e23)` }} title={t.setTintSample}>Produção</span>
+                    </span>
+                  </Row>
+                )}
+                <ProfilesPane conns={conns} onConnsChanged={onConnsChanged} />
               </div>
             )}
             {tab === "behavior" && (
-              <div className="form labels-wide">
-                <div className="f-section">{t.setBehavior}</div>
-          <F label={t.setTableClick}>
-            <Select className="grow" value={s.tableClick} onChange={(e) => set({ tableClick: e.target.value as Settings["tableClick"] })}>
-              <option value="data">{t.setTableClickData}</option>
-              <option value="entity">{t.setTableClickEntity}</option>
-            </Select>
-          </F>
-          <F>
-            <label className="check" title={t.setRestoreHint}>
-              <input type="checkbox" checked={s.restoreSession} onChange={(e) => set({ restoreSession: e.target.checked })} />
-              {t.setRestore}
-            </label>
-          </F>
-          <F>
-            <label className="check" title={t.setInfiniteHint}>
-              <input type="checkbox" checked={s.infiniteScroll} onChange={(e) => set({ infiniteScroll: e.target.checked })} />
-              {t.setInfinite}
-            </label>
-          </F>
-          <F>
-            <label className="check">
-              <input type="checkbox" checked={s.confirmNoWhere} onChange={(e) => set({ confirmNoWhere: e.target.checked })} />
-              {t.setNoWhere}
-            </label>
-          </F>
+              <div className="set-rows">
+                <div className="set-grp">{t.setGrpOpen}</div>
+                <Row label={t.setTableClick}>
+                  <Seg value={s.tableClick} onChange={(v) => set({ tableClick: v })}
+                    opts={[["data", t.setTableClickData], ["entity", t.setTableClickEntity]]} />
+                </Row>
+                <Row label={t.setRestoreShort} hint={t.setRestoreHint}>
+                  <Switch on={s.restoreSession} onChange={(v) => set({ restoreSession: v })} />
+                </Row>
+
+                <div className="set-grp">{t.setGrpResults}</div>
+                <Row label={t.setPageSize} hint={t.setPageSizeHint}>
+                  <Seg value={s.pageSize} onChange={(v) => set({ pageSize: v })}
+                    opts={[...new Set([50, 100, 200, 500, 1000, 5000, s.pageSize])].sort((a, b) => a - b).map((n) => [n, String(n)] as [number, string])} />
+                </Row>
+                <Row label={t.setInfiniteShort} hint={t.setInfiniteHint}>
+                  <Switch on={s.infiniteScroll} onChange={(v) => set({ infiniteScroll: v })} />
+                </Row>
+
+                <div className="set-grp">{t.setGrpSafety}</div>
+                <Row label={t.setNoWhereShort} hint={t.setNoWhereHint}>
+                  <Switch on={s.confirmNoWhere} onChange={(v) => set({ confirmNoWhere: v })} />
+                </Row>
               </div>
             )}
             {tab === "format" && (
-              <div className="form labels-wide">
-                <div className="f-section">{t.setFormat}</div>
-          <F label={t.setKeywords}>
-            <Select className="type" value={s.keywordUpper ? "upper" : "lower"} onChange={(e) => set({ keywordUpper: e.target.value === "upper" })}>
-              <option value="upper">SELECT</option>
-              <option value="lower">select</option>
-            </Select>
-          </F>
-          <F label={t.setIndent}>
-            <Select className="type" value={s.indent} onChange={(e) => set({ indent: Number(e.target.value) })}>
-              {[2, 4].map((n) => <option key={n} value={n}>{n} {t.setSpaces}</option>)}
-            </Select>
-          </F>
+              <div className="set-rows">
+                <div className="set-grp">{t.setFormat}</div>
+                <Row label={t.setKeywords} hint={t.setKeywordsHint}>
+                  <Seg value={s.keywordUpper ? "upper" : "lower"} onChange={(v) => set({ keywordUpper: v === "upper" })}
+                    opts={[["upper", "SELECT"], ["lower", "select"]]} />
+                </Row>
+                <Row label={t.setIndent}>
+                  <Seg value={s.indent} onChange={(v) => set({ indent: v })}
+                    opts={[[2, `2 ${t.setSpaces}`], [4, `4 ${t.setSpaces}`]]} />
+                </Row>
+                <div className="set-fmt-prev">
+                  <pre key={`${s.keywordUpper}${s.indent}`}>{formatSql(FMT_SAMPLE, null)}</pre>
+                </div>
               </div>
             )}
             {tab === "keys" && (

@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from "react";
-import Select from "./Select";
 import type { ConnectionConfig, EditPolicy, Profile } from "../api";
 import { t } from "../i18n";
 import { TYPE_COLORS } from "../settings";
@@ -55,42 +54,58 @@ export function ProfileForm({ initial, onDone, auto }: { initial: Profile | null
     setBusy(true);
     try { await saveProfile(v); onDone(v); } catch (e) { setErr(String(e)); } finally { setBusy(false); }
   };
+  const polHint = p.policy === "confirm" ? t.polConfirmHint : p.policy === "block" ? t.polBlockHint : t.polAllowHint;
   return (
-    <div className="form labels-wide prof-form"
+    <div className="prof-form2"
       onKeyDown={(e) => {
         if (e.key === "Enter" && (e.target as HTMLElement).tagName === "INPUT") { e.preventDefault(); if (auto) { if (p.name.trim()) saveProfile({ ...p, name: p.name.trim() }).then(() => onDone(p)).catch((x) => setErr(String(x))); } else ok(); }
         else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); onDone(null); }
       }}>
-      <span className="f-label">{t.name}</span>
-      <div className="f-field"><input className="grow" autoFocus value={p.name} onChange={(e) => set({ name: e.target.value })} /></div>
-      <span className="f-label">{t.profColor}</span>
-      <div className="f-field">
-        <span className="swatches">
-          <button type="button" className={"color-none" + (p.color === "" ? " on" : "")} title={t.setNoColor}
-            onClick={() => set({ color: "" })}>{"\uf05e"}</button>
-          {TYPE_COLORS.map((c) => (
-            <button key={c} type="button" className={"swatch" + (p.color === c ? " on" : "")}
-              style={{ background: c }} title={c} onClick={() => set({ color: c })} />
-          ))}
+      <div className="pf-head">
+        <ProfileChip name={p.name} color={p.color} />
+        <input className="grow pf-name" autoFocus value={p.name} placeholder={t.name} onChange={(e) => set({ name: e.target.value })} />
+      </div>
+      <div className="pf-row">
+        <span className="pf-lbl">{t.profColor}</span>
+        <span className="pf-ctl">
+          <span className="swatches">
+            <button type="button" className={"color-none" + (p.color === "" ? " on" : "")} title={t.setNoColor}
+              onClick={() => set({ color: "" })}>{"\uf05e"}</button>
+            {TYPE_COLORS.map((c) => (
+              <button key={c} type="button" className={"swatch" + (p.color === c ? " on" : "")}
+                style={{ background: c }} title={c} onClick={() => set({ color: c })} />
+            ))}
+          </span>
+          <ColorField value={p.color} onChange={(c) => set({ color: c })} />
         </span>
-        <ColorField value={p.color} onChange={(c) => set({ color: c })} />
       </div>
-      <span className="f-label">{t.profPolicy}</span>
-      <div className="f-field">
-        <Select className="grow" value={p.policy} onChange={(e) => set({ policy: e.target.value as EditPolicy })}>
-          <option value="confirm">{t.polConfirm}</option>
-          <option value="block">{t.polBlock}</option>
-          <option value="allow">{t.polAllow}</option>
-        </Select>
+      <div className="pf-row">
+        <span className="pf-lbl">{t.profPolicy}<span className="muted small">{polHint}</span></span>
+        <span className="pf-ctl">
+          <span className="seg">
+            {(["allow", "confirm", "block"] as EditPolicy[]).map((v) => (
+              <button key={v} type="button" className={p.policy === v ? "on" : ""} onClick={() => set({ policy: v })}>{policyLabel(v)}</button>
+            ))}
+          </span>
+        </span>
       </div>
-      <span className="f-label" />
-      <div className="f-field">
+      <div className="pf-foot">
         <span className="muted small grow">{err ? <span className="err">{err}</span> : auto ? t.profAutoNote : t.profPolicyNote}</span>
-        {auto && <button type="button" onClick={() => onDone(p)}>{"\uf077"} {t.close}</button>}
+        {auto && <button type="button" onClick={() => onDone(p)}>{"\uf00c"} {t.profDone}</button>}
         {!auto && <button type="button" onClick={() => onDone(null)}>{t.cancel}</button>}
         {!auto && <button type="button" className="primary" disabled={busy} onClick={ok}>{t.save}</button>}
       </div>
     </div>
+  );
+}
+
+/** Quadradinho com a inicial do perfil na cor dele (lista e edição de perfis). */
+export function ProfileChip({ name, color }: { name: string; color: string }) {
+  const c = color || "var(--muted)";
+  return (
+    <span className="prof-chip" style={{ color: c, borderColor: c, background: color ? `color-mix(in srgb, ${color} 18%, transparent)` : "transparent" }}>
+      {(name.trim()[0] ?? "?").toUpperCase()}
+    </span>
   );
 }
 

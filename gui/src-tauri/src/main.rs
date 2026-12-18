@@ -18,6 +18,7 @@ mod tunnel;
 mod profiles;
 mod update;
 mod transfer;
+mod titlebar;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -691,11 +692,13 @@ fn main() {
         .manage(update::Updater::new())
         .manage(transfer::Transfers::default())
         .setup(|app| {
+            titlebar::create_main(app)?;
             update::start(app.handle().clone());
             connwait::init(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            titlebar::window_buttons, titlebar::set_system_titlebar, titlebar::restart_app,
             count_rows,
             profiles::profiles_init, profiles::save_profile, profiles::delete_profile,
             search::search_objects,

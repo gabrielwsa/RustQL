@@ -10,6 +10,8 @@ import DataTab from "./components/DataTab";
 import ScriptsPanel from "./components/ScriptsPanel";
 import ScriptPicker from "./components/ScriptPicker";
 import { Logo } from "./components/Logo";
+import { ResizeEdges, WindowControls } from "./components/WindowFrame";
+import { restartApp } from "./windowChrome";
 import { settings, subscribe as onSettings } from "./settings";
 import EntityEditor from "./components/EntityEditor";
 import ConnectionDialog from "./components/ConnectionDialog";
@@ -690,6 +692,25 @@ export default function App() {
   };
   restartRef.current = restartToUpdate;
 
+  // reiniciar para trocar a barra de título (Configurações > Aparência): avisa o que se perde
+  useEffect(() => {
+    const h = async () => {
+      const scripts = tabs.filter((x) => !x.data && !x.entity && x.text.trim()).length;
+      const edits = gridPendingTotal();
+      const lose = [
+        connected.size && fmt(t.updLoseConns, { n: connected.size }),
+        scripts && fmt(t.updLoseScripts, { n: scripts }),
+        edits && fmt(t.updLoseEdits, { n: edits }),
+      ].filter(Boolean);
+      if (!(await ask(lose.length ? `${t.winRestartQ}\n\n${lose.join("\n")}` : t.winRestartQ))) return;
+      saveSession(tabs, active, [...connected.keys()]);
+      restartApp().catch(() => void inform(t.winRestartDev));
+    };
+    const fn = () => void h();
+    window.addEventListener("rustql:restart-app", fn);
+    return () => window.removeEventListener("rustql:restart-app", fn);
+  });
+
   // abas com algo não salvo: script alterado desde a última gravação ou grid com alterações pendentes
   const [gridDirty, setGridDirty] = useState<Set<number>>(new Set());
   useEffect(() => {
@@ -768,6 +789,7 @@ export default function App() {
 
   return (
     <div className="app" style={{ gridTemplateColumns: `${sideW}px auto 1fr` }}>
+      <ResizeEdges />
       <aside className="sidebar">
         <Navigator
           conns={conns}
@@ -803,7 +825,7 @@ export default function App() {
         <TabStrip items={stripItems} active={active} onPick={setActive} onClose={closeTab} listReq={listReq}
           closed={closed.map((x) => { const c = conns.find((k) => k.id === x.connId); return { id: x.id, label: x.title, hint: c?.name, dirty: isDirty(x) }; })}
           onReopen={reopenTab} onForget={(id) => setClosed((c) => (id == null ? [] : c.filter((k) => k.id !== id)))}
-          after={<button className="icon" title={withKey(t.newScript, "app.newScript")} onClick={() => openTab(newTab(selected ?? tab?.connId ?? null))}>{"\uf067"}</button>}>
+          after={<><button className="icon" title={withKey(t.newScript, "app.newScript")} onClick={() => openTab(newTab(selected ?? tab?.connId ?? null))}>{"\uf067"}</button><WindowControls side="right" /></>}>
           {tabs.map((x) => (
             <div key={x.id} data-tid={x.id} className={"tab" + (x.id === active ? " active" : "") + (dragTab === x.id ? " dragging" : "")} onClick={() => setActive(x.id)}
               onMouseDown={(e) => startTabDrag(e, x.id)}

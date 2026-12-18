@@ -4,6 +4,7 @@ import SettingsDialog from "./SettingsDialog";
 import { settings } from "../settings";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import Spinner from "./Spinner";
+import { dragWindow, WindowControls } from "./WindowFrame";
 import { ask } from "./Confirm";
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api, ConnectionConfig, DbObject, DriverInfo, qualifiedName } from "../api";
@@ -406,8 +407,9 @@ export default function Navigator(p: Props) {
   return (
     <TreeCtx.Provider value={tree}>
       <div className="navigator">
-        <div className="panel-head">
-          <span>{t.connections}</span>
+        <div className="panel-head" onMouseDown={dragWindow}>
+          <WindowControls side="left" />
+          <span className="panel-title">{t.connections}</span>
           <span>
             <button className="icon" title={t.collapseAll} disabled={p.connected.size === 0} onClick={collapseAll}>{"\uf066"}</button>
             <button className="icon" title={t.settings} onClick={() => setShowSettings(true)}>{"\uf013"}</button>
