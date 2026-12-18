@@ -1,6 +1,7 @@
-import { Fragment, useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { t } from "../i18n";
+import { animMs } from "../settings";
 import Spinner from "./Spinner";
 import type { ConnectionConfig } from "../api";
 import { ProfileDot } from "./ProfileEditor";
@@ -54,18 +55,46 @@ export default function QuickOpen({ connectedCount, conns, onOpen, onClose }: Pr
   const list = useRef<HTMLDivElement>(null);
   const seq = useRef(0);
   const cols = useRef(new Map<string, Col[]>());
+  // animação da lista: o que some esmaece no lugar, o que fica desliza até a posição nova
+  // e o que chega aparece esmaecendo (só transform/opacity)
+  const rowEls = useRef(new Map<string, HTMLDivElement>());
+  const boxes = useRef(new Map<string, { top: number; left: number; width: number }>());
+  const hitsRef = useRef(hits);
+  hitsRef.current = hits;
+  const [leaving, setLeaving] = useState<{ h: Hit; top: number; left: number; width: number }[]>([]);
+  const applyHits = (next: Hit[]) => {
+    if (animMs() > 0) {
+      const keep = new Set(next.map(hitKey));
+      setLeaving(hitsRef.current.filter((h) => !keep.has(hitKey(h)))
+        .flatMap((h) => { const b = boxes.current.get(hitKey(h)); return b ? [{ h, ...b }] : []; }));
+    }
+    setHits(next);
+  };
+  useLayoutEffect(() => {
+    const ms = animMs();
+    const now = new Map<string, { top: number; left: number; width: number }>();
+    rowEls.current.forEach((el, k) => {
+      const top = el.offsetTop;
+      now.set(k, { top, left: el.offsetLeft, width: el.offsetWidth });
+      if (!ms) return;
+      const old = boxes.current.get(k);
+      if (!old) el.animate([{ opacity: 0 }, { opacity: 1 }], { duration: ms, easing: "ease" });
+      else if (old.top !== top) el.animate([{ transform: `translateY(${old.top - top}px)` }, { transform: "none" }], { duration: ms, easing: "ease" });
+    });
+    boxes.current = now;
+  }, [hits]);
 
   const query = schema !== null ? `${schema}.${q}` : q;
 
   // busca com atraso curto; resposta antiga é descartada
   useEffect(() => {
     const my = ++seq.current;
-    if (!query.trim()) { setHits([]); setSkipped([]); setBusy(false); return; }
+    if (!query.trim()) { applyHits([]); setSkipped([]); setBusy(false); return; }
     setBusy(true);
     const h = setTimeout(() => {
       invoke<{ hits: Hit[]; skipped: string[] }>("search_objects", { query, limit: 40 }).then(
-        (r) => { if (my === seq.current) { setHits(r.hits); setSkipped(r.skipped); setSel(0); setBusy(false); } },
-        () => { if (my === seq.current) { setHits([]); setBusy(false); } },
+        (r) => { if (my === seq.current) { applyHits(r.hits); setSkipped(r.skipped); setSel(0); setBusy(false); } },
+        () => { if (my === seq.current) { applyHits([]); setBusy(false); } },
       );
     }, 180);
     return () => clearTimeout(h);
@@ -121,6 +150,17 @@ export default function QuickOpen({ connectedCount, conns, onOpen, onClose }: Pr
   };
 
 
+  const rowBody = (h: Hit) => (
+    <>
+      <span className="kind">{KIND_IC[h.kind]}</span>
+      <span className="qo-name">
+        {h.schema && <span className="muted">{h.schema}.</span>}
+        <Marked text={h.name} part={q.trim()} />
+      </span>
+      <span className="qo-conn"><ProfileDot conn={conns.find((c) => c.id === h.conn_id)} />{h.conn_name}</span>
+    </>
+  );
+
   return (
     <div className="overlay qo-overlay" onMouseDown={onClose}>
       <div className="qo" onMouseDown={(e) => e.stopPropagation()}>
@@ -137,15 +177,20 @@ export default function QuickOpen({ connectedCount, conns, onOpen, onClose }: Pr
           <div className="qo-list" ref={list}>
             {connectedCount === 0 && <div className="qo-empty">{t.qoNoConn}</div>}
             {connectedCount > 0 && query.trim() && !busy && hits.length === 0 && <div className="qo-empty">{t.qoNothing}</div>}
-            {hits.map((h, i) => (
-              <div key={hitKey(h)} className={"qo-item" + (i === sel ? " sel" : "")}
-                onMouseMove={() => setSel(i)} onClick={(e) => onOpen(h, e.altKey || e.shiftKey)}>
-                <span className="kind">{KIND_IC[h.kind]}</span>
-                <span className="qo-name">
-                  {h.schema && <span className="muted">{h.schema}.</span>}
-                  <Marked text={h.name} part={q.trim()} />
-                </span>
-                <span className="qo-conn"><ProfileDot conn={conns.find((c) => c.id === h.conn_id)} />{h.conn_name}</span>
+            {hits.map((h, i) => {
+              const k = hitKey(h);
+              return (
+                <div key={k} ref={(el) => { if (el) rowEls.current.set(k, el); else rowEls.current.delete(k); }}
+                  className={"qo-item" + (i === sel ? " sel" : "")}
+                  onMouseMove={() => setSel(i)} onClick={(e) => onOpen(h, e.altKey || e.shiftKey)}>
+                  {rowBody(h)}
+                </div>
+              );
+            })}
+            {leaving.map(({ h, top, left, width }) => (
+              <div key={"out|" + hitKey(h)} className="qo-item qo-leave" style={{ top, left, width }} aria-hidden="true"
+                onAnimationEnd={() => setLeaving((l) => l.filter((x) => x.h !== h))}>
+                {rowBody(h)}
               </div>
             ))}
           </div>

@@ -100,12 +100,12 @@ export default function TabStrip({ items, active, onPick, onClose, listReq, clos
       </div>
       {overflow && <button className="icon tabs-arrow" disabled={!edge.right} onClick={() => page(1)}>{"\uf105"}</button>}
       {items.length > 0 && (
-        <button ref={listBtn} className={"icon tabs-list-btn" + (list ? " open" : "")} title={withKey(t.tabList, "app.tabList")} onClick={() => setList((v) => !v)}>
+        <button ref={listBtn} data-key="app.tabList" className={"icon tabs-list-btn" + (list ? " open" : "")} title={withKey(t.tabList, "app.tabList")} onClick={() => setList((v) => !v)}>
           {"\uf0c9"}{overflow && <span className="tabs-count">{items.length}</span>}
         </button>
       )}
       {closed.length > 0 && (
-        <button ref={histBtn} className={"icon tabs-list-btn" + (hist ? " open" : "")} title={withKey(t.tabReopen, "app.reopenTab")} onClick={() => setHist((v) => !v)}>
+        <button ref={histBtn} data-key="app.reopenTab" className={"icon tabs-list-btn" + (hist ? " open" : "")} title={withKey(t.tabReopen, "app.reopenTab")} onClick={() => setHist((v) => !v)}>
           {"\uf1da"}
         </button>
       )}

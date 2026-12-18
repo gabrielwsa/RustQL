@@ -22,7 +22,7 @@ import { ask, ConfirmHost, inform } from "./components/Confirm";
 import { t } from "./i18n";
 import { initProfiles, profileOf, useProfiles } from "./profiles";
 import { HomeRecent } from "./components/StatusExtras";
-import { binding, match, useKeymap, withKey } from "./keymap";
+import { binding, flashKey, match, useKeymap, withKey } from "./keymap";
 import { ChangelogOnNewVersion, fmt, gridPendingTotal, pendingTabs, updateApi, UpdatePill, useUpdate } from "./Update";
 import { TabIdContext } from "./tabctx";
 import CtxMenu, { type MenuEntry } from "./grid/CtxMenu";
@@ -525,6 +525,7 @@ export default function App() {
       if (!id || (dlg && !own)) return;
       e.preventDefault();
       e.stopPropagation();
+      flashKey(id);
       globalRef.current(id);
     };
     window.addEventListener("keydown", onKey, true);
@@ -828,7 +829,7 @@ export default function App() {
         <TabStrip items={stripItems} active={active} onPick={setActive} onClose={closeTab} listReq={listReq}
           closed={closed.map((x) => { const c = conns.find((k) => k.id === x.connId); return { id: x.id, label: x.title, hint: c?.name, dirty: isDirty(x) }; })}
           onReopen={reopenTab} onForget={(id) => setClosed((c) => (id == null ? [] : c.filter((k) => k.id !== id)))}
-          after={<><button className="icon" title={withKey(t.newScript, "app.newScript")} onClick={() => openTab(newTab(selected ?? tab?.connId ?? null))}>{"\uf067"}</button><WindowControls side="right" /></>}>
+          after={<><button className="icon" data-key="app.newScript" title={withKey(t.newScript, "app.newScript")} onClick={() => openTab(newTab(selected ?? tab?.connId ?? null))}>{"\uf067"}</button><WindowControls side="right" /></>}>
           {tabs.map((x) => (
             <div key={x.id} data-tid={x.id} className={"tab" + (x.id === active ? " active" : "") + (dragTab === x.id ? " dragging" : "")} onClick={() => setActive(x.id)}
               onMouseDown={(e) => startTabDrag(e, x.id)}

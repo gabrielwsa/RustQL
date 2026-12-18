@@ -159,6 +159,13 @@ export function apply(s: Settings = current) {
 
 /** animações ligadas (Aparência) e o sistema não pede menos movimento; usar em animações feitas por código */
 export const animOn = () => current.animations && !window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+/** duração (ms) de uma variável de animação do CSS (--anim, --anim-fast...); 0 com as animações desligadas */
+export function animMs(name = "--anim"): number {
+  if (!animOn()) return 0;
+  const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  const n = parseFloat(v);
+  return Number.isFinite(n) ? (v.endsWith("ms") ? n : n * 1000) : 0;
+}
 /** `behavior` de scrollTo/scrollBy/scrollIntoView conforme as animações */
 export const scrollBehavior = (): ScrollBehavior => (animOn() ? "smooth" : "auto");
 

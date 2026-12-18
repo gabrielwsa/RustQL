@@ -325,7 +325,10 @@ body.resizing-v { cursor: row-resize; user-select: none; -webkit-user-select: no
 .qo { width: 920px; max-width: 92vw; background: var(--panel); border: 1px solid var(--line); box-shadow: 0 8px 30px #0008; display: flex; flex-direction: column; }
 .qo-input { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
 .qo-input input { flex: 1; border: 0; background: none; font-size: calc(var(--ui-font, 14px) + 2px); padding: 4px 10px; outline: none; }
-.qo-list { max-height: 50vh; overflow-y: auto; padding: 4px 0; min-width: 0; }
+.qo-list { position: relative; max-height: 50vh; overflow-y: auto; padding: 4px 0; min-width: 0; }
+/* Ctrl+K: resultado que deixou de corresponder esmaece no lugar onde estava */
+.qo-item.qo-leave { position: absolute; pointer-events: none; animation: qo-leave var(--anim) var(--anim-ease) forwards; }
+@keyframes qo-leave { to { opacity: 0; } }
 /* com resultados: lista à esquerda, colunas da selecionada à direita */
 .qo-body { display: flex; min-height: 0; }
 .qo-body .qo-list { flex: 1; }
@@ -1068,6 +1071,11 @@ html.no-anim *:not(.spinner):not(.spinner *), html.no-anim *::before, html.no-an
 .tabs .tab.active::after { content: ""; position: absolute; inset: 0 0 0 0; pointer-events: none; box-shadow: 6px 0 8px -6px #0000009a, -6px 0 8px -6px #0000009a, 0 -2px 8px #00000060; clip-path: inset(-10px -10px 0 -10px);
   will-change: opacity; animation: tab-shadow-in var(--anim-tab) var(--anim-ease); }
 @keyframes tab-shadow-in { from { opacity: 0; } to { opacity: 1; } }
+/* atalho usado: o botão da ação acende e apaga (flashKey em keymap.ts) */
+.key-flash { animation: key-flash var(--anim-slow) var(--anim-ease); }
+@keyframes key-flash {
+  from { background-color: color-mix(in srgb, var(--accent) 40%, transparent); box-shadow: 0 0 0 1px var(--accent); color: var(--fg); }
+}
 /* com moldura: a sombra aparece junto com as laterais subindo (mesmo atraso e duração) */
 .main.frame-join .tabs .tab.active::after { animation: tab-shadow-in var(--anim-frame) var(--anim-ease) var(--anim-frame) backwards; }
 /* pastas (navegador e Scripts): nó com seta, ícone na cor da pasta e contagem; itens recuados com guia */

@@ -13,7 +13,7 @@ import ResultGrid, { fmtMs } from "./ResultGrid";
 import { writeClipboard } from "../grid/view";
 import { ask, policyCheck } from "./Confirm";
 import { t, pl } from "../i18n";
-import { keyHint, matchArea, useKeymap, withKey } from "../keymap";
+import { flashKey, keyHint, matchArea, useKeymap, withKey } from "../keymap";
 import CtxMenu, { justClosedBy, type MenuEntry } from "../grid/CtxMenu";
 import { profileOf, tint, useProfiles } from "../profiles";
 import { ProfileBadge } from "./ProfileEditor";
@@ -501,6 +501,7 @@ export default function SqlEditor(p: Props) {
     if (!act) return;
     e.preventDefault();
     e.stopPropagation();
+    flashKey(id!, e.target);
     act();
   };
 
@@ -579,20 +580,20 @@ export default function SqlEditor(p: Props) {
         {/* executar: botão principal (vira Parar enquanto roda) + variantes na setinha */}
         <span className="et-split">
           {s.busy
-            ? <button className="et-main et-stop" title={withKey(t.stop, "editor.cancel")} onClick={() => p.conn && api.cancel(p.conn.id)}>{"\uf04d"} {t.tbStop}</button>
-            : <button className="et-main" disabled={!canRun} title={withKey(t.execStatement, "editor.run")} onClick={() => runStatement("replace")}>{"\uf04b"} {t.tbRun}</button>}
+            ? <button className="et-main et-stop" data-key="editor.cancel" title={withKey(t.stop, "editor.cancel")} onClick={() => p.conn && api.cancel(p.conn.id)}>{"\uf04d"} {t.tbStop}</button>
+            : <button className="et-main" data-key="editor.run" disabled={!canRun} title={withKey(t.execStatement, "editor.run")} onClick={() => runStatement("replace")}>{"\uf04b"} {t.tbRun}</button>}
           <button className="et-caret" disabled={s.busy} title={t.tbRunMore}
             onClick={(e) => { if (justClosedBy(e.currentTarget)) return; const r = e.currentTarget.parentElement!.getBoundingClientRect(); setRunMenu({ x: r.left, y: r.bottom + 2 }); }}>{"\uf0d7"}</button>
         </span>
         <button className={"toggle" + (analyze ? " on" : "")} title={t.edAnalyzeHint} onClick={() => setAnalyze(!analyze)}>{t.edAnalyze}</button>
         <span className="sep" />
         <span className="et-seg">
-          <button title={withKey(t.edFormat, "editor.format")} onClick={format}>{"\uf036"}</button>
+          <button data-key="editor.format" title={withKey(t.edFormat, "editor.format")} onClick={format}>{"\uf036"}</button>
           <button title={t.tplTitle} onClick={() => setTplOpen(true)}>{"\uf121"}</button>
         </span>
         <span className="et-seg">
-          <button title={withKey(t.edOpen, "editor.open")} onClick={open}>{"\uf07c"}</button>
-          <button title={withKey(t.edSave, "editor.save")} onClick={() => save(false)}>{"\uf0c7"}</button>
+          <button data-key="editor.open" title={withKey(t.edOpen, "editor.open")} onClick={open}>{"\uf07c"}</button>
+          <button data-key="editor.save" title={withKey(t.edSave, "editor.save")} onClick={() => save(false)}>{"\uf0c7"}</button>
         </span>
         <span className="et-seg">
           <button disabled={!p.conn || !p.isConnected} title={t.edRefreshMeta} onClick={refreshCompletion}>{"\uf021"}</button>
@@ -610,7 +611,7 @@ export default function SqlEditor(p: Props) {
           <button className={side === "log" ? "on" : ""} onClick={() => toggleSide("log")}>
             {"\uf03a"} {t.log}{unseenErr > 0 && <span className="et-badge">{unseenErr}</span>}
           </button>
-          <button className={side === "history" ? "on" : ""} title={withKey(t.edHistory, "editor.history")} onClick={toggleHistory}>
+          <button className={side === "history" ? "on" : ""} data-key="editor.history" title={withKey(t.edHistory, "editor.history")} onClick={toggleHistory}>
             {"\uf1da"} {t.edHistory}
           </button>
         </span>

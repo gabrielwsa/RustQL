@@ -128,6 +128,19 @@ export const keyHint = (id: string) => binding(id).replace(/\bDelete\b/, "Del");
 /** "título (atalho)" */
 export const withKey = (label: string, id: string) => (binding(id) ? `${label} (${keyHint(id)})` : label);
 
+/** atalho usado: acende por um instante os botões da ação (marcados com data-key="<id>").
+ *  Procura só no bloco de onde veio a tecla (grid, aba), para não acender o das outras abas.
+ *  A duração vem de --anim-slow: com as animações desligadas não acende. */
+export function flashKey(id: string, from?: EventTarget | null) {
+  const root: ParentNode = (from instanceof Element && from.closest(".grid-box, .tab-pane")) || document;
+  root.querySelectorAll<HTMLElement>(`[data-key="${id}"]`).forEach((b) => {
+    b.classList.remove("key-flash");
+    void b.offsetWidth; // reinicia a animação se a tecla for repetida
+    b.classList.add("key-flash");
+    b.addEventListener("animationend", () => b.classList.remove("key-flash"), { once: true });
+  });
+}
+
 /** Ações com a mesma combinação na mesma área (Geral conflita com todas). */
 export function conflicts(id: string, keys: Record<string, string>): KeyAction[] {
   const a = byId.get(id);

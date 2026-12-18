@@ -16,7 +16,7 @@ const WHERE_KW = ["AND", "OR", "NOT", "LIKE", "IN", "IS NULL", "IS NOT NULL", "B
 const ORDER_KW = ["ASC", "DESC", "NULLS FIRST", "NULLS LAST"];
 import { tint, useProfiles } from "../profiles";
 import { ProfileBadge } from "./ProfileEditor";
-import { binding, match } from "../keymap";
+import { binding, flashKey, match } from "../keymap";
 import { policyOf, profileOf } from "../profiles";
 import { confirmWriteFilter } from "./Confirm";
 
@@ -228,6 +228,7 @@ export default function DataTab({ conn, path, isConnected, where, orderBy, onFil
   const onTabKey = (e: React.KeyboardEvent) => {
     if (e.defaultPrevented || busy || !match(e, "grid.refresh") || (e.target as HTMLElement).closest(".grid-box")) return;
     e.preventDefault();
+    flashKey("grid.refresh", e.target);
     run(where, orderBy);
   };
 

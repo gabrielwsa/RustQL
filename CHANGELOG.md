@@ -6,6 +6,29 @@ Uma seção por versão, a mais nova em cima: "## X.Y.Z - AAAA-MM-DD", depois "#
 Ver novidades) e o release do GitHub usa a seção da versão como notas.
 -->
 
+## 0.1.52 - 2026-12-18
+
+### pt
+#### Interface
+- o botão de uma ação acende por um instante quando ela é usada pelo atalho de teclado
+- busca do Ctrl+K: o que deixa de corresponder esmaece e o resto desliza para o lugar
+- troca de aba com moldura do perfil: a moldura abre embaixo da aba e as laterais sobem, com a sombra no mesmo ritmo
+- canto direito da aba ativa alinhado com a moldura e sombra mais leve sobre a aba vizinha
+
+### es
+#### Interfaz
+- el botón de una acción se ilumina un instante cuando se usa por el atajo de teclado
+- búsqueda de Ctrl+K: lo que deja de coincidir se desvanece y el resto se desliza a su lugar
+- cambio de pestaña con marco del perfil: el marco se abre debajo de la pestaña y los laterales suben, con la sombra al mismo ritmo
+- esquina derecha de la pestaña activa alineada con el marco y sombra más suave sobre la pestaña vecina
+
+### en
+#### Interface
+- an action's button lights up briefly when it is used through its keyboard shortcut
+- Ctrl+K search: entries that stop matching fade out and the rest slide into place
+- switching tabs with a profile frame: the frame opens under the tab and the sides rise, with the shadow in sync
+- the active tab's right corner lines up with the frame and its shadow is lighter over the neighboring tab
+
 ## 0.1.51 - 2026-12-18
 
 ### pt

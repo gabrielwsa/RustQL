@@ -19,7 +19,7 @@ import { condition, filterLabel, likeable } from "../grid/sqlfilter";
 import CtxMenu, { justClosedBy, MenuEntry } from "../grid/CtxMenu";
 import { ask, confirmWriteFilter, policyCheck } from "./Confirm";
 import { policyOf } from "../profiles";
-import { keyHint, match, matchArea, useKeymap, withKey } from "../keymap";
+import { flashKey, keyHint, match, matchArea, useKeymap, withKey } from "../keymap";
 import Spinner from "./Spinner";
 import { setGridPending } from "../Update";
 import RecordView from "./RecordView";
@@ -885,6 +885,7 @@ export default function ResultGrid(props: Props) {
       if (!scope?.contains(document.activeElement) || (document.activeElement as HTMLElement)?.closest(".overlay")) return;
       e.preventDefault();
       e.stopPropagation();
+      flashKey("grid.save", box.current);
       saveRef.current();
     };
     window.addEventListener("keydown", onKey, true);
@@ -1256,7 +1257,7 @@ export default function ResultGrid(props: Props) {
     const ctrl = e.ctrlKey || e.metaKey;
     const id = matchArea(e, "grid");
     // ação do grid: não sobe para a aba/editor
-    const run = (f: () => void) => { e.preventDefault(); e.stopPropagation(); f(); };
+    const run = (f: () => void) => { e.preventDefault(); e.stopPropagation(); if (id) flashKey(id, e.target); f(); };
     if (id === "grid.selectAll") return run(selectAll);
     if (id === "grid.goToColumn" && !record) return run(openJump);
     if (id === "grid.openForeign") return run(() => openForeign());
@@ -1354,9 +1355,9 @@ export default function ResultGrid(props: Props) {
       { label: t.gmDelRows, icon: "\uf1f8", keys: keyHint("grid.deleteRow"), danger: true, disabled: n === 0, onClick: deleteRows },
     ];
   };
-  const actions: { key: string; label: string; icon: string; title: string; on?: boolean; disabled?: boolean; split?: boolean; seg?: "first" | "last"; onClick(): void }[] = [
-    ...(meta ? [{ key: "add", label: t.geAddRow, icon: "\uf067", title: withKey(t.geAddRow, "grid.addRow"), split: true, onClick: () => addRow() }] : []),
-    { key: "rec", label: t.gridRecord, icon: record ? "\uf0ce" : "\uf03a", title: withKey(t.gridRecord, "grid.record"), on: record, seg: "first" as const, onClick: () => setRecord((x) => !x) },
+  const actions: { key: string; kid?: string; label: string; icon: string; title: string; on?: boolean; disabled?: boolean; split?: boolean; seg?: "first" | "last"; onClick(): void }[] = [
+    ...(meta ? [{ key: "add", kid: "grid.addRow", label: t.geAddRow, icon: "\uf067", title: withKey(t.geAddRow, "grid.addRow"), split: true, onClick: () => addRow() }] : []),
+    { key: "rec", kid: "grid.record", label: t.gridRecord, icon: record ? "\uf0ce" : "\uf03a", title: withKey(t.gridRecord, "grid.record"), on: record, seg: "first" as const, onClick: () => setRecord((x) => !x) },
     { key: "val", label: t.gridValuePanel, icon: "\uf0db", title: t.gridValuePanel, on: showValue, seg: "last" as const, onClick: () => setShowValue((x) => !x) },
     { key: "exp", label: t.gridExport, icon: "\uf019", title: t.gridExport, onClick: () => setExporting(true) },
   ];
@@ -1649,14 +1650,14 @@ export default function ResultGrid(props: Props) {
         {actions.slice(0, fit).map((a) => (
           a.split ? (
             <span key={a.key} className="gt-act gt-split">
-              <button disabled={a.disabled} title={a.title} onClick={a.onClick}>{a.icon}<span className="lbl"> {a.label}</span></button>
+              <button data-key={a.kid} disabled={a.disabled} title={a.title} onClick={a.onClick}>{a.icon}<span className="lbl"> {a.label}</span></button>
               <button className="gt-caret" title={t.gmRow}
                 onClick={(e) => { if (justClosedBy(e.currentTarget)) return; const b = e.currentTarget.getBoundingClientRect(); setRowMenuAt({ x: b.right - 220, y: b.bottom + 2 }); }}>{"\uf0d7"}</button>
             </span>
           ) : a.seg ? (
-            <button key={a.key} className={"gt-act gt-ic gt-seg-" + a.seg + (a.on ? " on" : "")} disabled={a.disabled} title={a.title} onClick={a.onClick}>{a.icon}</button>
+            <button key={a.key} data-key={a.kid} className={"gt-act gt-ic gt-seg-" + a.seg + (a.on ? " on" : "")} disabled={a.disabled} title={a.title} onClick={a.onClick}>{a.icon}</button>
           ) : (
-            <button key={a.key} className={"gt-act" + (a.on ? " on" : "")} disabled={a.disabled} title={a.title} onClick={a.onClick}>
+            <button key={a.key} data-key={a.kid} className={"gt-act" + (a.on ? " on" : "")} disabled={a.disabled} title={a.title} onClick={a.onClick}>
               {a.icon}<span className="lbl"> {a.label}</span>
             </button>
           )
@@ -1761,14 +1762,14 @@ export default function ResultGrid(props: Props) {
           <button disabled={saving} onClick={showScript}>{"\uf121"} {t.geScript}</button>
           <span className="spacer" />
           <button disabled={saving} onClick={discard}>{"\uf0e2"} {t.geDiscard}</button>
-          <button className="primary" disabled={saving} title={withKey(t.geSave, "grid.save")} onClick={saveChanges}>
+          <button className="primary" data-key="grid.save" disabled={saving} title={withKey(t.geSave, "grid.save")} onClick={saveChanges}>
             {saving ? <><Spinner /> {t.geSaving}</> : <>{"\uf0c7"} {t.geSave}</>}
           </button>
         </div>
       )}
       <div className="grid-foot muted">
         {onRefresh && (
-          <button className="gf-refresh" disabled={busy} title={withKey(t.kRefresh, "grid.refresh")} onClick={refresh}>{"\uf021"} {t.gridReload}{keyHint("grid.refresh") && <span className="gf-key">({keyHint("grid.refresh")})</span>}</button>
+          <button className="gf-refresh" data-key="grid.refresh" disabled={busy} title={withKey(t.kRefresh, "grid.refresh")} onClick={refresh}>{"\uf021"} {t.gridReload}{keyHint("grid.refresh") && <span className="gf-key">({keyHint("grid.refresh")})</span>}</button>
         )}
         <span>
           {filtered ? `${view.length} ${t.gridOf} ${r.rows.length}${r.has_more ? "+" : ""}` : `${r.rows.length}${r.has_more ? "+" : ""}`} {pl(filtered ? view.length : r.has_more ? 2 : r.rows.length, t.rows, t.rows1)} - {fmtMs(r.elapsed_ms)}
