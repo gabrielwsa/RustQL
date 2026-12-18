@@ -32,6 +32,7 @@ export interface Settings {
   typeColors: boolean; // dados do grid coloridos pelo tipo (número, booleano, data...)
   systemTitlebar: boolean; // barra de título do sistema (KDE/GNOME) em vez da própria do app
   ownTitlebar: OwnTitlebar; // barra própria: integrada às abas ou separada no topo (sem a do sistema)
+  animations: boolean; // transições e animações da interface
   cursorStyle: CursorStyle; // cursor do editor SQL e dos campos WHERE/ORDER BY
 }
 
@@ -59,6 +60,7 @@ export const DEFAULTS: Settings = {
   typeColors: true,
   systemTitlebar: true,
   ownTitlebar: "tabs",
+  animations: true,
   cursorStyle: "block",
 };
 
@@ -152,7 +154,13 @@ export function apply(s: Settings = current) {
   setSystemTitlebar(s.systemTitlebar);
   // barra própria separada no topo (vale na hora; só aparece se a janela abriu sem a do sistema)
   document.documentElement.classList.toggle("tb-bar", s.ownTitlebar === "bar");
+  document.documentElement.classList.toggle("no-anim", !s.animations);
 }
+
+/** animações ligadas (Aparência) e o sistema não pede menos movimento; usar em animações feitas por código */
+export const animOn = () => current.animations && !window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+/** `behavior` de scrollTo/scrollBy/scrollIntoView conforme as animações */
+export const scrollBehavior = (): ScrollBehavior => (animOn() ? "smooth" : "auto");
 
 /** idioma efetivo (lido antes do i18n montar o dicionário) */
 export function langCode(): "pt" | "es" | "en" {

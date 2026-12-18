@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { t } from "../i18n";
 import { withKey } from "../keymap";
 import { dragWindow } from "./WindowFrame";
+import { scrollBehavior } from "../settings";
 
 // Faixa de abas: rola sem barra visível (roda do mouse vai para o lado), setas nas pontas
 // só quando não cabe, e um botão com a lista de todas as abas (com busca).
@@ -77,13 +78,26 @@ export default function TabStrip({ items, active, onPick, onClose, listReq, clos
 
   useEffect(() => { if (listReq) setList(true); }, [listReq]);
 
-  const page = (d: number) => box.current?.scrollBy({ left: d * box.current.clientWidth * 0.7, behavior: "smooth" });
+  // sublinhado da aba ativa: um só, que desliza até a aba escolhida (medido a cada render:
+  // arrastar abas, fechar e renomear mudam a posição)
+  const [ind, setInd] = useState<{ l: number; w: number; ready: boolean } | null>(null);
+  useLayoutEffect(() => {
+    const el = box.current?.querySelector<HTMLElement>(".tab.active");
+    if (!el) { if (ind) setInd(null); return; }
+    const l = el.offsetLeft, w = el.offsetWidth;
+    if (!ind || ind.l !== l || ind.w !== w) setInd({ l, w, ready: !!ind });
+  });
+
+  const page = (d: number) => box.current?.scrollBy({ left: d * box.current.clientWidth * 0.7, behavior: scrollBehavior() });
   const overflow = edge.left || edge.right;
 
   return (
     <div className="tabs" onMouseDown={dragWindow}>
       {overflow && <button className="icon tabs-arrow" disabled={!edge.left} onClick={() => page(-1)}>{"\uf104"}</button>}
-      <div className="tabs-scroll" ref={box} onScroll={measure}>{children}</div>
+      <div className="tabs-scroll" ref={box} onScroll={measure}>
+        {children}
+        {ind && <span className={"tab-ind" + (ind.ready ? " ready" : "")} style={{ transform: `translateX(${ind.l}px) scaleX(${ind.w / 100})` }} aria-hidden="true" />}
+      </div>
       {overflow && <button className="icon tabs-arrow" disabled={!edge.right} onClick={() => page(1)}>{"\uf105"}</button>}
       {items.length > 0 && (
         <button ref={listBtn} className={"icon tabs-list-btn" + (list ? " open" : "")} title={withKey(t.tabList, "app.tabList")} onClick={() => setList((v) => !v)}>

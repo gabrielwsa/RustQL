@@ -411,7 +411,7 @@ export default function Navigator(p: Props) {
           <WindowControls side="left" />
           <span className="panel-title">{t.connections}</span>
           <span>
-            <button className="icon" title={t.collapseAll} disabled={p.connected.size === 0} onClick={collapseAll}>{"\uf066"}</button>
+            <button className="icon" title={t.collapseAll} disabled={p.connected.size === 0} onClick={collapseAll}>{"\ueac5"}</button>
             <button className="icon" title={t.settings} onClick={() => setShowSettings(true)}>{"\uf013"}</button>
             <button className="icon" title={t.fldNew} onClick={() => setFDlg({ old: null })}>{"\u{F0257}"}</button>
             <button className="icon" title={t.importDbeaver} onClick={p.onImport}>{"\uf019"}</button>
@@ -431,7 +431,8 @@ export default function Navigator(p: Props) {
             <button className="qo-hint" title={t.navQuickHint} onClick={() => window.dispatchEvent(new Event("rustql:quick-open"))}>
               {"\uf002"} <kbd>{binding("app.quickOpen")}</kbd>
             </button>
-            <div className="nav-kinds">
+            <div className="nav-kinds" style={{ "--i": (["all", "tables", "views", "routines"] as KindF[]).indexOf(kindF) } as React.CSSProperties}>
+              <span className="nk-ind" aria-hidden="true" />
               {(["all", "tables", "views", "routines"] as KindF[]).map((k) => (
                 <button key={k} className={kindF === k ? "on" : ""} onClick={() => setKindF(k)}>{t.navKinds[k]}</button>
               ))}

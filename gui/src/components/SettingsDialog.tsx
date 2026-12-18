@@ -304,6 +304,9 @@ export default function SettingsDialog({ onClose, conns = [], onConnsChanged }: 
                 <Row label={t.setTypeColorsShort} hint={t.setTypeColorsHint}>
                   <Switch on={s.typeColors} onChange={(v) => set({ typeColors: v })} />
                 </Row>
+                <Row label={t.setAnimations} hint={t.setAnimationsHint}>
+                  <Switch on={s.animations} onChange={(v) => set({ animations: v })} />
+                </Row>
 
                 <div className="set-grp">{t.setGrpWindow}</div>
                 <Row label={t.setTitlebar} hint={t.setTitlebarHint}>

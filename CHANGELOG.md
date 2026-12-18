@@ -6,6 +6,62 @@ Uma seção por versão, a mais nova em cima: "## X.Y.Z - AAAA-MM-DD", depois "#
 Ver novidades) e o release do GitHub usa a seção da versão como notas.
 -->
 
+## 0.1.51 - 2026-12-18
+
+### pt
+#### Janela
+- barra de título à escolha em Aparência: a do sistema (padrão), uma própria no topo ou integrada às abas; os botões da janela ficam no lado que o KDE/GNOME usa e a janela redimensiona pelas bordas
+- trocar entre a barra do sistema e a própria pede reiniciar, com o botão "Reiniciar agora"
+- aviso de atualização no canto da barra de status
+
+#### Configurações
+- janela maior e telas reorganizadas em grupos, com o controle de cada opção à direita e chaves liga/desliga
+- Comportamento ganhou "Linhas por busca"; Formatação SQL mostra uma prévia
+- Perfis: lista com a inicial na cor do perfil e edição mais clara das alterações permitidas
+- Sobre em linhas, com a ação de cada uma à direita
+- opção para desligar as animações
+
+#### Interface
+- animações na troca de aba e no filtro por tipo das conexões
+- cabeçalho das conexões (com recolher tudo) fica preso no topo ao rolar; novo ícone de recolher tudo
+- grid não pisca mais ao voltar para uma aba
+
+### es
+#### Ventana
+- barra de título a elección en Apariencia: la del sistema (predeterminada), una propia arriba o integrada a las pestañas; los botones de la ventana quedan del lado que usa KDE/GNOME y la ventana se redimensiona por los bordes
+- cambiar entre la barra del sistema y la propia pide reiniciar, con el botón "Reiniciar ahora"
+- aviso de actualización en la esquina de la barra de estado
+
+#### Configuración
+- ventana más grande y pantallas reorganizadas en grupos, con el control de cada opción a la derecha e interruptores
+- Comportamiento ganó "Filas por búsqueda"; Formato SQL muestra una vista previa
+- Perfiles: lista con la inicial en el color del perfil y edición más clara de los cambios permitidos
+- Acerca de en filas, con la acción de cada una a la derecha
+- opción para desactivar las animaciones
+
+#### Interfaz
+- animaciones al cambiar de pestaña y en el filtro por tipo de las conexiones
+- el encabezado de las conexiones (con contraer todo) queda fijo arriba al desplazar; nuevo ícono de contraer todo
+- el grid ya no parpadea al volver a una pestaña
+
+### en
+#### Window
+- choose the title bar in Appearance: the system one (default), RustQL's own on top, or merged with the tabs; window buttons follow the KDE/GNOME side and the window resizes from its edges
+- switching between the system bar and RustQL's own asks for a restart, with a "Restart now" button
+- update notice in the corner of the status bar
+
+#### Settings
+- larger dialog and pages reorganized into groups, with each option's control on the right and toggle switches
+- Behavior gained "Rows per fetch"; SQL formatting shows a preview
+- Profiles: list with the initial in the profile color and clearer editing of allowed changes
+- About laid out in rows, each with its action on the right
+- option to turn animations off
+
+#### Interface
+- animations when switching tabs and in the connections type filter
+- the connections header (with collapse all) stays pinned while scrolling; new collapse-all icon
+- the grid no longer flickers when going back to a tab
+
 ## 0.1.50 - 2026-12-17
 
 ### pt

@@ -296,7 +296,9 @@ export default function ResultGrid(props: Props) {
   useEffect(() => {
     const el = wrap.current;
     if (!el) return;
-    const ro = new ResizeObserver(() => setHeight(el.clientHeight));
+    // aba em segundo plano (display: none) mede 0: mantém a altura de antes, senão ao voltar
+    // o grid desenha só as linhas de folga (~20) e completa um quadro depois (pisca)
+    const ro = new ResizeObserver(() => { if (el.clientHeight > 0) setHeight(el.clientHeight); });
     ro.observe(el);
     return () => ro.disconnect();
   }, [record, ncols]);
@@ -1363,6 +1365,7 @@ export default function ResultGrid(props: Props) {
     const tools = toolsRef.current, ms = measureRef.current;
     if (!tools || !ms) return;
     const calc = () => {
+      if (tools.clientWidth === 0) return; // aba em segundo plano: mantém a conta de antes
       const cs = getComputedStyle(tools);
       const gap = parseFloat(cs.columnGap) || 8;
       const pad = parseFloat(cs.paddingLeft) + parseFloat(cs.paddingRight);

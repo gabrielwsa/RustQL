@@ -26,6 +26,12 @@
   font-display: block;
 }
 :root {
+  /* duração das animações: usar sempre estas variáveis (Aparência > Animações desligadas zera todas) */
+  --anim-fast: .12s;
+  --anim: .2s;
+  --anim-slow: .6s;
+  --anim-tab: .4s; /* troca de aba: maior para ser notada */
+  --anim-ease: ease;
   --radius: 6px;
   --radius-sm: 4px;
   --bg: #1b1e23;
@@ -89,8 +95,8 @@ body.resizing { cursor: col-resize; user-select: none; -webkit-user-select: none
 .dot.on { background: var(--dev); }
 
 .tabs { display: flex; align-items: stretch; background: var(--panel); border-bottom: 1px solid var(--line); min-width: 0; }
-.tab { user-select: none; -webkit-user-select: none; display: flex; align-items: center; gap: 4px; padding: 4px 4px 4px 12px; border-right: 1px solid var(--line); cursor: default; }
-.tab.active { background: var(--bg); box-shadow: inset 0 -2px var(--accent); }
+.tab { user-select: none; -webkit-user-select: none; display: flex; align-items: center; gap: 4px; padding: 4px 4px 4px 12px; border-right: 1px solid var(--line); cursor: default; transition: background-color var(--anim) var(--anim-ease); }
+.tab.active { background: var(--bg); }
 
 .editor { flex: 1 1 0; display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
 .code { flex: 1 1 0; min-height: 80px; overflow: hidden; }
@@ -595,7 +601,12 @@ button.sel.open .sel-caret { color: var(--accent); }
 .df-closed span { flex: 1; }
 
 /* faixa de abas: rola sem barra, setas e lista */
-.tabs-scroll { flex: 1 1 auto; min-width: 0; display: flex; align-items: stretch; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
+.tabs-scroll { position: relative; flex: 1 1 auto; min-width: 0; display: flex; align-items: stretch; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
+/* sublinhado da aba ativa: desliza de uma aba para outra (o primeiro aparece sem animar).
+   Só transform (GPU): base de 100px escalada até a largura da aba; left/width travavam em abas largas */
+.tab-ind { position: absolute; left: 0; bottom: 0; width: 100px; height: 2px; background: var(--accent); z-index: 3; pointer-events: none; transform-origin: left; will-change: transform; }
+.tab-ind.ready { transition: transform var(--anim-tab) var(--anim-ease); }
+.main.frame-join .tab-ind { display: none; }
 .tabs-scroll::-webkit-scrollbar { display: none; }
 .tabs-scroll .tab { flex: none; white-space: nowrap; }
 .tabs .tabs-arrow { flex: none; width: 24px; border-left: 1px solid var(--line); border-right: 1px solid var(--line); color: var(--fg); }
@@ -685,7 +696,9 @@ body.erd-dragging, body.erd-dragging * { cursor: grabbing !important; user-selec
 .erd-empty { position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%); padding: 6px 12px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius-sm); }
 
 /* busca da árvore fica presa no topo ao rolar a lista de conexões */
-.navigator > .nav-filter { position: sticky; top: 0; z-index: 5; background: var(--panel); border-bottom: 1px solid var(--line); }
+.navigator > .nav-filter { position: sticky; top: 36px; z-index: 5; background: var(--panel); border-bottom: 1px solid var(--line); }
+/* cabeçalho "CONEXÕES" (com recolher tudo) fica preso no topo junto com o filtro */
+.navigator > .panel-head { position: sticky; top: 0; z-index: 6; background: var(--panel); height: 36px; }
 
 /* lista de abas fechadas */
 .tl-title { display: flex; justify-content: space-between; align-items: center; padding: 4px 10px; border-bottom: 1px solid var(--line); }
@@ -713,7 +726,7 @@ body.erd-dragging, body.erd-dragging * { cursor: grabbing !important; user-selec
 .status .st-conn:hover .st-name { color: var(--fg); }
 
 /* nó revelado pelo duplo clique na aba */
-.navigator .node.reveal { background: color-mix(in srgb, var(--accent) 35%, transparent) !important; box-shadow: inset 3px 0 var(--accent); transition: background .6s; }
+.navigator .node.reveal { background: color-mix(in srgb, var(--accent) 35%, transparent) !important; box-shadow: inset 3px 0 var(--accent); transition: background var(--anim-slow) var(--anim-ease); }
 
 /* abas montadas em segundo plano: só a ativa aparece */
 .main > .tab-pane { display: none; flex: 1; min-height: 0; flex-direction: column; }
@@ -793,7 +806,7 @@ body.erd-dragging, body.erd-dragging * { cursor: grabbing !important; user-selec
 .set-ctl { flex: none; display: flex; align-items: center; gap: 8px; }
 .set-ctl .sel, .set-ctl button.sel { height: 28px; }
 .switch { position: relative; width: 34px; height: 18px; padding: 0; border-radius: 9px !important; border: 1px solid var(--line); background: var(--field, var(--bg)); cursor: pointer; }
-.switch::after { content: ""; position: absolute; top: 2px; left: 2px; width: 12px; height: 12px; border-radius: 50%; background: var(--muted); transition: left .12s; }
+.switch::after { content: ""; position: absolute; top: 2px; left: 2px; width: 12px; height: 12px; border-radius: 50%; background: var(--muted); transition: left var(--anim-fast) var(--anim-ease); }
 .switch.on { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 35%, transparent); }
 .switch.on::after { left: 18px; background: var(--accent); }
 .seg { display: inline-flex; border: 1px solid var(--field-line, var(--line)); border-radius: var(--radius-sm); overflow: hidden; }
@@ -988,12 +1001,20 @@ body.resizing-h, body.resizing-h * { cursor: col-resize !important; user-select:
 .sd-item.err .sd-msg { color: var(--err); margin-top: 2px; }
 /* navegador: filtro por tipo (segmentado) e favoritas */
 .navigator > .nav-filter { flex-wrap: wrap; }
-.nav-kinds { flex-basis: 100%; display: flex; }
-.nav-kinds button { flex: 1; height: 24px; padding: 0 4px; border: 1px solid var(--line); background: none; color: var(--muted); border-radius: 0; margin-left: -1px; font-size: calc(var(--ui-font, 14px) - 2px); }
-.nav-kinds button:first-child { margin-left: 0; border-radius: var(--radius-sm) 0 0 var(--radius-sm); }
-.nav-kinds button:last-child { border-radius: 0 var(--radius-sm) var(--radius-sm) 0; }
+/* filtro por tipo: botões separados dentro de um bloco; o destaque (borda nos 4 lados) desliza até o escolhido */
+.nav-kinds { position: relative; flex-basis: 100%; display: flex; gap: 2px; padding: 2px; border: 1px solid var(--line); border-radius: var(--radius-sm); }
+.nav-kinds button { position: relative; z-index: 1; flex: 1; height: 22px; padding: 0 4px; border: 1px solid transparent !important; border-radius: var(--radius-sm) !important; background: none; color: var(--muted); font-size: calc(var(--ui-font, 14px) - 2px); transition: color var(--anim) var(--anim-ease); }
 .nav-kinds button:hover { color: var(--fg); }
-.nav-kinds button.on { color: var(--fg); border-color: color-mix(in srgb, var(--accent) 55%, transparent); background: color-mix(in srgb, var(--accent) 14%, transparent); position: relative; z-index: 1; }
+.nav-kinds button.on { color: var(--fg); }
+/* 4 botões de largura igual: (largura - padding 2+2 - 3 vãos de 2) / 4 */
+.nk-ind { position: absolute; top: 2px; bottom: 2px; width: calc((100% - 10px) / 4); left: calc(2px + var(--i, 0) * ((100% - 10px) / 4 + 2px));
+  box-sizing: border-box; border: 1px solid color-mix(in srgb, var(--accent) 70%, transparent); border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--accent) 16%, transparent); transition: left var(--anim) var(--anim-ease); pointer-events: none; }
+/* sistema pedindo menos movimento ou Aparência > Animações desligadas: tudo instantâneo */
+@media (prefers-reduced-motion: reduce) { :root { --anim-fast: 0s; --anim: 0s; --anim-slow: 0s; --anim-tab: 0s; } }
+html.no-anim { --anim-fast: 0s; --anim: 0s; --anim-slow: 0s; --anim-tab: 0s; }
+/* rede de segurança para o que não usa as variáveis (bibliotecas); os indicadores de carregamento continuam girando */
+html.no-anim *:not(.spinner):not(.spinner *), html.no-anim *::before, html.no-anim *::after { transition: none !important; animation: none !important; scroll-behavior: auto !important; }
 .fav-star { color: var(--test); flex: none; }
 .node .fav-star.small { font-size: 0.8em; margin-left: 4px; }
 .fav-node .more { opacity: 0; }
@@ -1013,7 +1034,13 @@ body.resizing-h, body.resizing-h * { cursor: col-resize !important; user-select:
    de baixo da faixa de abas some e o topo da moldura tem uma abertura embaixo da aba */
 /* sem a linha (nem o 1px dela): a borda da aba encosta direto na moldura, sem fresta no canto */
 .main.frame-join .tabs { border-bottom-width: 0; }
-.main.frame-join .tabs .tab.active { box-shadow: inset 2px 0 var(--fj-pc), inset -2px 0 var(--fj-pc), inset 0 2px var(--fj-pc); }
+.main.frame-join .tabs .tab.active { box-shadow: inset 0 2px var(--fj-pc); }
+/* as laterais da aba ativa sobem a partir da linha de baixo até a linha de cima (que fica parada) */
+.main.frame-join .tabs .tab.active::before { content: ""; position: absolute; inset: 0; z-index: 3; pointer-events: none;
+  box-shadow: inset 2px 0 var(--fj-pc), inset -2px 0 var(--fj-pc);
+  transform-origin: bottom; will-change: transform; animation: fj-rise var(--anim-tab) var(--anim-ease); }
+/* só transform (GPU): clip-path repintava a aba inteira a cada quadro e travava em abas largas */
+@keyframes fj-rise { from { transform: scaleY(0); } to { transform: scaleY(1); } }
 .main.frame-join .tabs .tab.active .tab-bar { display: none; }
 .main.frame-join > .tab-pane.on { position: relative; }
 .main.frame-join > .tab-pane.on .tinted::after { border-top-width: 0; }

@@ -65,7 +65,7 @@
 .tr-progress { display: flex; align-items: center; gap: 12px; }
 .tr-progress > span { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .tr-bar { flex: 1; height: 8px; border-radius: 4px; background: color-mix(in srgb, var(--accent) 15%, transparent); overflow: hidden; }
-.tr-fill { height: 100%; background: var(--accent); border-radius: 4px; transition: width .2s; }
+.tr-fill { height: 100%; background: var(--accent); border-radius: 4px; transition: width var(--anim) var(--anim-ease); }
 .tr-done { margin: 0; color: var(--accent); font-weight: 600; }
 .tr-kinds { display: flex; gap: 0; border: 1px solid var(--field-line); border-radius: var(--radius-sm); overflow: hidden; align-self: flex-start; margin-bottom: 4px; }
 .tr-kind { border: none; border-radius: 0; height: 32px; padding: 0 18px; background: none; color: var(--muted); }
