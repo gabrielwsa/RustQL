@@ -471,11 +471,13 @@ export default function App() {
       if (!on) return;
       const m = main.getBoundingClientRect(), r = tab!.getBoundingClientRect();
       const box = tab!.parentElement!.getBoundingClientRect();
-      // aba rolada para fora da faixa: moldura fechada
-      const l = Math.max(r.left, box.left), rr = Math.min(r.right, box.right);
+      // aba rolada para fora da faixa: moldura fechada. A borda direita (1px cinza) fica fora das
+      // laterais vermelhas (box-shadow inset): sem descontá-la a abertura passa 1px da aba
+      const bR = parseFloat(getComputedStyle(tab!).borderRightWidth) || 0;
+      const l = Math.round(Math.max(r.left, box.left) - m.left), rr = Math.round(Math.min(r.right - bR, box.right) - m.left);
       main.style.setProperty("--fj-pc", col!);
-      main.style.setProperty("--fj-l", `${Math.round(l - m.left)}px`);
-      main.style.setProperty("--fj-w", `${Math.max(0, Math.round(rr - l))}px`);
+      main.style.setProperty("--fj-l", `${l}px`);
+      main.style.setProperty("--fj-w", `${Math.max(0, rr - l)}px`);
     };
     place();
     const scroller = main.querySelector(".tabs-scroll");

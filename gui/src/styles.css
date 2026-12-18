@@ -31,6 +31,7 @@
   --anim: .2s;
   --anim-slow: .6s;
   --anim-tab: .4s; /* troca de aba: maior para ser notada */
+  --anim-frame: .3s; /* cada fase da moldura na troca de aba: abrir embaixo e subir as laterais */
   --anim-ease: ease;
   --radius: 6px;
   --radius-sm: 4px;
@@ -1011,8 +1012,8 @@ body.resizing-h, body.resizing-h * { cursor: col-resize !important; user-select:
   box-sizing: border-box; border: 1px solid color-mix(in srgb, var(--accent) 70%, transparent); border-radius: var(--radius-sm);
   background: color-mix(in srgb, var(--accent) 16%, transparent); transition: left var(--anim) var(--anim-ease); pointer-events: none; }
 /* sistema pedindo menos movimento ou Aparência > Animações desligadas: tudo instantâneo */
-@media (prefers-reduced-motion: reduce) { :root { --anim-fast: 0s; --anim: 0s; --anim-slow: 0s; --anim-tab: 0s; } }
-html.no-anim { --anim-fast: 0s; --anim: 0s; --anim-slow: 0s; --anim-tab: 0s; }
+@media (prefers-reduced-motion: reduce) { :root { --anim-fast: 0s; --anim: 0s; --anim-slow: 0s; --anim-tab: 0s; --anim-frame: 0s; } }
+html.no-anim { --anim-fast: 0s; --anim: 0s; --anim-slow: 0s; --anim-tab: 0s; --anim-frame: 0s; }
 /* rede de segurança para o que não usa as variáveis (bibliotecas); os indicadores de carregamento continuam girando */
 html.no-anim *:not(.spinner):not(.spinner *), html.no-anim *::before, html.no-anim *::after { transition: none !important; animation: none !important; scroll-behavior: auto !important; }
 .fav-star { color: var(--test); flex: none; }
@@ -1038,7 +1039,7 @@ html.no-anim *:not(.spinner):not(.spinner *), html.no-anim *::before, html.no-an
 /* as laterais da aba ativa sobem a partir da linha de baixo até a linha de cima (que fica parada) */
 .main.frame-join .tabs .tab.active::before { content: ""; position: absolute; inset: 0; z-index: 3; pointer-events: none;
   box-shadow: inset 2px 0 var(--fj-pc), inset -2px 0 var(--fj-pc);
-  transform-origin: bottom; will-change: transform; animation: fj-rise var(--anim-tab) var(--anim-ease); }
+  transform-origin: bottom; will-change: transform; animation: fj-rise var(--anim-frame) var(--anim-ease) var(--anim-frame) backwards; }
 /* só transform (GPU): clip-path repintava a aba inteira a cada quadro e travava em abas largas */
 @keyframes fj-rise { from { transform: scaleY(0); } to { transform: scaleY(1); } }
 .main.frame-join .tabs .tab.active .tab-bar { display: none; }
@@ -1052,11 +1053,23 @@ html.no-anim *:not(.spinner):not(.spinner *), html.no-anim *::before, html.no-an
 .main.frame-join > .tab-pane.on::after {
   content: ""; position: absolute; top: 0; height: 2px; z-index: 31; pointer-events: none;
   left: var(--fj-l); width: var(--fj-w);
-  background: linear-gradient(to right, var(--fj-pc) 2px, transparent 2px, transparent calc(100% - 2px), var(--fj-pc) calc(100% - 2px));
+  /* camada 1: os 2px das pontas (fixos); camadas 2 e 3: as metades que tapam a abertura e recuam para as pontas */
+  background: linear-gradient(to right, var(--fj-pc) 2px, transparent 2px, transparent calc(100% - 2px), var(--fj-pc) calc(100% - 2px)),
+    linear-gradient(var(--fj-pc), var(--fj-pc)) left / 0% 100% no-repeat,
+    linear-gradient(var(--fj-pc), var(--fj-pc)) right / 0% 100% no-repeat;
+  animation: fj-open var(--anim-frame) var(--anim-ease);
 }
+/* troca de aba: primeiro a moldura abre do meio para fora embaixo da aba, depois as laterais sobem (fj-rise, com atraso) */
+@keyframes fj-open { from { background-size: 100% 100%, 50.5% 100%, 50.5% 100%; } to { background-size: 100% 100%, 0% 100%, 0% 100%; } }
 /* aba ativa "acima" das outras: sombra para os lados e para cima */
 .tabs .tab.active { z-index: 2; }
-.tabs .tab.active::after { content: ""; position: absolute; inset: 0 0 0 0; pointer-events: none; box-shadow: 10px 0 12px -6px #000000f0, -10px 0 12px -6px #000000f0, 0 -4px 12px #000000c0; clip-path: inset(-16px -16px 0 -16px); }
+/* sombra da aba ativa: mais curta e fraca (antes escurecia a aba vizinha como um bloco) e entra esmaecendo
+   (só opacity, GPU) para a troca de aba não saltar */
+.tabs .tab.active::after { content: ""; position: absolute; inset: 0 0 0 0; pointer-events: none; box-shadow: 6px 0 8px -6px #0000009a, -6px 0 8px -6px #0000009a, 0 -2px 8px #00000060; clip-path: inset(-10px -10px 0 -10px);
+  will-change: opacity; animation: tab-shadow-in var(--anim-tab) var(--anim-ease); }
+@keyframes tab-shadow-in { from { opacity: 0; } to { opacity: 1; } }
+/* com moldura: a sombra aparece junto com as laterais subindo (mesmo atraso e duração) */
+.main.frame-join .tabs .tab.active::after { animation: tab-shadow-in var(--anim-frame) var(--anim-ease) var(--anim-frame) backwards; }
 /* pastas (navegador e Scripts): nó com seta, ícone na cor da pasta e contagem; itens recuados com guia */
 .folder-node { color: var(--fg); font-weight: 600; }
 .folder-node .folder-ic { color: var(--fc, var(--test)); flex: none; }
