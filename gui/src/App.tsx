@@ -910,7 +910,7 @@ export default function App() {
           </span>
           <span className="status-right">
             <span className="muted">{tabConn && connected.get(tabConn.id)?.split(" on ")[0]}</span>
-            <UpdatePill s={update} onRestart={restartToUpdate} />
+            <UpdatePill s={update} onRestart={restartToUpdate} bar />
             <ChangelogOnNewVersion current={update?.current} />
           </span>
         </footer>

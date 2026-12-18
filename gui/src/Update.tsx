@@ -197,10 +197,25 @@ export const pendingTabs = () => new Set([...gridPending.values()].flatMap((x) =
 
 const DOWN = "\uf019", RESTART = "\uf021";
 
-/** Aviso na barra de status: nova versão -> baixando -> reiniciar e atualizar. */
-export function UpdatePill({ s, onRestart }: { s: UpdateStatus | null; onRestart: () => void }) {
+/** Aviso de atualização: nova versão -> baixando -> reiniciar e atualizar.
+ *  `bar`: bloco no canto da barra de status (versão + ação em cinza); senão, pílula (Sobre). */
+export function UpdatePill({ s, onRestart, bar }: { s: UpdateStatus | null; onRestart: () => void; bar?: boolean }) {
   if (!s || !["available", "downloading", "ready", "installing"].includes(s.state)) return null;
   const v = s.version ?? "";
+  if (bar) {
+    const mark = (cls: string, ico: React.ReactNode, act: string, title?: string, onClick?: () => void) =>
+      onClick
+        ? <button className={"upd-mark " + cls} title={title} onClick={onClick}><span className="upd-ico">{ico}</span>{v}<span className="upd-act">{act}</span></button>
+        : <span className={"upd-mark " + cls} title={title}><span className="upd-ico">{ico}</span>{v}<span className="upd-act">{act}</span></span>;
+    if (s.state === "downloading") return mark("busy", <Spinner size={14} />, `${s.percent ?? 0}%`, fmt(t.updDownloading, { p: s.percent }));
+    if (s.state === "installing") return mark("busy", <Spinner size={14} />, t.updBarInstalling, s.needsPassword ? t.updInstallingPw : t.updInstalling);
+    if (s.state === "ready") {
+      const hint = s.needsPassword ? t.updHintReadyPw : t.updHintReady;
+      return mark(s.error ? "bad" : "ready", RESTART, t.updBarRestart, s.error ? `${updError(s.error)} - ${hint}` : `${fmt(t.updReady, { v })} - ${hint}`, onRestart);
+    }
+    if (s.error) return mark("bad", DOWN, t.updBarRetry, fmt(t.updFailed, { e: updError(s.error) }), () => void updateApi.download());
+    return mark("", DOWN, t.updBarGet, `${fmt(s.mode === "auto" ? t.updAvailable : t.updManual, { v })} - ${s.mode === "auto" ? t.updHintAuto : t.updHintManual}`, () => void updateApi.download());
+  }
   if (s.state === "downloading")
     return <span className="upd-pill busy"><span className="upd-ico"><Spinner size={14} /></span>{fmt(t.updDownloading, { p: s.percent })}</span>;
   if (s.state === "installing")
@@ -228,52 +243,73 @@ export function UpdatePill({ s, onRestart }: { s: UpdateStatus | null; onRestart
   );
 }
 
-/** Sobre: versão, tipo de instalação, verificar atualizações e o repositório. */
+/** Sobre: linhas (versão, instalação, novidades, código-fonte) com a ação de cada uma à direita. */
 export function AboutPane() {
   const s = useUpdate();
   const [checking, setChecking] = useState(false);
-  const [result, setResult] = useState<{ text: string; err?: boolean } | null>(null);
+  // erro da verificação manual (o resto vem do estado do atualizador)
+  const [checkErr, setCheckErr] = useState<string | null>(null);
   const check = () => {
     setChecking(true);
-    setResult(null);
+    setCheckErr(null);
     updateApi.check()
-      .then((r) => {
-        if (r.state === "available") setResult({ text: fmt(t.updFound, { v: r.version ?? "" }) });
-        else if (r.state === "none") setResult({ text: fmt(t.updNone, { v: r.current }) });
-        else if (r.state === "ready") setResult({ text: fmt(t.updReady, { v: r.version ?? "" }) });
-        else if (r.state === "error") setResult({ text: fmt(t.updError, { e: updError(r.error) }), err: true });
-        else if (r.state === "downloading") setResult({ text: fmt(t.updDownloading, { p: r.percent }) });
-      }, (e) => setResult({ text: fmt(t.updError, { e: String(e) }), err: true }))
+      .then((r) => { if (r.state === "error") setCheckErr(updError(r.error)); }, (e) => setCheckErr(String(e)))
       .finally(() => setChecking(false));
   };
+  const restart = () => window.dispatchEvent(new Event("rustql:update-restart"));
+  const v = s?.version ?? "";
+  const st = s?.state ?? "idle";
+  // etiqueta ao lado da versão atual: situação da atualização (detalhe na dica)
+  let tag: { cls: string; text: React.ReactNode; title?: string } | null = null;
+  if (checking) tag = { cls: "", text: <><Spinner size={12} />{t.updChecking}</> };
+  else if (checkErr || st === "error") tag = { cls: "bad", text: t.aboutTagErr, title: fmt(t.updError, { e: checkErr ?? updError(s?.error) }) };
+  else if (st === "available") tag = s?.error
+    ? { cls: "bad", text: fmt(t.aboutTagNew, { v }), title: fmt(t.updFailed, { e: updError(s.error) }) }
+    : { cls: "new", text: fmt(t.aboutTagNew, { v }) };
+  else if (st === "downloading") tag = { cls: "new", text: <><Spinner size={12} />{fmt(t.updDownloading, { p: s?.percent ?? 0 })}</> };
+  else if (st === "ready") tag = { cls: s?.error ? "bad" : "ok", text: fmt(t.aboutTagReady, { v }), title: s?.error ? updError(s.error) : fmt(t.aboutReadyMsg, { v }) };
+  else if (st === "installing") tag = { cls: "new", text: <><Spinner size={12} />{t.updInstalling}</>, title: s?.needsPassword ? t.updInstallingPw : undefined };
+  else if (st === "none") tag = { cls: "ok", text: t.aboutTagLatest };
+  const busy = checking || st === "downloading" || st === "installing";
   return (
-    <>
-      <span className="f-label">{t.aboutVersion}</span>
-      <div className="f-field">RustQL {s?.current ?? ""}</div>
-      <span className="f-label">{t.aboutInstall}</span>
-      <div className="f-field">{s ? installLabel(s.install) : ""}</div>
-      <span className="f-label">{t.aboutUpdates}</span>
-      <div className="f-field about-check">
-        <button type="button" disabled={checking} onClick={check}>
-          <span className="upd-ico">{checking ? <Spinner size={14} /> : RESTART}</span>
-          {checking ? t.updChecking : t.updCheck}
-        </button>
-        {/* nova versão: o mesmo botão da barra de status (baixar / reiniciar) */}
-        <UpdatePill s={s} onRestart={() => window.dispatchEvent(new Event("rustql:update-restart"))} />
-      </div>
-      {result && <><span className="f-label" /><div className={"f-field about-result " + (result.err ? "err" : "")}>{result.text}</div></>}
-      <span className="f-label" />
-      <div className="f-field muted small set-note">{s?.mode === "manual" ? t.aboutManualNote : t.aboutAutoNote}</div>
-      <span className="f-label">{t.aboutRepo}</span>
-      <div className="f-field">
+    <div className="about-rows">
+      <span className="k">{t.aboutVersion}</span>
+      <span className="v">
+        RustQL {s?.current ?? ""}
+        {tag && <span className={"about-tag " + tag.cls} title={tag.title}>{tag.text}</span>}
+      </span>
+      <span className="a">
+        {st === "available" && (
+          <button type="button" className="primary" title={s?.mode === "manual" ? t.updHintManual : t.updHintAuto} onClick={() => void updateApi.download()}>
+            <span className="upd-ico">{DOWN}</span>{s?.error ? t.updBarRetry : s?.mode === "manual" ? t.aboutOpenPage : t.aboutDownloadBtn}
+          </button>
+        )}
+        {st === "ready" && (
+          <button type="button" className="primary go" title={s?.needsPassword ? t.updHintReadyPw : t.updHintReady} onClick={restart}>
+            <span className="upd-ico">{RESTART}</span>{t.aboutRestart}
+          </button>
+        )}
+      </span>
+
+      <span className="k">{t.aboutInstall}</span>
+      <span className="v" title={s?.mode === "manual" ? t.aboutManualNote : t.aboutAutoNote}>{s ? installLabel(s.install) : ""}</span>
+      <span className="a">
+        <button type="button" disabled={busy} onClick={check}><span className="upd-ico">{RESTART}</span>{t.aboutCheck}</button>
+      </span>
+
+      <span className="k">{t.aboutChangelog}</span>
+      <span className="v muted">{t.aboutClDesc}</span>
+      <span className="a">
+        <ChangelogButton current={s?.current ?? ""} label={<><span className="upd-ico">{"\uf15c"}</span>{t.aboutView}</>} />
+      </span>
+
+      <span className="k">{t.aboutRepo}</span>
+      <span className="v">
         <button type="button" className="link about-link" onClick={() => void updateApi.openRepo()}>
           <span className="upd-ico">{"\uf09b"}</span>github.com/gabrielwsa/RustQL
         </button>
-      </div>
-      <span className="f-label">{t.aboutChangelog}</span>
-      <div className="f-field">
-        <ChangelogButton className="about-news" current={s?.current ?? ""} label={<><span className="upd-ico">{"\uf15c"}</span>{t.clOpen}</>} />
-      </div>
-    </>
+      </span>
+      <span className="a" />
+    </div>
   );
 }
