@@ -756,17 +756,18 @@ body.erd-dragging, body.erd-dragging * { cursor: grabbing !important; user-selec
 .changelog-dlg { width: min(720px, 90vw); }
 .changelog-dlg h3 { margin: 0 0 10px; }
 /* Configurações > Sobre: linhas com divisória e a ação de cada uma à direita */
-.about-rows { grid-column: 1 / -1; display: grid; grid-template-columns: 130px 1fr auto; align-items: center; column-gap: 14px; max-width: 640px; }
-.about-rows > span { min-height: 40px; display: flex; align-items: center; border-bottom: 1px solid var(--line); min-width: 0; }
-.about-rows > span:nth-last-child(-n + 3) { border-bottom: none; }
-.about-rows .k { color: var(--muted); }
-.about-rows .v { gap: 8px; flex-wrap: wrap; overflow-wrap: anywhere; }
-.about-rows .a { justify-content: flex-end; }
-.about-rows button { display: inline-flex; align-items: center; gap: 6px; height: 28px; white-space: nowrap; }
-.about-rows button .upd-ico { width: auto; }
-.about-rows button.primary { color: var(--accent); }
-.about-rows button.primary.go { border-color: var(--dev); background: var(--dev); color: #fff; }
-.about-tag { display: inline-flex; align-items: center; gap: 5px; height: 20px; padding: 0 7px; border: 1px solid var(--line); border-radius: var(--radius-sm);
+.about-rows { grid-column: 1 / -1; display: flex; flex-direction: column; max-width: 640px; }
+.about-row { display: flex; align-items: center; gap: 14px; min-height: 44px; border-bottom: 1px solid var(--line); }
+.about-row:last-child { border-bottom: none; }
+.about-row .k { flex: none; width: 120px; color: var(--muted); }
+.about-row .v { flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; white-space: nowrap; }
+.about-row .v .ell { overflow: hidden; text-overflow: ellipsis; }
+.about-row .a { flex: none; display: flex; justify-content: flex-end; }
+.about-row button { display: inline-flex; align-items: center; gap: 6px; height: 28px; white-space: nowrap; }
+.about-row button .upd-ico { width: auto; }
+.about-row button.primary { color: var(--accent); }
+.about-row button.primary.go { border-color: var(--dev); background: var(--dev); color: #fff; }
+.about-tag { flex: none; display: inline-flex; align-items: center; gap: 5px; height: 20px; padding: 0 7px; border: 1px solid var(--line); border-radius: var(--radius-sm);
   color: var(--muted); font-size: calc(var(--ui-font, 14px) - 2px); white-space: nowrap; }
 .about-tag.new { border-color: var(--accent); color: var(--accent); }
 .about-tag.ok { border-color: var(--dev); color: var(--dev); }

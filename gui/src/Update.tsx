@@ -273,43 +273,51 @@ export function AboutPane() {
   const busy = checking || st === "downloading" || st === "installing";
   return (
     <div className="about-rows">
-      <span className="k">{t.aboutVersion}</span>
-      <span className="v">
-        RustQL {s?.current ?? ""}
-        {tag && <span className={"about-tag " + tag.cls} title={tag.title}>{tag.text}</span>}
-      </span>
-      <span className="a">
-        {st === "available" && (
-          <button type="button" className="primary" title={s?.mode === "manual" ? t.updHintManual : t.updHintAuto} onClick={() => void updateApi.download()}>
-            <span className="upd-ico">{DOWN}</span>{s?.error ? t.updBarRetry : s?.mode === "manual" ? t.aboutOpenPage : t.aboutDownloadBtn}
+      <div className="about-row">
+        <span className="k">{t.aboutVersion}</span>
+        <span className="v">
+          <span>RustQL {s?.current ?? ""}</span>
+          {tag && <span className={"about-tag " + tag.cls} title={tag.title}>{tag.text}</span>}
+        </span>
+        <span className="a">
+          {st === "available" && (
+            <button type="button" className="primary" title={s?.mode === "manual" ? t.updHintManual : t.updHintAuto} onClick={() => void updateApi.download()}>
+              <span className="upd-ico">{DOWN}</span>{s?.error ? t.updBarRetry : t.aboutDownloadBtn}
+            </button>
+          )}
+          {st === "ready" && (
+            <button type="button" className="primary go" title={s?.needsPassword ? t.updHintReadyPw : t.updHintReady} onClick={restart}>
+              <span className="upd-ico">{RESTART}</span>{t.aboutRestart}
+            </button>
+          )}
+        </span>
+      </div>
+
+      <div className="about-row">
+        <span className="k">{t.aboutInstall}</span>
+        <span className="v" title={s?.mode === "manual" ? t.aboutManualNote : t.aboutAutoNote}><span className="ell">{s ? installLabel(s.install) : ""}</span></span>
+        <span className="a">
+          <button type="button" disabled={busy} onClick={check}><span className="upd-ico">{RESTART}</span>{t.aboutCheck}</button>
+        </span>
+      </div>
+
+      <div className="about-row">
+        <span className="k">{t.aboutChangelog}</span>
+        <span className="v muted"><span className="ell">{t.aboutClDesc}</span></span>
+        <span className="a">
+          <ChangelogButton current={s?.current ?? ""} label={<><span className="upd-ico">{"\uf15c"}</span>{t.aboutView}</>} />
+        </span>
+      </div>
+
+      <div className="about-row">
+        <span className="k">{t.aboutRepo}</span>
+        <span className="v">
+          <button type="button" className="link about-link" onClick={() => void updateApi.openRepo()}>
+            <span className="upd-ico">{"\uf09b"}</span>github.com/gabrielwsa/RustQL
           </button>
-        )}
-        {st === "ready" && (
-          <button type="button" className="primary go" title={s?.needsPassword ? t.updHintReadyPw : t.updHintReady} onClick={restart}>
-            <span className="upd-ico">{RESTART}</span>{t.aboutRestart}
-          </button>
-        )}
-      </span>
-
-      <span className="k">{t.aboutInstall}</span>
-      <span className="v" title={s?.mode === "manual" ? t.aboutManualNote : t.aboutAutoNote}>{s ? installLabel(s.install) : ""}</span>
-      <span className="a">
-        <button type="button" disabled={busy} onClick={check}><span className="upd-ico">{RESTART}</span>{t.aboutCheck}</button>
-      </span>
-
-      <span className="k">{t.aboutChangelog}</span>
-      <span className="v muted">{t.aboutClDesc}</span>
-      <span className="a">
-        <ChangelogButton current={s?.current ?? ""} label={<><span className="upd-ico">{"\uf15c"}</span>{t.aboutView}</>} />
-      </span>
-
-      <span className="k">{t.aboutRepo}</span>
-      <span className="v">
-        <button type="button" className="link about-link" onClick={() => void updateApi.openRepo()}>
-          <span className="upd-ico">{"\uf09b"}</span>github.com/gabrielwsa/RustQL
-        </button>
-      </span>
-      <span className="a" />
+        </span>
+        <span className="a" />
+      </div>
     </div>
   );
 }
