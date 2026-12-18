@@ -3,6 +3,7 @@
 import { useEffect, useState, type ReactElement } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { t } from "../i18n";
+import { Logo } from "./Logo";
 import { inTauri, maxListeners, maxState, ownTitlebar, watchMax, win } from "../windowChrome";
 
 type Btn = "minimize" | "maximize" | "close";
@@ -23,20 +24,23 @@ function useMaximized() {
   return m;
 }
 
-// liga/desliga junto com a opção de barra do sistema (classe no <html>)
+// liga/desliga junto com a opção de barra do sistema (classe no <html>); `bar` = barra separada no topo
 function useOwn() {
-  const [on, setOn] = useState(ownTitlebar);
+  const read = () => ({ on: ownTitlebar(), bar: document.documentElement.classList.contains("tb-bar") });
+  const [st, setSt] = useState(read);
   useEffect(() => {
-    const mo = new MutationObserver(() => setOn(ownTitlebar()));
+    const mo = new MutationObserver(() => setSt(read()));
     mo.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] });
     return () => mo.disconnect();
   }, []);
-  return on && inTauri();
+  return { on: st.on && inTauri(), bar: st.bar };
 }
 
-/** mousedown numa área vazia da barra (abas, cabeçalho da lateral): arrasta a janela; duplo clique maximiza */
+/** mousedown numa área vazia da barra (abas, cabeçalho da lateral, barra separada): arrasta a janela; duplo clique maximiza */
 export function dragWindow(e: React.MouseEvent) {
   if (e.button !== 0 || !ownTitlebar() || !inTauri()) return;
+  // no estilo separado só a barra do topo arrasta (abas e lateral voltam ao normal)
+  if (document.documentElement.classList.contains("tb-bar") && !(e.currentTarget as HTMLElement).classList.contains("win-titlebar")) return;
   const el = e.target as HTMLElement;
   if (el.closest("button, input, select, textarea, a, .tab, [data-no-drag]")) return;
   e.preventDefault();
@@ -51,13 +55,14 @@ const ICON: Record<Btn | "restore", ReactElement> = {
   close: <svg viewBox="0 0 10 10"><path d="M1.5 1.5l7 7M8.5 1.5l-7 7" /></svg>,
 };
 
-/** botões da janela de um dos lados (vazio se o sistema não põe nada ali) */
-export function WindowControls({ side }: { side: "left" | "right" }) {
+/** botões da janela de um dos lados (vazio se o sistema não põe nada ali).
+ *  `inBar`: dentro da barra separada; fora dela (abas/lateral) só aparece no estilo integrado */
+export function WindowControls({ side, inBar = false }: { side: "left" | "right"; inBar?: boolean }) {
   const [btns, setBtns] = useState<Btn[]>([]);
-  const on = useOwn();
+  const own = useOwn();
   const max = useMaximized();
   useEffect(() => { void layout().then((l) => setBtns(l[side])); }, [side]);
-  if (!on || btns.length === 0) return null;
+  if (!own.on || own.bar !== inBar || btns.length === 0) return null;
   const act: Record<Btn, () => void> = {
     minimize: () => void win().minimize(),
     maximize: () => void win().toggleMaximize(),
@@ -82,14 +87,30 @@ const EDGES: [string, Dir][] = [
 
 /** alças finas nas bordas para redimensionar a janela sem decoração */
 export function ResizeEdges() {
-  const on = useOwn();
+  const own = useOwn();
   const max = useMaximized();
-  if (!on || max) return null;
+  if (!own.on || max) return null;
   return (
     <div className="win-edges">
       {EDGES.map(([k, d]) => (
         <div key={k} className={"win-edge " + k} onMouseDown={(e) => { if (e.button === 0) { e.preventDefault(); void win().startResizeDragging(d); } }} />
       ))}
+    </div>
+  );
+}
+
+/** barra de título própria separada no topo (como a do sistema, no tema do app) */
+export function TitleBar({ title }: { title: string }) {
+  const own = useOwn();
+  if (!own.on || !own.bar) return null;
+  return (
+    <div className="win-titlebar" onMouseDown={dragWindow}>
+      <WindowControls side="left" inBar />
+      <span className="win-tb-title">
+        <span className="win-tb-logo"><Logo size={16} /></span>
+        <b>RustQL</b>{title && <span className="muted"> · {title}</span>}
+      </span>
+      <WindowControls side="right" inBar />
     </div>
   );
 }

@@ -10,7 +10,7 @@ import DataTab from "./components/DataTab";
 import ScriptsPanel from "./components/ScriptsPanel";
 import ScriptPicker from "./components/ScriptPicker";
 import { Logo } from "./components/Logo";
-import { ResizeEdges, WindowControls } from "./components/WindowFrame";
+import { ResizeEdges, TitleBar, WindowControls } from "./components/WindowFrame";
 import { restartApp } from "./windowChrome";
 import { settings, subscribe as onSettings } from "./settings";
 import EntityEditor from "./components/EntityEditor";
@@ -790,6 +790,7 @@ export default function App() {
   return (
     <div className="app" style={{ gridTemplateColumns: `${sideW}px auto 1fr` }}>
       <ResizeEdges />
+      <TitleBar title={tab ? (tab.entity ? tab.title.replace(ENTITY_IC, "") : tab.title) : ""} />
       <aside className="sidebar">
         <Navigator
           conns={conns}

@@ -832,6 +832,15 @@ body.erd-dragging, body.erd-dragging * { cursor: grabbing !important; user-selec
 .set-note-bar button { display: inline-flex; align-items: center; gap: 6px; height: 26px; border-color: var(--accent); color: var(--accent); }
 html.own-titlebar .tabs { min-height: 36px; }
 html.own-titlebar .panel-head { cursor: default; }
+/* barra própria separada no topo: fixa, e o layout desce a altura dela */
+.win-titlebar { position: fixed; top: 0; left: 0; right: 0; height: 32px; z-index: 50; display: flex; align-items: stretch;
+  background: var(--panel); border-bottom: 1px solid var(--line); }
+.win-titlebar .win-ctl.left { margin: 0; }
+.win-tb-title { flex: 1; min-width: 0; display: flex; align-items: center; justify-content: center; gap: 6px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+  font-size: calc(var(--ui-font, 14px) - 1px); pointer-events: none; }
+.win-tb-logo { display: inline-flex; }
+html.own-titlebar.tb-bar .app { height: calc(100% - 33px); margin-top: 33px; }
+html.own-titlebar.tb-bar .tabs { min-height: 0; }
 /* sem a decoração do sistema a janela perde a borda: moldura de 1px (some maximizada) */
 html.own-titlebar:not(.win-max) #root::after { content: ""; position: fixed; inset: 0; border: 1px solid var(--field-line, var(--line)); pointer-events: none; z-index: 9998; }
 /* fora do grid do .app (posição fixa não ocupa célula) */

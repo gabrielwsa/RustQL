@@ -306,8 +306,10 @@ export default function SettingsDialog({ onClose, conns = [], onConnsChanged }: 
                 </Row>
 
                 <div className="set-grp">{t.setGrpWindow}</div>
-                <Row label={t.setSystemTitlebarShort} hint={t.setSystemTitlebarHint}>
-                  <Switch on={s.systemTitlebar} onChange={(v) => set({ systemTitlebar: v })} />
+                <Row label={t.setTitlebar} hint={t.setTitlebarHint}>
+                  <Seg value={s.systemTitlebar ? "system" : s.ownTitlebar}
+                    onChange={(v) => set(v === "system" ? { systemTitlebar: true } : { systemTitlebar: false, ownTitlebar: v })}
+                    opts={[["system", t.setTbSystem], ["bar", t.setTbBar], ["tabs", t.setTbTabs]]} />
                 </Row>
                 {s.systemTitlebar !== systemTitlebarActive && (
                   <div className="set-note-bar">

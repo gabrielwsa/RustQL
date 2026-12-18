@@ -6,6 +6,7 @@ export type Lang = "auto" | "pt" | "es" | "en";
 export type TableClick = "data" | "entity";
 export type CursorStyle = "block" | "line" | "underline";
 export type TintStyle = "frame" | "fill";
+export type OwnTitlebar = "tabs" | "bar";
 
 export interface Settings {
   lang: Lang;
@@ -30,6 +31,7 @@ export interface Settings {
   confirmNoWhere: boolean; // editor pergunta antes de UPDATE/DELETE sem WHERE (R5)
   typeColors: boolean; // dados do grid coloridos pelo tipo (número, booleano, data...)
   systemTitlebar: boolean; // barra de título do sistema (KDE/GNOME) em vez da própria do app
+  ownTitlebar: OwnTitlebar; // barra própria: integrada às abas ou separada no topo (sem a do sistema)
   cursorStyle: CursorStyle; // cursor do editor SQL e dos campos WHERE/ORDER BY
 }
 
@@ -56,6 +58,7 @@ export const DEFAULTS: Settings = {
   confirmNoWhere: true,
   typeColors: true,
   systemTitlebar: true,
+  ownTitlebar: "tabs",
   cursorStyle: "block",
 };
 
@@ -147,6 +150,8 @@ export function apply(s: Settings = current) {
   document.documentElement.classList.toggle("tint-frame", s.tintOn && s.tintStyle === "frame");
   document.documentElement.classList.toggle("type-colors", s.typeColors);
   setSystemTitlebar(s.systemTitlebar);
+  // barra própria separada no topo (vale na hora; só aparece se a janela abriu sem a do sistema)
+  document.documentElement.classList.toggle("tb-bar", s.ownTitlebar === "bar");
 }
 
 /** idioma efetivo (lido antes do i18n montar o dicionário) */
