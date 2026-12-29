@@ -6,6 +6,20 @@ Uma seção por versão, a mais nova em cima: "## X.Y.Z - AAAA-MM-DD", depois "#
 Ver novidades) e o release do GitHub usa a seção da versão como notas.
 -->
 
+## 0.1.58 - 2026-12-29
+
+### pt
+#### Grid
+- chave única aparece como uma chave vermelha no cabeçalho, ao lado da chave dourada da PK
+
+### es
+#### Grilla
+- la clave única aparece como una llave roja en el encabezado, junto a la llave dorada de la PK
+
+### en
+#### Grid
+- unique keys show as a red key in the header, next to the gold PK key
+
 ## 0.1.57 - 2026-12-29
 
 ### pt
