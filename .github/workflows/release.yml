@@ -1,0 +1,290 @@
+# Gera os pacotes do RustQL aqui, no repositório PÚBLICO de downloads, e publica o release.
+#
+# Por que aqui: o GitHub Actions é gratuito em repositório público; o do código
+# (gabrielwsa/RustQL-src, privado) tem cota mensal. O código continua privado: é baixado
+# com um token só de leitura e nunca publicado, só os pacotes. Os logs são públicos,
+# então nada aqui imprime segredos nem código.
+#
+# Como lançar uma versão (a tag define o número):
+#   1. em RustQL-src:   git tag -a v0.2.0 -m "RustQL v0.2.0" && git push origin v0.2.0
+#   2. neste repositório: git pull && git tag v0.2.0 && git push origin v0.2.0
+# ou em Actions → Release → Run workflow, informando a versão.
+# O código vem da mesma tag em RustQL-src se ela existir, senão da main.
+#
+# Precisa, neste repositório (Settings → Secrets and variables → Actions):
+#   SOURCE_TOKEN        token fine-grained com "Contents: Read-only" só em gabrielwsa/RustQL-src
+#   UPDATE_SIGNING_KEY  chave Ed25519 (PEM) que assina o SHA256SUMS; o app confere antes de instalar
+#
+# O que sai no release:
+#   - rustql_X_amd64.AppImage          qualquer distro
+#   - rustql_X_amd64.deb                 Debian, Ubuntu, Mint…
+#   - rustql-X-1.x86_64.rpm              Fedora, openSUSE…
+#   - rustql-X-1-x86_64.pkg.tar.zst    Arch
+#   - SHA256SUMS e SHA256SUMS.sig
+# Também atualiza o CHANGELOG.md da main daqui, que o app lê para mostrar as novidades.
+#
+# Compila no Ubuntu 22.04 (glibc 2.35) para rodar também em distros mais antigas.
+# O release só é criado no fim, com testes e build ok: um build que falha não publica nada.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Versão (ex.: 0.2.0)'
+        required: true
+      ref:
+        description: 'Branch, tag ou commit do código (vazio = a tag vVERSÃO, ou main)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+# um segundo push da mesma tag cancela o build que ainda está rodando
+concurrency:
+  group: release-${{ github.ref }}-${{ github.event.inputs.version }}
+  cancel-in-progress: true
+
+env:
+  SOURCE_REPO: gabrielwsa/RustQL-src
+
+jobs:
+  prepare:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      ref: ${{ steps.ref.outputs.ref }}
+    steps:
+      - name: Versão
+        id: v
+        run: |
+          VERSION="${{ github.event.inputs.version }}"
+          [ -z "$VERSION" ] && VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="${VERSION#v}"
+          echo "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' \
+            || { echo "::error::Versão inválida: $VERSION (use X.Y.Z)"; exit 1; }
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: Conferir os secrets
+        env:
+          SOURCE_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          [ -n "$SOURCE_TOKEN" ] || { echo "::error::Secret SOURCE_TOKEN não encontrado: crie um token fine-grained com Contents: Read-only em $SOURCE_REPO e grave neste repositório"; exit 1; }
+          [ -n "$UPDATE_SIGNING_KEY" ] || { echo "::error::Secret UPDATE_SIGNING_KEY não encontrado: sem ele não dá para assinar o release"; exit 1; }
+
+      # qual commit do código privado compilar
+      - name: Versão do código
+        id: ref
+        env:
+          GH_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+          INPUT_REF: ${{ github.event.inputs.ref }}
+        run: |
+          REF="$INPUT_REF"
+          if [ -z "$REF" ]; then
+            if gh api "repos/$SOURCE_REPO/git/ref/tags/v$VERSION" >/dev/null 2>&1; then REF="v$VERSION"; else REF="main"; fi
+          fi
+          echo "Código: $SOURCE_REPO @ $REF"
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: prepare
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.prepare.outputs.ref }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          cache-key: test-linux
+      - name: Testes
+        run: cargo test --workspace
+
+  linux:
+    needs: prepare
+    runs-on: ubuntu-22.04
+    # um build travado não pode gastar horas
+    timeout-minutes: 60
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.prepare.outputs.ref }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup
+        with:
+          cache-key: release-linux
+
+      # fpm monta o pacote do Arch a partir do conteúdo do .deb
+      - name: fpm
+        run: sudo gem install --no-document fpm
+
+      # a versão do app vem da tag; os arquivos do código continuam como estão
+      - name: Versão nos manifestos
+        run: |
+          sed -i "0,/^version = \".*\"/s//version = \"$VERSION\"/" Cargo.toml  # versão única em [workspace.package]
+          jq --arg v "$VERSION" '.version = $v' gui/src-tauri/tauri.conf.json > tauri.conf.tmp
+          mv tauri.conf.tmp gui/src-tauri/tauri.conf.json
+          (cd gui && npm pkg set version="$VERSION")
+          grep -m1 '^version' Cargo.toml
+
+      - name: App gráfico (deb, rpm, AppImage)
+        working-directory: gui
+        run: npx tauri build --bundles deb,rpm,appimage
+
+      - name: Juntar os arquivos
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          B=target/release/bundle
+          cp "$B/deb/rustql_${VERSION}_amd64.deb" dist/
+          cp "$B/rpm/rustql-${VERSION}-1.x86_64.rpm" dist/
+          cp "$B/appimage/rustql_${VERSION}_amd64.AppImage" dist/
+
+          # Arch: mesmo conteúdo do .deb, com as dependências com os nomes do Arch
+          mkdir arch-root
+          dpkg-deb -x "dist/rustql_${VERSION}_amd64.deb" arch-root
+          fpm -s dir -t pacman -C arch-root \
+            -n rustql -v "$VERSION" --iteration 1 -a x86_64 \
+            --description "Cliente SQL (Db2 for i, PostgreSQL, MySQL/MariaDB, SQL Server, SQLite)" \
+            --url "https://github.com/${GITHUB_REPOSITORY}" \
+            --maintainer "gabrielwsa" \
+            -d webkit2gtk-4.1 -d gtk3 \
+            --pacman-compression zstd \
+            -p "dist/rustql-${VERSION}-1-x86_64.pkg.tar.zst" \
+            usr
+
+          cd dist
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+
+      # assina o SHA256SUMS (Ed25519); o app só instala com esta assinatura válida
+      - name: Assinar o SHA256SUMS
+        working-directory: dist
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          KEY="$RUNNER_TEMP/update-signing.pem"
+          trap 'rm -f "$KEY"' EXIT
+          (umask 077; printf '%s\n' "$UPDATE_SIGNING_KEY" > "$KEY")
+          openssl pkeyutl -sign -rawin -inkey "$KEY" -in SHA256SUMS -out SHA256SUMS.sig
+          rm -f "$KEY"
+          # confere com a chave pública embutida no app (update.rs, UPDATE_PUBKEY)
+          PUB_B64='cwiCnmlu1PvBnwX4P4dJYAaMgT9G89Y4/T4lztGe3ds='
+          PUB="$RUNNER_TEMP/update-pub.pem"
+          {
+            echo '-----BEGIN PUBLIC KEY-----'
+            { printf '\x30\x2a\x30\x05\x06\x03\x2b\x65\x70\x03\x21\x00'; printf '%s' "$PUB_B64" | base64 -d; } | base64
+            echo '-----END PUBLIC KEY-----'
+          } > "$PUB"
+          openssl pkeyutl -verify -rawin -pubin -inkey "$PUB" -in SHA256SUMS -sigfile SHA256SUMS.sig \
+            || { echo "::error::A assinatura não bate com a chave pública do app (UPDATE_SIGNING_KEY errada?)"; exit 1; }
+          ls -l SHA256SUMS.sig
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+          retention-days: 3
+      # o CHANGELOG.md do código vai para as notas e para a main daqui
+      - uses: actions/upload-artifact@v4
+        with:
+          name: changelog
+          path: CHANGELOG.md
+          retention-days: 3
+
+  # só publica com testes e build ok
+  publish:
+    needs: [prepare, test, linux]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: main
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: changelog
+          path: new
+
+      - name: Notas da versão
+        run: |
+          # bloco "## VERSAO - data" até a próxima versão; "### pt"/"### es" viram seções
+          block() { awk -v v="$VERSION" -v lang="$1" '
+            /^## / { inv = ($2 == v); sect = ""; next }
+            inv && /^### / { sect = $2; next }
+            inv && sect == lang { sub(/^####/, "###"); print }' new/CHANGELOG.md; }
+          {
+            echo "## Novidades"
+            block pt
+            echo
+            echo "## Novedades"
+            block es
+            echo
+            # inglês é opcional (versões antigas não têm)
+            if [ -n "$(block en)" ]; then
+              echo "## What's new"
+              block en
+              echo
+            fi
+            echo "## Downloads"
+            echo
+            echo "| Sistema | Arquivo | Instalar |"
+            echo "|---|---|---|"
+            echo "| **Arch** | \`rustql-${VERSION}-1-x86_64.pkg.tar.zst\` | \`sudo pacman -U rustql-*.pkg.tar.zst\` |"
+            echo "| **Debian, Ubuntu, Mint…** | \`rustql_${VERSION}_amd64.deb\` | \`sudo apt install ./rustql_*.deb\` |"
+            echo "| **Fedora, openSUSE…** | \`rustql-${VERSION}-1.x86_64.rpm\` | \`sudo dnf install ./rustql-*.rpm\` |"
+            echo "| **Qualquer distro** | \`rustql_${VERSION}_amd64.AppImage\` | \`chmod +x rustql_*.AppImage\` e abrir |"
+            echo
+          } > notes.md
+          cat notes.md
+
+      # novidades primeiro: o app lê o CHANGELOG.md da main deste repositório
+      - name: Atualizar o CHANGELOG.md
+        run: |
+          cp new/CHANGELOG.md CHANGELOG.md
+          if git diff --quiet -- CHANGELOG.md; then echo "CHANGELOG.md sem mudança"; exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add CHANGELOG.md
+          git commit -m "Novidades da $VERSION"
+          git push origin HEAD:main
+
+      # um release da mesma versão (de um build anterior) é refeito do zero
+      - name: Publicar o release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v$VERSION"
+          # 1.0.0-rc.1 e afins saem como pré-lançamento
+          case "$VERSION" in
+            *-*) KIND=--prerelease ;;
+            *) KIND=--latest ;;
+          esac
+          gh release delete "$TAG" --yes --repo "$GITHUB_REPOSITORY" 2>/dev/null || true
+          gh release create "$TAG" dist/* \
+            --title "RustQL $VERSION" \
+            --notes-file notes.md \
+            --repo "$GITHUB_REPOSITORY" \
+            --target main \
+            "$KIND"

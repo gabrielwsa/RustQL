@@ -6,6 +6,23 @@ Uma seção por versão, a mais nova em cima: "## X.Y.Z - AAAA-MM-DD", depois "#
 Ver novidades) e o release do GitHub usa a seção da versão como notas.
 -->
 
+## 0.1.57 - 2026-12-29
+
+### pt
+#### Grid
+- data/hora atual mostra o valor (dia, hora ou os dois conforme a coluna) em vez de CURRENT_TIMESTAMP
+- depois de salvar, as linhas ficam no lugar até recarregar, com os valores como o banco gravou (id automático, DEFAULT, hora do servidor)
+
+### es
+#### Grilla
+- fecha/hora actual muestra el valor (día, hora o ambos según la columna) en vez de CURRENT_TIMESTAMP
+- después de guardar, las filas quedan en su lugar hasta recargar, con los valores como los grabó la base (id automático, DEFAULT, hora del servidor)
+
+### en
+#### Grid
+- current date/time shows the value (day, time or both depending on the column) instead of CURRENT_TIMESTAMP
+- after saving, rows stay in place until you reload, with the values as the database stored them (auto id, DEFAULT, server time)
+
 ## 0.1.56 - 2026-12-22
 
 ### pt
